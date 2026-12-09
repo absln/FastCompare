@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use fc_core::diff::{diff_files, DiffOptions, Hunk, Tag};
+use fc_core::streamdiff::{self, LineReader, Pair, Scan};
 use fc_core::{
     compare_dirs as compare_dir_trees, inline_segments, DirOptions, DirReport, FileInfo, Segment,
     Stats, TextFile,
@@ -9,10 +10,52 @@ use fc_core::{
 use serde::Serialize;
 use tauri::{Manager, State};
 
+/// Above this size one side, the session streams instead of mapping the pair.
+const STREAM_THRESHOLD: u64 = 64 * 1024 * 1024;
+
+/// One side of the comparison. Small files stay mapped (random access is free
+/// and the file is already in the page cache); big ones are scanned into a
+/// hash table and re-read by line number, which is what keeps a 1 GB pair off
+/// the 2 GB memory floor.
+enum Doc {
+    Mapped(TextFile),
+    Streamed {
+        scan: Box<Scan>,
+        reader: Mutex<LineReader>,
+    },
+}
+
+impl Doc {
+    fn streamed(scan: Box<Scan>) -> Result<Self, String> {
+        let reader = LineReader::new(&scan).map_err(|err| err.to_string())?;
+        Ok(Doc::Streamed {
+            scan,
+            reader: Mutex::new(reader),
+        })
+    }
+
+    fn info(&self) -> FileInfo {
+        match self {
+            Doc::Mapped(file) => FileInfo::of(file),
+            Doc::Streamed { scan, .. } => scan.info(),
+        }
+    }
+
+    fn line(&self, index: usize) -> Result<String, String> {
+        match self {
+            Doc::Mapped(file) => Ok(file.line(index).to_string()),
+            Doc::Streamed { reader, .. } => {
+                let mut guard = reader.lock().map_err(|_| "session poisoned".to_string())?;
+                guard.line(index).map_err(|err| err.to_string())
+            }
+        }
+    }
+}
+
 /// One visual row per line, so both panes always stay aligned.
 struct Session {
-    left: TextFile,
-    right: TextFile,
+    left: Doc,
+    right: Doc,
     hunks: Vec<Hunk>,
     /// Cumulative first row of each hunk, plus a sentinel at the end.
     hunk_rows: Vec<usize>,
@@ -65,9 +108,28 @@ fn compare_files(
     right: String,
     state: State<'_, AppState>,
 ) -> Result<Summary, String> {
-    let left_file = TextFile::open(Path::new(&left)).map_err(|err| err.to_string())?;
-    let right_file = TextFile::open(Path::new(&right)).map_err(|err| err.to_string())?;
-    start_session(left_file, right_file, &state)
+    let opts = DiffOptions::default();
+    // Big UTF-8 pairs stream; anything this module hands back (Binary /
+    // Fallback) goes through the mapped pipeline exactly as before.
+    let streamed = match streamdiff::probe_pair(Path::new(&left), Path::new(&right), &opts) {
+        Ok(Pair::Ready(left_scan, right_scan))
+            if left_scan.size.max(right_scan.size) >= STREAM_THRESHOLD =>
+        {
+            Some((left_scan, right_scan))
+        }
+        _ => None,
+    };
+
+    match streamed {
+        Some((left_scan, right_scan)) => {
+            start_session(Doc::streamed(left_scan)?, Doc::streamed(right_scan)?, &state)
+        }
+        None => {
+            let left_file = TextFile::open(Path::new(&left)).map_err(|err| err.to_string())?;
+            let right_file = TextFile::open(Path::new(&right)).map_err(|err| err.to_string())?;
+            start_session(Doc::Mapped(left_file), Doc::Mapped(right_file), &state)
+        }
+    }
 }
 
 /// Word documents: paragraphs become lines, then everything downstream (diff,
@@ -80,7 +142,7 @@ fn compare_docx(
 ) -> Result<Summary, String> {
     let left_file = docx_text_file(&left)?;
     let right_file = docx_text_file(&right)?;
-    start_session(left_file, right_file, &state)
+    start_session(Doc::Mapped(left_file), Doc::Mapped(right_file), &state)
 }
 
 fn docx_text_file(path: &str) -> Result<TextFile, String> {
@@ -94,11 +156,19 @@ fn docx_text_file(path: &str) -> Result<TextFile, String> {
 }
 
 fn start_session(
-    left_file: TextFile,
-    right_file: TextFile,
+    left_doc: Doc,
+    right_doc: Doc,
     state: &State<'_, AppState>,
 ) -> Result<Summary, String> {
-    let diff = diff_files(&left_file, &right_file, &DiffOptions::default());
+    let diff = match (&left_doc, &right_doc) {
+        (Doc::Mapped(left), Doc::Mapped(right)) => {
+            diff_files(left, right, &DiffOptions::default())
+        }
+        (Doc::Streamed { scan: left, .. }, Doc::Streamed { scan: right, .. }) => {
+            streamdiff::diff_scans(left, right)
+        }
+        _ => return Err("两侧的打开方式不一致".to_string()),
+    };
 
     let mut hunk_rows = Vec::with_capacity(diff.hunks.len() + 1);
     let mut acc = 0usize;
@@ -113,8 +183,8 @@ fn start_session(
     hunk_rows.push(acc);
 
     let summary = Summary {
-        left: FileInfo::of(&left_file),
-        right: FileInfo::of(&right_file),
+        left: left_doc.info(),
+        right: right_doc.info(),
         stats: diff.stats,
         total_rows: acc,
         first_diff_row,
@@ -126,8 +196,8 @@ fn start_session(
         .lock()
         .map_err(|_| "state poisoned".to_string())?;
     *guard = Some(Session {
-        left: left_file,
-        right: right_file,
+        left: left_doc,
+        right: right_doc,
         hunks: diff.hunks,
         hunk_rows,
         total_rows: acc,
@@ -173,14 +243,19 @@ const EDIT_LIMIT: u64 = 32 * 1024 * 1024;
 
 #[tauri::command]
 fn load_text(path: String) -> Result<LoadedText, String> {
-    let file = TextFile::open(Path::new(&path)).map_err(|err| err.to_string())?;
-    if file.size > EDIT_LIMIT {
+    // Check the size before opening: opening would map the whole file just to
+    // reject it.
+    let size = std::fs::metadata(Path::new(&path))
+        .map_err(|err| err.to_string())?
+        .len();
+    if size > EDIT_LIMIT {
         return Err(format!(
             "{} 有 {:.1} MiB，超过编辑上限 32 MiB",
             path,
-            file.size as f64 / (1024.0 * 1024.0)
+            size as f64 / (1024.0 * 1024.0)
         ));
     }
+    let file = TextFile::open(Path::new(&path)).map_err(|err| err.to_string())?;
     let text = (0..file.line_count())
         .map(|idx| file.line(idx))
         .collect::<Vec<_>>()
@@ -258,8 +333,8 @@ fn get_rows(start: usize, count: usize, state: State<'_, AppState>) -> Result<Ve
                 (
                     Some(l + 1),
                     Some(r + 1),
-                    session.left.line(l).to_string(),
-                    session.right.line(r).to_string(),
+                    session.left.line(l)?,
+                    session.right.line(r)?,
                 )
             }
             Tag::Delete => {
@@ -267,7 +342,7 @@ fn get_rows(start: usize, count: usize, state: State<'_, AppState>) -> Result<Ve
                 (
                     Some(l + 1),
                     None,
-                    session.left.line(l).to_string(),
+                    session.left.line(l)?,
                     String::new(),
                 )
             }
@@ -277,19 +352,19 @@ fn get_rows(start: usize, count: usize, state: State<'_, AppState>) -> Result<Ve
                     None,
                     Some(r + 1),
                     String::new(),
-                    session.right.line(r).to_string(),
+                    session.right.line(r)?,
                 )
             }
             Tag::Replace => {
                 let left = if offset < hunk.left_len {
                     let l = hunk.left_start + offset;
-                    Some((l + 1, session.left.line(l).to_string()))
+                    Some((l + 1, session.left.line(l)?))
                 } else {
                     None
                 };
                 let right = if offset < hunk.right_len {
                     let r = hunk.right_start + offset;
-                    Some((r + 1, session.right.line(r).to_string()))
+                    Some((r + 1, session.right.line(r)?))
                 } else {
                     None
                 };
