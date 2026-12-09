@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, nextTick, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 
@@ -14,14 +14,6 @@ interface FileInfo {
   lossy: boolean;
 }
 
-interface Hunk {
-  tag: Tag;
-  left_start: number;
-  left_len: number;
-  right_start: number;
-  right_len: number;
-}
-
 interface Stats {
   added: number;
   removed: number;
@@ -33,33 +25,40 @@ interface Summary {
   left: FileInfo;
   right: FileInfo;
   stats: Stats;
-  total_hunks: number;
-  hunks: Hunk[];
-  truncated: boolean;
+  total_rows: number;
+  first_diff_row: number | null;
+  hunk_count: number;
 }
 
-interface HunkText {
-  left: string[];
-  right: string[];
+interface Row {
+  tag: Tag;
+  ln: number | null;
+  rn: number | null;
+  lt: string;
+  rt: string;
 }
 
-const PAGE = 40;
+const ROW_H = 20;
+const OVERSCAN = 8;
 
 const leftPath = ref("");
 const rightPath = ref("");
 const summary = ref<Summary | null>(null);
-const hunkText = ref<Record<number, HunkText>>({});
+const rows = ref<Row[]>([]);
 const error = ref("");
 const busy = ref(false);
-const visible = ref(PAGE);
+
+const scrollEl = ref<HTMLElement | null>(null);
+const scrollTop = ref(0);
+const viewportH = ref(600);
+const windowStart = ref(0);
 
 const canCompare = computed(() => !!leftPath.value && !!rightPath.value);
-const shownHunks = computed(() =>
-  summary.value ? summary.value.hunks.slice(0, visible.value) : [],
-);
-const hasMore = computed(
-  () => !!summary.value && visible.value < summary.value.hunks.length,
-);
+const totalRows = computed(() => summary.value?.total_rows ?? 0);
+const spacerHeight = computed(() => `${totalRows.value * ROW_H}px`);
+const windowOffset = computed(() => `${windowStart.value * ROW_H}px`);
+
+let ticking = false;
 
 async function pick(side: "left" | "right") {
   try {
@@ -78,7 +77,7 @@ function swap() {
   leftPath.value = rightPath.value;
   rightPath.value = temp;
   summary.value = null;
-  hunkText.value = {};
+  rows.value = [];
 }
 
 async function compare() {
@@ -90,33 +89,68 @@ async function compare() {
       left: leftPath.value,
       right: rightPath.value,
     });
-    hunkText.value = {};
-    visible.value = PAGE;
-    await prefetch();
+    rows.value = [];
+    windowStart.value = 0;
+
+    const target = summary.value.first_diff_row ?? 0;
+    await nextTick();
+    if (scrollEl.value) {
+      scrollEl.value.scrollTop = Math.max(0, target * ROW_H - 60);
+      scrollTop.value = scrollEl.value.scrollTop;
+      viewportH.value = scrollEl.value.clientHeight;
+    }
+    await fetchWindow(true);
   } catch (err) {
     summary.value = null;
+    rows.value = [];
     error.value = String(err);
   } finally {
     busy.value = false;
   }
 }
 
-async function prefetch() {
+async function fetchWindow(force = false) {
   const current = summary.value;
-  if (!current) return;
-  const end = Math.min(visible.value, current.hunks.length);
-  for (let index = 0; index < end; index += 1) {
-    const hunk = current.hunks[index];
-    if (hunk.tag !== "equal" && !hunkText.value[index]) {
-      hunkText.value[index] = await invoke<HunkText>("get_hunk", { index });
-    }
+  if (!current || current.total_rows === 0) {
+    rows.value = [];
+    return;
+  }
+  const first = Math.max(0, Math.floor(scrollTop.value / ROW_H) - OVERSCAN);
+  const count = Math.ceil(viewportH.value / ROW_H) + OVERSCAN * 2;
+
+  if (!force && first === windowStart.value && rows.value.length > 0) return;
+
+  windowStart.value = first;
+  try {
+    rows.value = await invoke<Row[]>("get_rows", { start: first, count });
+  } catch (err) {
+    error.value = String(err);
   }
 }
 
-async function loadMore() {
-  visible.value += PAGE;
-  await prefetch();
+function onScroll(event: Event) {
+  const el = event.target as HTMLElement;
+  scrollTop.value = el.scrollTop;
+  if (ticking) return;
+  ticking = true;
+  requestAnimationFrame(async () => {
+    ticking = false;
+    await fetchWindow();
+  });
 }
+
+async function jumpToFirst() {
+  const current = summary.value;
+  if (!current || current.first_diff_row === null) return;
+  if (!scrollEl.value) return;
+  scrollEl.value.scrollTop = Math.max(0, current.first_diff_row * ROW_H - 60);
+  scrollTop.value = scrollEl.value.scrollTop;
+  await fetchWindow(true);
+}
+
+onMounted(() => {
+  if (scrollEl.value) viewportH.value = scrollEl.value.clientHeight;
+});
 </script>
 
 <template>
@@ -128,9 +162,7 @@ async function loadMore() {
           {{ leftPath || "选择文件…" }}
         </button>
       </div>
-      <button title="交换左右" :disabled="!leftPath && !rightPath" @click="swap">
-        ⇄
-      </button>
+      <button title="交换左右" @click="swap">⇄</button>
       <div class="picker">
         <label>右</label>
         <button class="path" title="选择右侧文件" @click="pick('right')">
@@ -145,54 +177,45 @@ async function loadMore() {
     <p v-if="error" class="error">{{ error }}</p>
 
     <section v-if="summary" class="meta">
-      <span>{{ summary.left.lines }} 行 · {{ summary.left.encoding }} · {{ summary.left.eol }}</span>
+      <span>{{ summary.left.encoding }} · {{ summary.left.eol }} · {{ summary.left.lines }} 行</span>
       <span>→</span>
-      <span>{{ summary.right.lines }} 行 · {{ summary.right.encoding }} · {{ summary.right.eol }}</span>
+      <span>{{ summary.right.encoding }} · {{ summary.right.eol }} · {{ summary.right.lines }} 行</span>
       <span class="stats">
         <b class="add">+{{ summary.stats.added }}</b>
         <b class="del">-{{ summary.stats.removed }}</b>
         <b>{{ summary.stats.changed }} 处修改</b>
-        <b v-if="summary.stats.hunks === 0" class="same">内容一致</b>
+        <b v-if="summary.hunk_count === 0" class="same">内容一致</b>
       </span>
+      <button v-if="summary.first_diff_row !== null" class="jump" @click="jumpToFirst">
+        跳到首处差异
+      </button>
     </section>
 
-    <section v-if="summary && summary.hunks.length" class="diff">
-      <div v-for="(hunk, index) in shownHunks" :key="index" class="hunk">
-        <div v-if="hunk.tag === 'equal'" class="equal-row">
-          相同 {{ hunk.left_len }} 行（第 {{ hunk.left_start + 1 }} 行起）
-        </div>
-        <template v-else>
-          <div class="hunk-head">
-            @@ -{{ hunk.left_start + 1 }},{{ hunk.left_len }} +{{ hunk.right_start + 1 }},{{ hunk.right_len }} @@
-          </div>
-          <div class="rows">
-            <div
-              v-for="(line, offset) in hunkText[index]?.left ?? []"
-              :key="'l' + offset"
-              class="row del"
-            >
-              <span class="ln">{{ hunk.left_start + offset + 1 }}</span>
-              <span class="mark">-</span>
-              <code>{{ line }}</code>
-            </div>
-            <div
-              v-for="(line, offset) in hunkText[index]?.right ?? []"
-              :key="'r' + offset"
-              class="row add"
-            >
-              <span class="ln">{{ hunk.right_start + offset + 1 }}</span>
-              <span class="mark">+</span>
-              <code>{{ line }}</code>
-            </div>
-          </div>
-        </template>
+    <section ref="scrollEl" class="body" @scroll="onScroll">
+      <div v-if="!summary" class="placeholder">
+        选择两个文件后点击「比较」
       </div>
-
-      <button v-if="hasMore" class="more" @click="loadMore">加载更多</button>
-      <p v-if="summary.truncated" class="equal-row">
-        差异过多，界面只加载了前 {{ summary.hunks.length }} 个差异块（共
-        {{ summary.total_hunks }} 个），可用 CLI 获取完整报告。
-      </p>
+      <div v-else class="spacer" :style="{ height: spacerHeight }">
+        <div class="window" :style="{ transform: `translateY(${windowOffset})` }">
+          <div
+            v-for="(row, index) in rows"
+            :key="windowStart + index"
+            class="pane-row"
+            :class="row.tag"
+          >
+            <div class="cell" :class="{ empty: row.ln === null, changed: row.tag === 'delete' || row.tag === 'replace' }">
+              <span class="ln">{{ row.ln ?? "" }}</span>
+              <span class="mark">{{ row.tag === "delete" || row.tag === "replace" ? "-" : " " }}</span>
+              <span class="text">{{ row.lt }}</span>
+            </div>
+            <div class="cell" :class="{ empty: row.rn === null, changed: row.tag === 'insert' || row.tag === 'replace' }">
+              <span class="ln">{{ row.rn ?? "" }}</span>
+              <span class="mark">{{ row.tag === "insert" || row.tag === "replace" ? "+" : " " }}</span>
+              <span class="text">{{ row.rt }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
   </div>
 </template>

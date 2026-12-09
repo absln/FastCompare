@@ -1,9 +1,11 @@
 //! Line-level diffing on top of `similar`.
 //!
-//! Options are applied as a normalisation pass *before* diffing, so the diff
-//! itself always compares plain strings. When blank-line filtering is on, the
-//! filtered keys keep a map back to the original line numbers so hunks still
-//! address the real file.
+//! Two paths:
+//! - **plain** – no normalisation requested, so the line slices are diffed
+//!   directly. This is the fast/memory-friendly path (no per-line keys).
+//! - **normalised** – whitespace/case/blank-line handling builds key projections
+//!   that keep a map back to the original line numbers, so hunks still address
+//!   the real file.
 
 use std::borrow::Cow;
 
@@ -60,6 +62,12 @@ pub struct DiffOptions {
     pub ignore_blank: bool,
 }
 
+impl DiffOptions {
+    pub fn plain(&self) -> bool {
+        self.ws == WsPolicy::None && !self.ignore_case && !self.ignore_blank
+    }
+}
+
 impl Default for DiffOptions {
     fn default() -> Self {
         Self {
@@ -91,26 +99,51 @@ pub fn diff_files(left: &TextFile, right: &TextFile, opts: &DiffOptions) -> Diff
 }
 
 pub fn diff_slices(left: &[&str], right: &[&str], opts: &DiffOptions) -> DiffResult {
+    if opts.plain() {
+        let diff = TextDiff::from_slices(left, right);
+        return hunkify(diff.ops(), left.len(), right.len(), &identity, &identity);
+    }
+
     let left_keys = Keys::build(left, opts);
     let right_keys = Keys::build(right, opts);
 
-    let old: Vec<&str> = left_keys.keys.iter().map(|k| k.as_ref()).collect();
-    let new: Vec<&str> = right_keys.keys.iter().map(|k| k.as_ref()).collect();
+    let old: Vec<&str> = left_keys.keys.iter().map(|key| key.as_ref()).collect();
+    let new: Vec<&str> = right_keys.keys.iter().map(|key| key.as_ref()).collect();
 
     let diff = TextDiff::from_slices(&old, &new);
 
-    let mut hunks = Vec::new();
+    hunkify(
+        diff.ops(),
+        left.len(),
+        right.len(),
+        &|start, len| left_keys.orig_range(start, len),
+        &|start, len| right_keys.orig_range(start, len),
+    )
+}
+
+fn identity(start: usize, len: usize) -> (usize, usize) {
+    (start, len)
+}
+
+fn hunkify(
+    ops: &[DiffOp],
+    left_lines: usize,
+    right_lines: usize,
+    map_left: &dyn Fn(usize, usize) -> (usize, usize),
+    map_right: &dyn Fn(usize, usize) -> (usize, usize),
+) -> DiffResult {
+    let mut hunks = Vec::with_capacity(ops.len());
     let mut stats = Stats::default();
 
-    for op in diff.ops() {
+    for op in ops {
         let hunk = match *op {
             DiffOp::Equal {
                 old_index,
                 new_index,
                 len,
             } => {
-                let (left_start, left_len) = left_keys.orig_range(old_index, len);
-                let (right_start, right_len) = right_keys.orig_range(new_index, len);
+                let (left_start, left_len) = map_left(old_index, len);
+                let (right_start, right_len) = map_right(new_index, len);
                 Hunk {
                     tag: Tag::Equal,
                     left_start,
@@ -124,8 +157,8 @@ pub fn diff_slices(left: &[&str], right: &[&str], opts: &DiffOptions) -> DiffRes
                 old_len,
                 new_index,
             } => {
-                let (left_start, left_len) = left_keys.orig_range(old_index, old_len);
-                let (right_start, right_len) = right_keys.orig_range(new_index, 0);
+                let (left_start, left_len) = map_left(old_index, old_len);
+                let (right_start, right_len) = map_right(new_index, 0);
                 stats.removed += left_len;
                 Hunk {
                     tag: Tag::Delete,
@@ -140,8 +173,8 @@ pub fn diff_slices(left: &[&str], right: &[&str], opts: &DiffOptions) -> DiffRes
                 new_index,
                 new_len,
             } => {
-                let (left_start, left_len) = left_keys.orig_range(old_index, 0);
-                let (right_start, right_len) = right_keys.orig_range(new_index, new_len);
+                let (left_start, left_len) = map_left(old_index, 0);
+                let (right_start, right_len) = map_right(new_index, new_len);
                 stats.added += right_len;
                 Hunk {
                     tag: Tag::Insert,
@@ -157,8 +190,8 @@ pub fn diff_slices(left: &[&str], right: &[&str], opts: &DiffOptions) -> DiffRes
                 new_index,
                 new_len,
             } => {
-                let (left_start, left_len) = left_keys.orig_range(old_index, old_len);
-                let (right_start, right_len) = right_keys.orig_range(new_index, new_len);
+                let (left_start, left_len) = map_left(old_index, old_len);
+                let (right_start, right_len) = map_right(new_index, new_len);
                 stats.removed += left_len;
                 stats.added += right_len;
                 stats.changed += 1;
@@ -181,8 +214,8 @@ pub fn diff_slices(left: &[&str], right: &[&str], opts: &DiffOptions) -> DiffRes
     DiffResult {
         hunks,
         stats,
-        left_lines: left.len(),
-        right_lines: right.len(),
+        left_lines,
+        right_lines,
     }
 }
 

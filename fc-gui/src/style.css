@@ -10,7 +10,7 @@
   --del-fg: #ff8b8b;
   --accent: #5b8cff;
   font-family: "Cascadia Mono", "JetBrains Mono", Consolas, "Microsoft YaHei",
-    sans-serif;
+    monospace;
   font-size: 13px;
   color-scheme: dark;
 }
@@ -23,6 +23,7 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
+  overflow: hidden;
 }
 
 button {
@@ -125,73 +126,95 @@ button:disabled {
   color: var(--add-fg);
 }
 
-.diff {
+.jump {
+  flex: none;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.body {
   flex: 1;
-  overflow-y: auto;
-  padding: 10px 12px 40px;
+  overflow: auto;
+  position: relative;
 }
 
-.hunk {
-  margin-bottom: 10px;
-}
-
-.equal-row {
-  color: var(--muted);
-  padding: 4px 10px;
-  border-left: 2px solid var(--border);
-  font-size: 12px;
-}
-
-.hunk-head {
-  color: var(--accent);
-  font-size: 12px;
-  padding: 4px 10px;
-}
-
-.rows {
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  overflow: hidden;
-}
-
-.row {
+.placeholder {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  color: var(--muted);
+}
+
+.spacer {
+  position: relative;
+  width: 100%;
+}
+
+.window {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  will-change: transform;
+}
+
+.pane-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  height: 20px;
+  line-height: 20px;
+  min-width: 100%;
+}
+
+.cell {
+  display: flex;
   gap: 8px;
   padding: 0 10px;
-  line-height: 20px;
   white-space: pre;
-  overflow-x: auto;
+  overflow: hidden;
+  border-right: 1px solid var(--border);
 }
 
-.row.del {
-  background: var(--del-bg);
-  color: var(--del-fg);
+.cell:last-child {
+  border-right: none;
 }
 
-.row.add {
-  background: var(--add-bg);
-  color: var(--add-fg);
-}
-
-.row .ln {
+.cell .ln {
   color: var(--muted);
-  min-width: 48px;
+  min-width: 56px;
   text-align: right;
   flex: none;
   user-select: none;
 }
 
-.row .mark {
+.cell .mark {
   flex: none;
   width: 10px;
 }
 
-code {
-  font: inherit;
+.cell .text {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.more {
-  display: block;
-  margin: 6px auto 0;
+.pane-row.delete .cell:first-child,
+.pane-row.replace .cell:first-child {
+  background: var(--del-bg);
+  color: var(--del-fg);
+}
+
+.pane-row.insert .cell:last-child,
+.pane-row.replace .cell:last-child {
+  background: var(--add-bg);
+  color: var(--add-fg);
+}
+
+.cell.empty {
+  background: #12151b;
+}
+
+.cell.empty .text {
+  color: transparent;
 }
