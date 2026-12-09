@@ -3,8 +3,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
 use fc_core::diff::{diff_files, DiffOptions, DiffResult, Tag, WsPolicy};
-use fc_core::{binary, Error, FileInfo, Mode, TextFile, TextReport};
-
+use fc_core::{binary, DirStatus, Error, FileInfo, Mode, TextFile, TextReport};
 #[derive(Parser, Debug)]
 #[command(
     name = "fcmp",
@@ -44,6 +43,10 @@ struct Cli {
     /// Only print the summary line
     #[arg(long)]
     stats_only: bool,
+
+    /// Compare two trees instead of two files (folders, or zip archives as trees)
+    #[arg(long)]
+    dir: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -92,6 +95,9 @@ fn main() -> ExitCode {
 
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if cli.dir {
+        return dir_report(&cli);
+    }
     let opts = DiffOptions {
         ws: cli.whitespace.into(),
         ignore_case: cli.ignore_case,
@@ -234,6 +240,57 @@ fn binary_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
+    })
+}
+
+fn dir_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let report = fc_core::compare_dirs(
+        &cli.left,
+        &cli.right,
+        &fc_core::DirOptions::plain(),
+    )?;
+
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("--- {}", report.left_label);
+        println!("+++ {}", report.right_label);
+        if !cli.stats_only {
+            for entry in &report.entries {
+                let mark = match entry.status {
+                    DirStatus::Same => "=",
+                    DirStatus::LeftOnly => "-",
+                    DirStatus::RightOnly => "+",
+                    DirStatus::Different => "~",
+                };
+                println!(
+                    "{}{} {}{}",
+                    "  ".repeat(entry.depth.saturating_sub(1)),
+                    mark,
+                    entry.rel,
+                    if entry.is_dir { "/" } else { "" }
+                );
+            }
+        }
+        println!(
+            "\n{} same, {} different, {} left only, {} right only ({} ms)",
+            report.stats.same,
+            report.stats.different,
+            report.stats.left_only,
+            report.stats.right_only,
+            report.elapsed_ms
+        );
+        if report.truncated {
+            println!("entries truncated at the safety limit");
+        }
+    }
+
+    let dirty =
+        report.stats.different + report.stats.left_only + report.stats.right_only > 0;
+    Ok(if dirty {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     })
 }
 

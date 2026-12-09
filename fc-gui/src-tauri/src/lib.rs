@@ -2,7 +2,10 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use fc_core::diff::{diff_files, DiffOptions, Hunk, Tag};
-use fc_core::{inline_segments, FileInfo, Segment, Stats, TextFile};
+use fc_core::{
+    compare_dirs as compare_dir_trees, inline_segments, DirOptions, DirReport, FileInfo, Segment,
+    Stats, TextFile,
+};
 use serde::Serialize;
 use tauri::{Manager, State};
 
@@ -21,7 +24,7 @@ struct AppState {
     session: Mutex<Option<Session>>,
     /// File pair handed over on the command line (`fcmp-gui.exe a b`), used by
     /// the shell integration once it exists and handy for scripted checks.
-    pending: Mutex<Option<(String, String)>>,
+    pending: Mutex<Option<PendingPair>>,
 }
 
 #[derive(Serialize)]
@@ -211,7 +214,42 @@ fn get_rows(start: usize, count: usize, state: State<'_, AppState>) -> Result<Ve
 }
 
 #[tauri::command]
-fn take_pending_pair(state: State<'_, AppState>) -> Option<(String, String)> {
+fn compare_dirs(left: String, right: String) -> Result<DirReport, String> {
+    compare_dir_trees(
+        Path::new(&left),
+        Path::new(&right),
+        &DirOptions::plain(),
+    )
+    .map_err(|err| err.to_string())
+}
+
+#[derive(Serialize, Clone)]
+struct PendingPair {
+    left: String,
+    right: String,
+    /// True when both sides should be compared as trees (folder or archive).
+    dir_mode: bool,
+}
+
+fn looks_like_tree(path: &str) -> bool {
+    let p = Path::new(path);
+    if p.is_dir() {
+        return true;
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "zip" | "jar" | "war" | "apk" | "docx" | "xlsx" | "pptx" | "rar" | "7z" | "tar" | "gz"
+            | "tgz" | "bz2" | "xz"
+    )
+}
+
+#[tauri::command]
+fn take_pending_pair(state: State<'_, AppState>) -> Option<PendingPair> {
     state.pending.lock().ok().and_then(|mut guard| guard.take())
 }
 
@@ -221,7 +259,11 @@ pub fn run() {
     // back to the empty picker.
     let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     let pending = if args.len() >= 2 {
-        Some((args[0].clone(), args[1].clone()))
+        Some(PendingPair {
+            left: args[0].clone(),
+            right: args[1].clone(),
+            dir_mode: looks_like_tree(&args[0]) || looks_like_tree(&args[1]),
+        })
     } else {
         None
     };
@@ -253,6 +295,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             compare_files,
             get_rows,
+            compare_dirs,
             take_pending_pair
         ])
         .run(tauri::generate_context!())

@@ -16,8 +16,11 @@
 | CLI（文本 / JSON 报告 / 退出码） | ✅ |
 | Tauri + Vue 3 双栏界面：虚拟滚动、两侧行号对齐、跳到首处差异 | ✅ |
 | 行内字符级高亮（改动行内精确标出变了哪些字） | ✅ |
-| Word(.docx)、Excel(.xlsx)、图片对比 | 计划中（M2–M4） |
-| 目录比较、目录同步、三方合并 | 计划中（M4–M6） |
+| 目录比较：文件夹 ↔ 文件夹、文件夹 ↔ 归档、归档 ↔ 归档 | ✅ |
+| 归档当目录：zip / jar / apk / docx / xlsx / pptx（zip 容器） | ✅ |
+| 目录同步 | 计划中（M5） |
+| Word(.docx)、Excel(.xlsx)、图片对比视图 | 计划中（M2–M4） |
+| 三方合并 | 计划中（M6） |
 | 文件管理器右键菜单 | 计划中（M7） |
 
 `.doc` / `.xls` 等旧格式与任意二进制文件一律走二进制比较，不做结构解析。
@@ -62,6 +65,8 @@ fcmp <left> <right> [--mode auto|text|bin]
                     [--whitespace none|trailing|all]
                     [--ignore-case] [--ignore-blank]
                     [--context N] [--json] [--stats-only]
+
+fcmp <left> <right> --dir [--json] [--stats-only]
 ```
 
 退出码：`0` 一致、`1` 有差异、`2` 出错，可直接用于 CI。
@@ -70,6 +75,8 @@ fcmp <left> <right> [--mode auto|text|bin]
 fcmp a.txt b.txt --context 2
 fcmp a.txt b.txt --json > report.json
 fcmp a.dat b.dat --mode bin
+fcmp ./old ./new --dir
+fcmp ./old ./new.zip --dir          # 归档被当作目录展开比较
 ```
 
 JSON 报告字段：`mode`、`left`/`right`（路径、大小、行数、编码、换行符）、`stats`（added / removed / changed / hunks）、`hunks`（每块的 `tag` 与左右起止）。
@@ -94,10 +101,10 @@ powershell -File scripts/bench.ps1 -SizeMB 200
 ## 目录结构
 
 ```
-crates/fc-core     引擎：编码探测、行索引、差分、二进制比较
+crates/fc-core     引擎：编码探测、行索引、差分、二进制比较、目录/归档比较
 crates/fc-cli      fcmp 命令行
 fc-gui             Tauri 2 外壳 + Vue 3 前端
-fc-gui/src-tauri   命令层（compare_files / get_rows / take_pending_pair）
+fc-gui/src-tauri   命令层（compare_files / get_rows / compare_dirs / take_pending_pair）
 scripts            语料生成与基准脚本
 corpus             测试样本
 ```
@@ -107,12 +114,15 @@ corpus             测试样本
 - **前端不加载整份文件**：正文与差异都留在 Rust 侧，界面按可视窗口取行（`get_viewport`）。这是大文件仍能滚动的关键。
 - **单一表示**：所有文本先归一为 UTF-8 字节，行索引基于字节偏移，界面与差分只面对一种编码。
 - **二进制兜底**：含 NUL 或解析失败即进二进制视图，不弹解析错误。
+- **归档即目录**：目录比较先各自扫描成扁平清单（`rel`、类型、大小），再做差分。文件夹和 zip 走同一条路径，所以「文件夹 ↔ zip」「zip ↔ zip」不需要特例；后续接 rar/7z 只需新增一个 `Source` 实现。
+- **相同子树折叠**：内容完全一致的子目录在构建时就折叠成一行并记录条目数，大目录下界面行数不会爆炸。
 
-## 已知限制（M0）
+## 已知限制（M1 / M4）
 
 - 差分内存仍是短板：去掉归一化键的快速路径后，1 GB 文件峰值从 3.0 GB 降到 2.4 GB，但离「1 GB ≤ 300 MB」还很远。下一步要换成 xdiff 式「哈希锚点 + 只对变化区间做 Myers」，才可能压到文件大小量级。
-- 界面目前只支持文本文件；二进制、Word、Excel 视图在后续里程碑补。
-- 双栏已支持虚拟滚动与行级高亮，行内字符级高亮还没做。
+- 界面目前只有文本、目录两种视图；Word、Excel、图片的专用视图在后续里程碑补。
+- 归档当目录目前只认 zip 容器（zip / jar / war / apk / docx / xlsx / pptx），压缩方式支持 store、deflate、deflate64。`.rar`、`.7z`、`.tar`、`.gz` 会明确报「暂不支持」，在目录比较里只当作普通文件做二进制比较。
+- 目录比较是单线程 I/O，10 万文件以上的大目录会偏慢；条目上限 20 万，超过会截断并标记。
 - 未做增量刷新：外部修改文件后需重新比较。
 
 ## 许可
