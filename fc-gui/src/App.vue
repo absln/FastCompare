@@ -167,6 +167,20 @@ interface PendingPair {
   mode: string;
 }
 
+interface FileStamp {
+  size: number;
+  mtime_ms: number;
+}
+
+interface LoadedText {
+  path: string;
+  text: string;
+  lines: number;
+  size: number;
+  encoding: string;
+  eol: string;
+}
+
 interface MergeBlock {
   kind: "clean" | "left" | "right" | "conflict";
   base: string[];
@@ -597,6 +611,106 @@ async function saveMerge() {
   }
 }
 
+/* -------------------------------------- editing and auto refresh (M7) */
+
+const editing = ref(false);
+const editLeft = ref("");
+const editRight = ref("");
+const editActive = ref<"left" | "right">("left");
+const editDirty = ref({ left: false, right: false });
+/** Size:mtime of each side when the current comparison was made. */
+const stamps = ref({ left: "", right: "" });
+const refreshNotice = ref("");
+
+const fileName = (path: string) => path.split(/[\\/]/).pop() ?? path;
+
+async function stampOf(path: string): Promise<string> {
+  const stamp = await invoke<FileStamp | null>("file_stamp", { path });
+  return stamp ? `${stamp.size}:${stamp.mtime_ms}` : "";
+}
+
+async function rememberStamps() {
+  stamps.value = {
+    left: await stampOf(leftPath.value),
+    right: await stampOf(rightPath.value),
+  };
+}
+
+async function toggleEdit() {
+  if (editing.value) {
+    editing.value = false;
+    return;
+  }
+  if (!summary.value) return;
+  error.value = "";
+  try {
+    const [left, right] = await Promise.all([
+      invoke<LoadedText>("load_text", { path: leftPath.value }),
+      invoke<LoadedText>("load_text", { path: rightPath.value }),
+    ]);
+    editLeft.value = left.text;
+    editRight.value = right.text;
+    editDirty.value = { left: false, right: false };
+    editActive.value = "left";
+    editing.value = true;
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+async function revertEdit(side: "left" | "right") {
+  try {
+    const loaded = await invoke<LoadedText>("load_text", {
+      path: side === "left" ? leftPath.value : rightPath.value,
+    });
+    if (side === "left") editLeft.value = loaded.text;
+    else editRight.value = loaded.text;
+    editDirty.value[side] = false;
+    error.value = "";
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+/** Write whichever pane is active to a brand-new file; the originals stay untouched. */
+async function saveEditAs() {
+  const side = editActive.value;
+  const text = side === "left" ? editLeft.value : editRight.value;
+  try {
+    const target = await save({
+      title: `保存为第三份（${side === "left" ? "左" : "右"}侧内容）`,
+      defaultPath: `edited-${fileName(leftPath.value)}`,
+      filters: [{ name: "文本", extensions: ["txt", "md", "rs", "json", "yml", "toml", "*"] }],
+    });
+    if (typeof target !== "string") return;
+    await invoke("save_text", { path: target, text: text.endsWith("\n") ? text : `${text}\n` });
+    editing.value = false;
+    refreshNotice.value = `已把${side === "left" ? "左" : "右"}侧内容保存为 ${fileName(target)}`;
+    error.value = "";
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+/** Cheap poll: if either file changed on disk, re-run the comparison. */
+async function detectExternalChange() {
+  if (editing.value || busy.value || !summary.value) return;
+  if (mode.value !== "file" || !stamps.value.left) return;
+  const left = await stampOf(leftPath.value);
+  const right = await stampOf(rightPath.value);
+  if (left === stamps.value.left && right === stamps.value.right) return;
+  modePinned.value = true;
+  refreshNotice.value = "文件已在外部改动，已自动重新比较";
+  await compare();
+}
+
+watch(refreshNotice, (value) => {
+  if (!value) return;
+  setTimeout(() => {
+    if (refreshNotice.value === value) refreshNotice.value = "";
+  }, 4000);
+});
+
 async function pick(side: "left" | "right" | "base", kind: "file" | "dir" | "archive") {
   try {
     const selectedPath = await open({
@@ -669,6 +783,7 @@ async function compare() {
         left: leftPath.value,
         right: rightPath.value,
       });
+      stamps.value = { left: "", right: "" };
       sheetScrollTop.value = 0;
       await nextTick();
       if (sheetEl.value) {
@@ -683,6 +798,7 @@ async function compare() {
         left: leftPath.value,
         right: rightPath.value,
       });
+      stamps.value = { left: "", right: "" };
       imageDiffOn.value = false;
       return;
     }
@@ -715,6 +831,7 @@ async function compare() {
       viewportH.value = scrollEl.value.clientHeight;
     }
     await fetchWindow(true);
+    await rememberStamps();
   } catch (err) {
     summary.value = null;
     rows.value = [];
@@ -1169,6 +1286,7 @@ onMounted(async () => {
   // waits in the queue for its partner from a second Explorer click.
   await pollQueue();
   setInterval(pollQueue, 700);
+  setInterval(detectExternalChange, 2000);
 });
 </script>
 
@@ -1332,9 +1450,53 @@ onMounted(async () => {
         <button v-if="summary.first_diff_row !== null" class="link" @click="jumpToFirst">
           跳到首处差异
         </button>
+        <button v-if="!isDocxPair" class="link" @click="toggleEdit">编辑</button>
       </section>
 
-      <section ref="scrollEl" class="body" @scroll="onScroll">
+      <section v-if="refreshNotice" class="notebar">{{ refreshNotice }}</section>
+
+      <section v-if="editing" class="editbar">
+        <span class="dim">编辑中 · 原文件不会被改写 · 当前 <b>{{ editActive === "left" ? "左" : "右" }}</b></span>
+        <span v-if="editDirty.left || editDirty.right" class="dirty">有未保存的改动</span>
+        <span class="grow"></span>
+        <button @click="revertEdit('left')">重新载入左</button>
+        <button @click="revertEdit('right')">重新载入右</button>
+        <button class="link" @click="saveEditAs">保存为第三份…</button>
+        <button @click="toggleEdit">退出编辑</button>
+      </section>
+
+      <section v-if="editing" class="body editview">
+        <div class="editpane" :class="{ active: editActive === 'left' }">
+          <div class="edithead">
+            <b>左</b>
+            <span class="dim epath" :title="leftPath">{{ fileName(leftPath) }}</span>
+            <span class="grow"></span>
+            <span class="dim">{{ editLeft.split("\n").length }} 行</span>
+          </div>
+          <textarea
+            v-model="editLeft"
+            spellcheck="false"
+            @focus="editActive = 'left'"
+            @input="editActive = 'left'; editDirty.left = true"
+          ></textarea>
+        </div>
+        <div class="editpane" :class="{ active: editActive === 'right' }">
+          <div class="edithead">
+            <b>右</b>
+            <span class="dim epath" :title="rightPath">{{ fileName(rightPath) }}</span>
+            <span class="grow"></span>
+            <span class="dim">{{ editRight.split("\n").length }} 行</span>
+          </div>
+          <textarea
+            v-model="editRight"
+            spellcheck="false"
+            @focus="editActive = 'right'"
+            @input="editActive = 'right'; editDirty.right = true"
+          ></textarea>
+        </div>
+      </section>
+
+      <section v-else ref="scrollEl" class="body" @scroll="onScroll">
         <div v-if="!summary" class="placeholder">选择两个文件后点击「比较」</div>
         <div v-else class="spacer" :style="{ height: spacerHeight }">
           <div class="window" :style="{ transform: `translateY(${windowOffset})` }">

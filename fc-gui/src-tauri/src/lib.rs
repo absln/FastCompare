@@ -157,6 +157,67 @@ fn save_text(path: String, text: String) -> Result<(), String> {
     std::fs::write(Path::new(&path), text).map_err(|err| format!("{path}: {err}"))
 }
 
+/// Whole file as UTF-8 text, for the editable panes.
+#[derive(Serialize)]
+struct LoadedText {
+    path: String,
+    text: String,
+    lines: usize,
+    size: u64,
+    encoding: String,
+    eol: String,
+}
+
+/// Editing loads everything into the webview, so cap it.
+const EDIT_LIMIT: u64 = 32 * 1024 * 1024;
+
+#[tauri::command]
+fn load_text(path: String) -> Result<LoadedText, String> {
+    let file = TextFile::open(Path::new(&path)).map_err(|err| err.to_string())?;
+    if file.size > EDIT_LIMIT {
+        return Err(format!(
+            "{} 有 {:.1} MiB，超过编辑上限 32 MiB",
+            path,
+            file.size as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let text = (0..file.line_count())
+        .map(|idx| file.line(idx))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(LoadedText {
+        path,
+        lines: file.line_count(),
+        size: file.size,
+        encoding: file.encoding.label().to_string(),
+        eol: file.eol.label().to_string(),
+        text,
+    })
+}
+
+/// Size + modification time, used to notice edits made outside the app.
+#[derive(Serialize)]
+struct FileStamp {
+    size: u64,
+    mtime_ms: i64,
+}
+
+#[tauri::command]
+fn file_stamp(path: String) -> Option<FileStamp> {
+    let meta = std::fs::metadata(&path).ok()?;
+    let mtime = meta.modified().ok()?;
+    let mtime_ms = mtime
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis()
+        .try_into()
+        .ok()?;
+    Some(FileStamp {
+        size: meta.len(),
+        mtime_ms,
+    })
+}
+
 #[tauri::command]
 fn get_rows(start: usize, count: usize, state: State<'_, AppState>) -> Result<Vec<Row>, String> {
     let guard = state
@@ -624,6 +685,8 @@ pub fn run() {
             compare_xlsx,
             compare_merge,
             save_text,
+            load_text,
+            file_stamp,
             image_pair,
             get_rows,
             compare_dirs,
