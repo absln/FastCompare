@@ -1,7 +1,8 @@
 param(
   [Parameter(Mandatory)][string]$Left,
   [Parameter(Mandatory)][string]$Right,
-  [int]$Runs = 2
+  [int]$Runs = 2,
+  [string[]]$Extra = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,7 +12,7 @@ $out = Join-Path $root "bench-out\run-pair.out"
 
 foreach ($run in 1..$Runs) {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $proc = Start-Process -FilePath $exe -ArgumentList @($Left, $Right, "--stats-only") `
+  $proc = Start-Process -FilePath $exe -ArgumentList (@($Left, $Right, "--stats-only") + $Extra) `
     -NoNewWindow -PassThru -RedirectStandardOutput $out
   $peak = 0
   while (-not $proc.HasExited) {

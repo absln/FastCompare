@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
 use fc_core::diff::{diff_files, DiffOptions, DiffResult, Tag, WsPolicy};
+use fc_core::streamdiff::{self, LineReader, Pair, Scan};
 use fc_core::{binary, DirStatus, Error, FileInfo, Mode, TextFile, TextReport};
 #[derive(Parser, Debug)]
 #[command(
@@ -43,6 +44,11 @@ struct Cli {
     /// Only print the summary line
     #[arg(long)]
     stats_only: bool,
+
+    /// Force the memory-mapped pipeline (maps both files whole). Faster on
+    /// small inputs, but a 1 GB pair costs 2 GB of address space.
+    #[arg(long)]
+    mapped: bool,
 
     /// Compare two trees instead of two files (folders, or zip archives as trees)
     #[arg(long)]
@@ -152,6 +158,22 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         return binary_report(&cli);
     }
 
+    // Streaming first: it never maps the files, so peak memory is one 64-bit
+    // hash per line instead of the file pair. It reports itself out of scope
+    // for encodings and options it cannot reproduce byte for byte.
+    if !cli.mapped {
+        match streamdiff::probe_pair(&cli.left, &cli.right, &opts)? {
+            Pair::Ready(left, right) => return text_report_streamed(&cli, &left, &right),
+            Pair::Binary => {
+                if mode == Mode::Auto {
+                    return binary_report(&cli);
+                }
+                return Err(Box::new(Error::Binary(cli.left.clone())));
+            }
+            Pair::Fallback => {}
+        }
+    }
+
     match (TextFile::open(&cli.left), TextFile::open(&cli.right)) {
         (Ok(left), Ok(right)) => text_report(&cli, &left, &right, &opts),
         (Err(Error::Binary(_)), _) | (_, Err(Error::Binary(_))) if mode == Mode::Auto => {
@@ -179,7 +201,16 @@ fn text_report(
         };
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else if !cli.stats_only {
-        print_unified(left, right, &diff, cli.context);
+        let mut left_lines = Mapped(left);
+        let mut right_lines = Mapped(right);
+        print_unified(
+            &mut left_lines,
+            &mut right_lines,
+            &left.path.display().to_string(),
+            &right.path.display().to_string(),
+            &diff,
+            cli.context,
+        )?;
     }
 
     if !cli.json {
@@ -189,9 +220,84 @@ fn text_report(
     Ok(exit_code(diff.stats.hunks))
 }
 
-fn print_unified(left: &TextFile, right: &TextFile, diff: &DiffResult, context: usize) {
-    println!("--- {}", left.path.display());
-    println!("+++ {}", right.path.display());
+/// Same report, but the lines are pulled back out of the files on demand
+/// instead of being mapped up front.
+fn text_report_streamed(
+    cli: &Cli,
+    left: &Scan,
+    right: &Scan,
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let diff = streamdiff::diff_scans(left, right);
+
+    if cli.json {
+        let report = TextReport {
+            mode: "text",
+            left: left.info(),
+            right: right.info(),
+            stats: diff.stats,
+            hunks: diff.hunks.clone(),
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if !cli.stats_only {
+        let mut left_lines = Streamed(LineReader::new(left)?);
+        let mut right_lines = Streamed(LineReader::new(right)?);
+        print_unified(
+            &mut left_lines,
+            &mut right_lines,
+            &left.path.display().to_string(),
+            &right.path.display().to_string(),
+            &diff,
+            cli.context,
+        )?;
+    }
+
+    if !cli.json {
+        print_summary(&diff);
+    }
+
+    Ok(exit_code(diff.stats.hunks))
+}
+
+/// Where a printed line comes from: a mapped file or a checkpointed re-read.
+trait Lines {
+    fn count(&self) -> usize;
+    fn line(&mut self, index: usize) -> fc_core::Result<String>;
+}
+
+struct Mapped<'a>(&'a TextFile);
+
+impl Lines for Mapped<'_> {
+    fn count(&self) -> usize {
+        self.0.line_count()
+    }
+
+    fn line(&mut self, index: usize) -> fc_core::Result<String> {
+        Ok(self.0.line(index).to_string())
+    }
+}
+
+struct Streamed(LineReader);
+
+impl Lines for Streamed {
+    fn count(&self) -> usize {
+        self.0.lines()
+    }
+
+    fn line(&mut self, index: usize) -> fc_core::Result<String> {
+        self.0.line(index)
+    }
+}
+
+fn print_unified(
+    left: &mut dyn Lines,
+    right: &mut dyn Lines,
+    left_label: &str,
+    right_label: &str,
+    diff: &DiffResult,
+    context: usize,
+) -> fc_core::Result<()> {
+    println!("--- {left_label}");
+    println!("+++ {right_label}");
 
     let count = diff.hunks.len();
     for (index, hunk) in diff.hunks.iter().enumerate() {
@@ -202,13 +308,13 @@ fn print_unified(left: &TextFile, right: &TextFile, diff: &DiffResult, context: 
                 let len = hunk.left_len;
 
                 if prev_change && next_change && len > context * 2 {
-                    print_context(left, hunk.left_start, context);
+                    print_context(left, hunk.left_start, context)?;
                     println!("...");
-                    print_context(left, hunk.left_start + len - context, context);
+                    print_context(left, hunk.left_start + len - context, context)?;
                 } else if prev_change {
-                    print_context(left, hunk.left_start, context);
+                    print_context(left, hunk.left_start, context)?;
                 } else if next_change {
-                    print_context(left, hunk.left_start + len.saturating_sub(context), context);
+                    print_context(left, hunk.left_start + len.saturating_sub(context), context)?;
                 }
             }
             _ => {
@@ -220,21 +326,28 @@ fn print_unified(left: &TextFile, right: &TextFile, diff: &DiffResult, context: 
                     hunk.right_len
                 );
                 for offset in 0..hunk.left_len {
-                    println!("-{}", left.line(hunk.left_start + offset));
+                    println!("-{}", left.line(hunk.left_start + offset)?);
                 }
                 for offset in 0..hunk.right_len {
-                    println!("+{}", right.line(hunk.right_start + offset));
+                    println!("+{}", right.line(hunk.right_start + offset)?);
                 }
             }
         }
     }
+
+    Ok(())
 }
 
-fn print_context(file: &TextFile, start: usize, count: usize) {
-    let end = (start + count).min(file.line_count());
+fn print_context(
+    file: &mut dyn Lines,
+    start: usize,
+    count: usize,
+) -> fc_core::Result<()> {
+    let end = (start + count).min(file.count());
     for index in start..end {
-        println!(" {}", file.line(index));
+        println!(" {}", file.line(index)?);
     }
+    Ok(())
 }
 
 fn print_summary(diff: &DiffResult) {

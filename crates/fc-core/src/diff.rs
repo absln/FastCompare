@@ -43,7 +43,7 @@ pub struct Hunk {
     pub right_len: usize,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Stats {
     /// Lines only present on the right side (counted as `+` lines).
     pub added: usize,
@@ -216,7 +216,7 @@ fn identity(start: usize, len: usize) -> (usize, usize) {
     (start, len)
 }
 
-fn hunkify(
+pub(crate) fn hunkify(
     ops: &[DiffOp],
     left_lines: usize,
     right_lines: usize,

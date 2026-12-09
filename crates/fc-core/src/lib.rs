@@ -21,6 +21,7 @@ pub mod inline;
 pub mod merge;
 pub mod ops;
 pub mod preview;
+pub mod streamdiff;
 pub mod sync;
 pub mod textfile;
 
@@ -38,6 +39,7 @@ pub use merge::{merge, merge_files, render, MergeBlock, MergeKind, MergeResult};
 pub use office::{docx_lines, docx_text, xlsx_diff, CellDelta, CellKind, SheetDiff};
 pub use ops::{copy as copy_entry, delete as delete_entry, move_entry};
 pub use preview::{preview, Preview};
+pub use streamdiff::{diff_scans, LineReader, Pair, Scan};
 pub use sync::{sync_paths, Direction, SyncAction, SyncPlan, SyncResult, SyncState};
 pub use textfile::{Eol, TextFile};
 
