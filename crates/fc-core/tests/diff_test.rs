@@ -144,3 +144,42 @@ fn trailing_line_without_newline_counts() {
     assert_eq!(file.line_count(), 2);
     assert_eq!(file.line(1), "b");
 }
+
+#[test]
+fn identical_head_and_tail_are_trimmed() {
+    // Mirror the benchmark shape: one line inserted at the top of a long file.
+    let body: Vec<String> = (0..2000).map(|i| format!("line {i}")).collect();
+    let left_lines: Vec<&str> = body.iter().map(String::as_str).collect();
+    let mut right_owned = vec!["inserted".to_string()];
+    right_owned.extend(body.iter().cloned());
+    let right_lines: Vec<&str> = right_owned.iter().map(String::as_str).collect();
+
+    let diff = diff_slices(&left_lines, &right_lines, &DiffOptions::default());
+    assert_eq!(diff.stats.hunks, 1);
+    assert_eq!(diff.stats.added, 1);
+    assert_eq!(diff.stats.removed, 0);
+    // Only the insertion itself is a difference; the shared tail stays one block.
+    let changed = diff.hunks.iter().filter(|h| h.tag != Tag::Equal).count();
+    assert_eq!(changed, 1);
+}
+
+#[test]
+fn trimming_respects_whitespace_options() {
+    let left = ["a", "b  ", "c"];
+    let right = ["a", "b", "c"];
+    let clean = diff_slices(
+        &left,
+        &right,
+        &DiffOptions {
+            ws: WsPolicy::All,
+            ..Default::default()
+        },
+    );
+    assert_eq!(clean.stats.hunks, 0);
+    assert_eq!(
+        diff_slices(&left, &right, &DiffOptions::default())
+            .stats
+            .hunks,
+        1
+    );
+}

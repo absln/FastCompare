@@ -99,6 +99,97 @@ pub fn diff_files(left: &TextFile, right: &TextFile, opts: &DiffOptions) -> Diff
 }
 
 pub fn diff_slices(left: &[&str], right: &[&str], opts: &DiffOptions) -> DiffResult {
+    // Trim the identical head and tail before handing anything to Myers. A file
+    // that only gained a line at the top then costs one comparison per line and
+    // a tiny Myers run, instead of a full N x N search over all 6 million lines.
+    let max = left.len().min(right.len());
+    let mut prefix = 0;
+    while prefix < max && same_line(left[prefix], right[prefix], opts) {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    let shared = max - prefix;
+    while suffix < shared
+        && same_line(
+            left[left.len() - 1 - suffix],
+            right[right.len() - 1 - suffix],
+            opts,
+        )
+    {
+        suffix += 1;
+    }
+
+    let left_mid = &left[prefix..left.len() - suffix];
+    let right_mid = &right[prefix..right.len() - suffix];
+
+    if left_mid.is_empty() && right_mid.is_empty() {
+        let mut hunks = Vec::new();
+        if !left.is_empty() {
+            hunks.push(Hunk {
+                tag: Tag::Equal,
+                left_start: 0,
+                left_len: left.len(),
+                right_start: 0,
+                right_len: right.len(),
+            });
+        }
+        return DiffResult {
+            hunks,
+            stats: Stats::default(),
+            left_lines: left.len(),
+            right_lines: right.len(),
+        };
+    }
+
+    let inner = diff_range(left_mid, right_mid, opts);
+
+    let mut hunks = Vec::with_capacity(inner.hunks.len() + 2);
+    if prefix > 0 {
+        hunks.push(Hunk {
+            tag: Tag::Equal,
+            left_start: 0,
+            left_len: prefix,
+            right_start: 0,
+            right_len: prefix,
+        });
+    }
+    for hunk in inner.hunks {
+        hunks.push(Hunk {
+            tag: hunk.tag,
+            left_start: hunk.left_start + prefix,
+            left_len: hunk.left_len,
+            right_start: hunk.right_start + prefix,
+            right_len: hunk.right_len,
+        });
+    }
+    if suffix > 0 {
+        hunks.push(Hunk {
+            tag: Tag::Equal,
+            left_start: left.len() - suffix,
+            left_len: suffix,
+            right_start: right.len() - suffix,
+            right_len: suffix,
+        });
+    }
+
+    DiffResult {
+        hunks,
+        stats: inner.stats,
+        left_lines: left.len(),
+        right_lines: right.len(),
+    }
+}
+
+fn same_line(left: &str, right: &str, opts: &DiffOptions) -> bool {
+    if opts.plain() {
+        left == right
+    } else {
+        normalize(left, opts) == normalize(right, opts)
+    }
+}
+
+/// Myers over the part that actually differs; indices are relative to the slice.
+fn diff_range(left: &[&str], right: &[&str], opts: &DiffOptions) -> DiffResult {
     if opts.plain() {
         let diff = TextDiff::from_slices(left, right);
         return hunkify(diff.ops(), left.len(), right.len(), &identity, &identity);
