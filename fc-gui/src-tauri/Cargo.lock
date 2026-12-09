@@ -885,6 +885,7 @@ dependencies = [
  "chardetng",
  "chrono",
  "encoding_rs",
+ "filetime",
  "memmap2",
  "rar-reader",
  "serde",

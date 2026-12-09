@@ -16,6 +16,9 @@ pub mod diff;
 pub mod dirdiff;
 pub mod error;
 pub mod inline;
+pub mod ops;
+pub mod preview;
+pub mod sync;
 pub mod textfile;
 
 use std::path::Path;
@@ -27,6 +30,9 @@ pub use diff::{DiffOptions, Hunk, Stats, Tag, WsPolicy};
 pub use dirdiff::{compare_dirs, DirEntry, DirOptions, DirReport, DirStats, Status as DirStatus};
 pub use error::{Error, Result};
 pub use inline::{inline_segments, Segment};
+pub use ops::{copy as copy_entry, delete as delete_entry, move_entry};
+pub use preview::{preview, Preview};
+pub use sync::{sync_paths, Direction, SyncAction, SyncPlan, SyncResult, SyncState};
 pub use textfile::{Eol, TextFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -16,6 +16,7 @@ zip = { version = "2", default-features = false, features = ["deflate", "deflate
 sevenz-rust = "0.6.1"
 rar-reader = "0.1.0"
 tempfile = "3"
+filetime = "0.2"
 # ZIP stores DOS timestamps in local wall-clock time, so they need a real
 # timezone to become epoch milliseconds.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

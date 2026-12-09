@@ -223,6 +223,75 @@ fn compare_dirs(left: String, right: String) -> Result<DirReport, String> {
     .map_err(|err| err.to_string())
 }
 
+/// First screen of a single entry, read through the same source as the
+/// comparison so archives preview like folders.
+#[tauri::command]
+fn peek(base: String, rel: String) -> Result<fc_core::Preview, String> {
+    fc_core::preview::preview(
+        Path::new(&base),
+        &rel,
+        fc_core::preview::MAX_PREVIEW_BYTES,
+    )
+    .map_err(|err| err.to_string())
+}
+
+fn parse_direction(raw: &str) -> Result<fc_core::Direction, String> {
+    fc_core::Direction::parse(raw).ok_or_else(|| "方向必须是 l2r 或 r2l".to_string())
+}
+
+#[tauri::command]
+fn sync_plan(left: String, right: String, direction: String) -> Result<fc_core::SyncPlan, String> {
+    let dir = parse_direction(&direction)?;
+    let report = compare_dir_trees(
+        Path::new(&left),
+        Path::new(&right),
+        &DirOptions::plain(),
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(fc_core::sync::plan(&report, dir))
+}
+
+#[tauri::command]
+fn sync_apply(
+    left: String,
+    right: String,
+    direction: String,
+) -> Result<fc_core::SyncResult, String> {
+    let dir = parse_direction(&direction)?;
+    let report = compare_dir_trees(
+        Path::new(&left),
+        Path::new(&right),
+        &DirOptions::plain(),
+    )
+    .map_err(|err| err.to_string())?;
+    let plan = fc_core::sync::plan(&report, dir);
+    let (from, to) = match dir {
+        fc_core::Direction::LeftToRight => {
+            (Path::new(&left).to_path_buf(), Path::new(&right).to_path_buf())
+        }
+        fc_core::Direction::RightToLeft => {
+            (Path::new(&right).to_path_buf(), Path::new(&left).to_path_buf())
+        }
+    };
+    fc_core::sync::apply(&from, &to, &plan).map_err(|err| err.to_string())
+}
+
+/// One row, one path: used by the Del key and the copy / move buttons.
+#[tauri::command]
+fn row_delete(base: String, rel: String) -> Result<fc_core::SyncResult, String> {
+    fc_core::ops::delete(Path::new(&base), &rel).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn row_copy(from: String, to: String, rel: String) -> Result<fc_core::SyncResult, String> {
+    fc_core::ops::copy(Path::new(&from), Path::new(&to), &rel).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+fn row_move(from: String, to: String, rel: String) -> Result<fc_core::SyncResult, String> {
+    fc_core::ops::move_entry(Path::new(&from), Path::new(&to), &rel).map_err(|err| err.to_string())
+}
+
 #[derive(Serialize, Clone)]
 struct PendingPair {
     left: String,
@@ -296,7 +365,13 @@ pub fn run() {
             compare_files,
             get_rows,
             compare_dirs,
-            take_pending_pair
+            take_pending_pair,
+            peek,
+            sync_plan,
+            sync_apply,
+            row_delete,
+            row_copy,
+            row_move
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

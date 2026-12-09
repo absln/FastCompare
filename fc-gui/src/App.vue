@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 
@@ -80,6 +80,42 @@ interface DirReport {
   right_label: string;
 }
 
+interface Preview {
+  rel: string;
+  binary: boolean;
+  encoding: string;
+  truncated: boolean;
+  shown: number;
+  text: string;
+}
+
+interface SyncAction {
+  rel: string;
+  is_dir: boolean;
+  state: "create" | "overwrite" | "skip";
+  bytes: number;
+  subtree: number;
+  note: string;
+}
+
+interface SyncPlan {
+  actions: SyncAction[];
+  creates: number;
+  overwrites: number;
+  skipped: number;
+  dirs: number;
+  bytes: number;
+  from: string;
+  to: string;
+}
+
+interface OpResult {
+  copied_files: number;
+  created_dirs: number;
+  bytes: number;
+  errors: string[];
+}
+
 type ViewKey =
   | "all"
   | "diff"
@@ -152,6 +188,34 @@ const menuOpen = ref(false);
 const filterText = ref("");
 const selected = ref<string | null>(null);
 const light = ref(false);
+
+const peekOn = ref(false);
+const peekLeft = ref<Preview | null>(null);
+const peekRight = ref<Preview | null>(null);
+const peekError = ref("");
+const peekBusy = ref(false);
+
+// What an empty Peek slot says: a folder has no bytes worth showing, a one-sided
+// file simply has no counterpart on the other side.
+const emptyNote = computed(() => {
+  if (peekError.value) return peekError.value;
+  const entry = selectedEntry.value;
+  if (!entry) return "未选中行";
+  if (entry.is_dir) return "目录，无文件内容可预览";
+  return "此侧无此文件";
+});
+
+const planData = ref<SyncPlan | null>(null);
+const syncDir = ref<"l2r" | "r2l">("l2r");
+const syncBusy = ref(false);
+const opNote = ref("");
+
+const confirmBox = ref<{
+  kind: "delete" | "move";
+  rel: string;
+  dir: "l2r" | "r2l";
+  sides: ("left" | "right")[];
+} | null>(null);
 
 const canCompare = computed(() => !!leftPath.value && !!rightPath.value);
 const totalRows = computed(() => summary.value?.total_rows ?? 0);
@@ -388,6 +452,18 @@ async function compare() {
         dirScrollTop.value = 0;
         dirViewportH.value = dirScrollEl.value.clientHeight;
       }
+      // Land on the first row that actually differs (a file, so Peek has something
+      // to show), the way a person scans.
+      const first =
+        dirVisible.value.find((entry) => entry.status !== "same" && !entry.is_dir) ??
+        dirVisible.value.find((entry) => entry.status !== "same") ??
+        dirVisible.value[0] ??
+        null;
+      if (first) {
+        selected.value = first.rel;
+        scrollToRow(dirVisible.value.indexOf(first));
+      }
+      void loadPreview();
       return;
     }
 
@@ -513,6 +589,10 @@ function onKey(event: KeyboardEvent) {
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault();
     moveSelection(event.key === "ArrowDown" ? 1 : -1);
+  } else if (event.key === "Delete") {
+    if (!selected.value || confirmBox.value) return;
+    event.preventDefault();
+    askDelete();
   } else if (event.key === "Enter") {
     const entry = selectedEntry.value;
     if (entry?.is_dir && expandable.value.has(entry.rel)) toggleDir(entry.rel);
@@ -549,6 +629,189 @@ function onRowDouble(entry: DirEntry) {
 
 function toggleTheme() {
   light.value = !light.value;
+}
+
+// ---------------------------------------------------------------- peek
+
+let peekToken = 0;
+
+const bothPlainDirs = computed(
+  () => !ARCHIVE_EXT.test(leftPath.value) && !ARCHIVE_EXT.test(rightPath.value),
+);
+
+function sideHas(entry: DirEntry, side: "left" | "right"): boolean {
+  return side === "left" ? entry.status !== "right_only" : entry.status !== "left_only";
+}
+
+async function loadPreview() {
+  const token = ++peekToken;
+  const entry = selectedEntry.value;
+  if (!peekOn.value || !entry || entry.is_dir) {
+    peekLeft.value = null;
+    peekRight.value = null;
+    return;
+  }
+
+  peekBusy.value = true;
+  peekError.value = "";
+  try {
+    const wantLeft = sideHas(entry, "left");
+    const wantRight = sideHas(entry, "right");
+    if (!wantLeft) peekLeft.value = null;
+    if (!wantRight) peekRight.value = null;
+
+    const leftJob = wantLeft
+      ? invoke<Preview>("peek", { base: leftPath.value, rel: entry.rel })
+      : Promise.resolve(null);
+    const rightJob = wantRight
+      ? invoke<Preview>("peek", { base: rightPath.value, rel: entry.rel })
+      : Promise.resolve(null);
+    const [leftResult, rightResult] = await Promise.all([leftJob, rightJob]);
+    if (token !== peekToken) return;
+    if (leftResult) peekLeft.value = leftResult;
+    if (rightResult) peekRight.value = rightResult;
+  } catch (err) {
+    if (token === peekToken) peekError.value = String(err);
+  } finally {
+    if (token === peekToken) peekBusy.value = false;
+  }
+}
+
+function togglePeek() {
+  peekOn.value = !peekOn.value;
+  void loadPreview();
+}
+
+let peekTimer: number | undefined;
+watch([selected, peekOn, dirReport], () => {
+  window.clearTimeout(peekTimer);
+  peekTimer = window.setTimeout(() => void loadPreview(), 120);
+});
+
+// ---------------------------------------------------------------- sync / row ops
+
+function reportOp(label: string, result: OpResult) {
+  const skipped = result.errors.length ? `，${result.errors.length} 处失败` : "";
+  opNote.value = `${label}：${result.copied_files} 个文件 / ${result.created_dirs} 个目录，${fmtSize(
+    result.bytes,
+  )}${skipped}`;
+  if (result.errors.length) error.value = result.errors.join("；");
+}
+
+async function afterMutation(keepRel: string | null) {
+  await compare();
+  if (keepRel && dirReport.value?.entries.some((entry) => entry.rel === keepRel)) {
+    selected.value = keepRel;
+  }
+  await loadPreview();
+}
+
+function requestSync(dir: "l2r" | "r2l") {
+  if (!bothPlainDirs.value) {
+    error.value = "同步需要两侧都是真实目录；归档是只读的";
+    return;
+  }
+  syncDir.value = dir;
+  void invoke<SyncPlan>("sync_plan", {
+    left: leftPath.value,
+    right: rightPath.value,
+    direction: dir,
+  })
+    .then((next) => (planData.value = next))
+    .catch((err) => (error.value = String(err)));
+}
+
+async function runSync() {
+  if (!planData.value) return;
+  syncBusy.value = true;
+  error.value = "";
+  try {
+    const result = await invoke<OpResult>("sync_apply", {
+      left: leftPath.value,
+      right: rightPath.value,
+      direction: syncDir.value,
+    });
+    planData.value = null;
+    reportOp("已同步", result);
+    await afterMutation(selected.value);
+  } catch (err) {
+    error.value = String(err);
+  } finally {
+    syncBusy.value = false;
+  }
+}
+
+function askDelete() {
+  const entry = selectedEntry.value;
+  if (!entry) return;
+  const sides: ("left" | "right")[] = [];
+  if (sideHas(entry, "left")) sides.push("left");
+  if (sideHas(entry, "right")) sides.push("right");
+  confirmBox.value = { kind: "delete", rel: entry.rel, dir: "l2r", sides };
+}
+
+async function runDelete() {
+  const box = confirmBox.value;
+  if (!box) return;
+  confirmBox.value = null;
+  error.value = "";
+  try {
+    let last: OpResult | null = null;
+    for (const side of box.sides) {
+      const base = side === "left" ? leftPath.value : rightPath.value;
+      last = await invoke<OpResult>("row_delete", { base, rel: box.rel });
+    }
+    if (last) reportOp("已删除", last);
+    await afterMutation(null);
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+async function doCopy(dir: "l2r" | "r2l") {
+  const entry = selectedEntry.value;
+  if (!entry) return;
+  error.value = "";
+  const from = dir === "l2r" ? leftPath.value : rightPath.value;
+  const to = dir === "l2r" ? rightPath.value : leftPath.value;
+  try {
+    const result = await invoke<OpResult>("row_copy", { from, to, rel: entry.rel });
+    reportOp(`已复制${dir === "l2r" ? "到右侧" : "到左侧"}`, result);
+    await afterMutation(entry.rel);
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+function askMove(dir: "l2r" | "r2l") {
+  const entry = selectedEntry.value;
+  if (!entry) return;
+  confirmBox.value = { kind: "move", rel: entry.rel, dir, sides: [] };
+}
+
+async function runMove() {
+  const box = confirmBox.value;
+  if (!box) return;
+  confirmBox.value = null;
+  error.value = "";
+  const from = box.dir === "l2r" ? leftPath.value : rightPath.value;
+  const to = box.dir === "l2r" ? rightPath.value : leftPath.value;
+  try {
+    const result = await invoke<OpResult>("row_move", { from, to, rel: box.rel });
+    reportOp(`已移动到${box.dir === "l2r" ? "右侧" : "左侧"}`, result);
+    await afterMutation(null);
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+function confirmTargets(): string {
+  const box = confirmBox.value;
+  if (!box) return "";
+  if (box.kind === "move") {
+    return box.dir === "l2r" ? `左侧 → 右侧` : `右侧 → 左侧`;
+  }
+  return box.sides.map((side) => (side === "left" ? "左侧" : "右侧")).join(" 与 ") || "无";
 }
 
 function fmtSize(value: number | null): string {
@@ -651,6 +914,20 @@ onMounted(async () => {
       >⊟</button>
       <button class="iconbtn" title="交换左右" @click="swap">⇄</button>
       <button class="iconbtn" title="重新比较" :disabled="!canCompare || busy" @click="compare">⟳</button>
+      <template v-if="mode === 'dir'">
+        <button
+          class="iconbtn wide"
+          title="把左侧缺失与更新的内容补到右侧（不删除任何东西）"
+          :disabled="!dirReport || !bothPlainDirs"
+          @click="requestSync('l2r')"
+        >→ 同步</button>
+        <button
+          class="iconbtn wide"
+          title="把右侧缺失与更新的内容补到左侧（不删除任何东西）"
+          :disabled="!dirReport || !bothPlainDirs"
+          @click="requestSync('r2l')"
+        >← 同步</button>
+      </template>
       <button class="iconbtn" title="切换深浅色" @click="toggleTheme">{{ light ? "☾" : "☀" }}</button>
     </header>
 
@@ -667,6 +944,17 @@ onMounted(async () => {
         <button class="iconbtn" title="选择目录" @click="pick('right', 'dir')">📁</button>
         <button class="iconbtn" title="选择归档" @click="pick('right', 'archive')">🗜</button>
       </div>
+    </div>
+
+    <div v-if="mode === 'dir' && selectedEntry" class="actionbar">
+      <span class="sel" :title="selectedEntry.rel">选中 <b>{{ selectedEntry.rel }}</b></span>
+      <button @click="doCopy('l2r')">复制 →</button>
+      <button @click="askMove('l2r')">移动 →</button>
+      <button @click="doCopy('r2l')">← 复制</button>
+      <button @click="askMove('r2l')">← 移动</button>
+      <button class="danger" title="删除两侧副本（目录连子树）" @click="askDelete">删除 Del</button>
+      <span class="grow"></span>
+      <button :class="{ on: peekOn }" title="底部实时预览所选文件" @click="togglePeek">预览</button>
     </div>
 
     <p v-if="error" class="error">{{ error }}</p>
@@ -780,9 +1068,37 @@ onMounted(async () => {
         </div>
       </section>
 
+      <div v-if="peekOn" class="peek">
+        <div class="pk">
+          <div class="pkhead">
+            <span class="pkname">{{ selectedEntry?.rel ?? "" }}</span>
+            <span class="pkmeta">
+              {{ peekLeft ? (peekLeft.binary ? "二进制" : peekLeft.encoding) : "" }}
+            </span>
+            <span v-if="peekLeft?.truncated" class="pkwarn">已截断</span>
+          </div>
+          <pre v-if="peekLeft && !peekLeft.binary" class="pkbody">{{ peekLeft.text }}</pre>
+          <div v-else-if="peekLeft" class="pkempty">二进制内容，{{ fmtSize(peekLeft.shown) }}</div>
+          <div v-else class="pkempty">{{ peekBusy ? "读取中…" : peekError || emptyNote }}</div>
+        </div>
+        <div class="pk">
+          <div class="pkhead">
+            <span class="pkname">{{ peekRight ? selectedEntry?.rel ?? "" : "" }}</span>
+            <span class="pkmeta">
+              {{ peekRight ? (peekRight.binary ? "二进制" : peekRight.encoding) : "" }}
+            </span>
+            <span v-if="peekRight?.truncated" class="pkwarn">已截断</span>
+          </div>
+          <pre v-if="peekRight && !peekRight.binary" class="pkbody">{{ peekRight.text }}</pre>
+          <div v-else-if="peekRight" class="pkempty">二进制内容，{{ fmtSize(peekRight.shown) }}</div>
+          <div v-else class="pkempty">{{ peekBusy ? "读取中…" : emptyNote }}</div>
+        </div>
+      </div>
+
       <footer class="statusbar">
         <span class="grow">
-          <template v-if="dirReport">
+          <template v-if="opNote">{{ opNote }}</template>
+          <template v-else-if="dirReport">
             {{ dirReport.elapsed_ms }} ms · {{ VIEW_LABEL[view] }} · 显示 {{ dirVisible.length }} / {{ dirReport.entries.length }} 行
             <template v-if="hiddenCount > 0">（{{ hiddenCount }} 行被隐藏）</template>
             <template v-if="dirReport.truncated"> · 条目过多，已截断</template>
@@ -800,5 +1116,60 @@ onMounted(async () => {
         <span v-if="selectedEntry" class="selinfo">{{ selectedEntry.rel }}</span>
       </footer>
     </template>
+
+    <div v-if="planData" class="overlay" @click.self="planData = null">
+      <div class="dialog">
+        <h3>同步预览 · {{ syncDir === "l2r" ? "左 → 右" : "右 → 左" }}</h3>
+        <p class="sub">{{ planData.from }} → {{ planData.to }}</p>
+        <div class="counts">
+          新建 {{ planData.creates }} · 覆盖 {{ planData.overwrites }} · 目录 {{ planData.dirs }} · 跳过
+          {{ planData.skipped }} · 约 {{ fmtSize(planData.bytes) }}
+        </div>
+        <div class="list">
+          <div
+            v-for="action in planData.actions.slice(0, 200)"
+            :key="action.rel + action.state"
+            class="arow"
+            :class="action.state"
+          >
+            <span class="st">{{ action.state === "create" ? "+" : action.state === "overwrite" ? "±" : "·" }}</span>
+            <span class="r">{{ action.rel }}</span>
+            <span class="note">{{ action.note }}</span>
+          </div>
+          <div v-if="planData.actions.length > 200" class="more">
+            还有 {{ planData.actions.length - 200 }} 项未显示
+          </div>
+          <div v-if="!planData.actions.length" class="more">目标侧已经是最新的，无需操作</div>
+        </div>
+        <p class="hint">不会删除任何文件：只在目标侧新建与覆盖。</p>
+        <div class="buttons">
+          <button @click="planData = null">取消</button>
+          <button class="primary" :disabled="syncBusy || !planData.actions.length" @click="runSync">
+            {{ syncBusy ? "同步中…" : "执行" }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="confirmBox" class="overlay" @click.self="confirmBox = null">
+      <div class="dialog narrow">
+        <h3>{{ confirmBox.kind === "delete" ? "确认删除" : "确认移动" }}</h3>
+        <p class="path">{{ confirmBox.rel }}</p>
+        <p class="warn">
+          <template v-if="confirmBox.kind === 'delete'">
+            将从 {{ confirmTargets() }} 删除。目录会连同整棵子树删除，<b>不可恢复</b>。
+          </template>
+          <template v-else>
+            将从 {{ confirmTargets() }}。移动等于复制后删除源侧，<b>不可恢复</b>。
+          </template>
+        </p>
+        <div class="buttons">
+          <button @click="confirmBox = null">取消</button>
+          <button class="danger" @click="confirmBox.kind === 'delete' ? runDelete() : runMove()">
+            确认
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

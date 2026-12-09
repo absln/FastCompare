@@ -1,0 +1,102 @@
+//! Single-row operations between two folders: delete, copy, move.
+//!
+//! These act on one path at a time (a file or a whole subtree) and only ever
+//! between real folders – an archive is a read-only view, so writing into it
+//! is refused instead of failing halfway through.
+
+use std::fs;
+use std::path::Path;
+
+use crate::sync::{copy_file, copy_tree, SyncResult};
+
+fn require_dir(base: &Path, what: &str) -> std::io::Result<()> {
+    if base.is_dir() {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("{what} 不是真实目录（归档只读），无法修改"),
+    ))
+}
+
+/// Relative paths come from the comparison, but never trust them.
+fn safe_rel(rel: &str) -> std::io::Result<()> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.split('/').any(|part| part == ".." || part.is_empty())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("非法路径：{rel}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Delete a file, or a whole directory subtree. Returns how many entries went.
+pub fn delete(base: &Path, rel: &str) -> std::io::Result<SyncResult> {
+    safe_rel(rel)?;
+    require_dir(base, "目标")?;
+    let path = base.join(rel);
+
+    let mut result = SyncResult::default();
+    let meta = fs::symlink_metadata(&path)?;
+    if meta.is_dir() {
+        count_tree(&path, &mut result)?;
+        fs::remove_dir_all(&path)?;
+    } else {
+        result.copied_files += 1;
+        result.bytes += meta.len();
+        fs::remove_file(&path)?;
+    }
+    Ok(result)
+}
+
+/// Copy one entry (and its subtree) onto the other side, overwriting it.
+pub fn copy(from: &Path, to: &Path, rel: &str) -> std::io::Result<SyncResult> {
+    safe_rel(rel)?;
+    require_dir(from, "源")?;
+    require_dir(to, "目标")?;
+    fs::create_dir_all(to)?;
+
+    let source = from.join(rel);
+    let target = to.join(rel);
+    let mut result = SyncResult::default();
+    if fs::symlink_metadata(&source)?.is_dir() {
+        copy_tree(&source, &target, &mut result)?;
+    } else {
+        copy_file(&source, &target, &mut result)?;
+    }
+    Ok(result)
+}
+
+/// Copy first, delete second – a failed copy leaves the source untouched.
+pub fn move_entry(from: &Path, to: &Path, rel: &str) -> std::io::Result<SyncResult> {
+    let moved = copy(from, to, rel)?;
+    let removed = delete(from, rel)?;
+    Ok(SyncResult {
+        copied_files: moved.copied_files,
+        created_dirs: moved.created_dirs,
+        bytes: moved.bytes,
+        errors: removed
+            .errors
+            .into_iter()
+            .chain(moved.errors)
+            .collect(),
+    })
+}
+
+fn count_tree(path: &Path, result: &mut SyncResult) -> std::io::Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            result.created_dirs += 1;
+            count_tree(&entry.path(), result)?;
+        } else {
+            result.copied_files += 1;
+            result.bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    Ok(())
+}
