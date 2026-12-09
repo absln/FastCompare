@@ -22,10 +22,12 @@ struct Session {
 #[derive(Default)]
 struct AppState {
     session: Mutex<Option<Session>>,
-    /// File pair handed over on the command line (`fcmp-gui.exe a b`), used by
-    /// the shell integration once it exists and handy for scripted checks.
-    pending: Mutex<Option<PendingPair>>,
+    /// Paths handed over by launches after the first one (one per Explorer
+    /// "compare" click); two of them make a pair.
+    queue: Queue,
 }
+
+type Queue = std::sync::Arc<Mutex<Vec<String>>>;
 
 #[derive(Serialize)]
 struct Summary {
@@ -65,7 +67,37 @@ fn compare_files(
 ) -> Result<Summary, String> {
     let left_file = TextFile::open(Path::new(&left)).map_err(|err| err.to_string())?;
     let right_file = TextFile::open(Path::new(&right)).map_err(|err| err.to_string())?;
+    start_session(left_file, right_file, &state)
+}
 
+/// Word documents: paragraphs become lines, then everything downstream (diff,
+/// viewport, inline highlight) is the ordinary text pipeline.
+#[tauri::command]
+fn compare_docx(
+    left: String,
+    right: String,
+    state: State<'_, AppState>,
+) -> Result<Summary, String> {
+    let left_file = docx_text_file(&left)?;
+    let right_file = docx_text_file(&right)?;
+    start_session(left_file, right_file, &state)
+}
+
+fn docx_text_file(path: &str) -> Result<TextFile, String> {
+    let lines = fc_core::docx_lines(Path::new(path)).map_err(|err| err.to_string())?;
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    TextFile::from_bytes(std::path::PathBuf::from(path), text.into_bytes())
+        .map_err(|err| err.to_string())
+}
+
+fn start_session(
+    left_file: TextFile,
+    right_file: TextFile,
+    state: &State<'_, AppState>,
+) -> Result<Summary, String> {
     let diff = diff_files(&left_file, &right_file, &DiffOptions::default());
 
     let mut hunk_rows = Vec::with_capacity(diff.hunks.len() + 1);
@@ -102,6 +134,12 @@ fn compare_files(
     });
 
     Ok(summary)
+}
+
+/// Workbook cells, compared one cell at a time.
+#[tauri::command]
+fn compare_xlsx(left: String, right: String) -> Result<fc_core::SheetDiff, String> {
+    fc_core::xlsx_diff(Path::new(&left), Path::new(&right)).map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -292,56 +330,260 @@ fn row_move(from: String, to: String, rel: String) -> Result<fc_core::SyncResult
     fc_core::ops::move_entry(Path::new(&from), Path::new(&to), &rel).map_err(|err| err.to_string())
 }
 
+#[derive(Serialize)]
+struct ImageSide {
+    path: String,
+    /// `data:image/png;base64,…`, ready for `<img src>`.
+    data_url: String,
+    info: fc_core::ImageInfo,
+    identical: bool,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ImagePair {
+    left: ImageSide,
+    right: ImageSide,
+    /// Byte-for-byte equality, decided in Rust; the view also offers a pixel
+    /// difference for pictures that differ only in metadata.
+    identical: bool,
+    /// True when both sides decoded to the same pixel dimensions.
+    same_size: bool,
+}
+
+/// Bigger than this and we refuse to inflate it into a data URL.
+const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[tauri::command]
+fn image_pair(left: String, right: String) -> Result<ImagePair, String> {
+    let left_side = image_side(&left)?;
+    let right_side = image_side(&right)?;
+    let identical = left_side.identical && right_side.identical;
+    let same_size = left_side.info.width == right_side.info.width
+        && left_side.info.height == right_side.info.height
+        && left_side.info.width > 0;
+    Ok(ImagePair {
+        left: left_side,
+        right: right_side,
+        identical,
+        same_size,
+    })
+}
+
+fn image_side(path: &str) -> Result<ImageSide, String> {
+    let info = fc_core::image_info::info(Path::new(path)).map_err(|err| err.to_string())?;
+    if info.bytes > MAX_IMAGE_BYTES {
+        return Ok(ImageSide {
+            path: path.to_string(),
+            data_url: String::new(),
+            info,
+            identical: false,
+            error: Some("图片超过 64 MB，未载入预览".to_string()),
+        });
+    }
+    let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
+    let mime = match info.format_label {
+        "PNG" => "image/png",
+        "JPEG" => "image/jpeg",
+        "GIF" => "image/gif",
+        "BMP" => "image/bmp",
+        "WebP" => "image/webp",
+        "ICO" => "image/x-icon",
+        _ => "application/octet-stream",
+    };
+    Ok(ImageSide {
+        path: path.to_string(),
+        data_url: format!("data:{mime};base64,{}", base64(&bytes)),
+        info,
+        identical: true,
+        error: None,
+    })
+}
+
+/// Minimal base64: avoids a dependency for the one place that needs it.
+fn base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len() / 3 * 4 + 4);
+    for chunk in data.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).map(|b| u32::from(*b)).unwrap_or(0);
+        let b2 = chunk.get(2).map(|b| u32::from(*b)).unwrap_or(0);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// What the shell integration should open: decided by extension, so a second
+/// Explorer click lands in the right view without touching the mode buttons.
+fn suggest_mode(left: &str, right: &str) -> &'static str {
+    let ext = |path: &str| {
+        Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    let l = ext(left);
+    let r = ext(right);
+    let tree = |e: &str| {
+        matches!(
+            e,
+            "zip" | "jar" | "war" | "apk" | "pptx" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2"
+                | "xz"
+        )
+    };
+    if Path::new(left).is_dir() || Path::new(right).is_dir() || tree(&l) || tree(&r) {
+        return "dir";
+    }
+    if l == "xlsx" && r == "xlsx" {
+        return "xlsx";
+    }
+    if fc_core::is_image(Path::new(left)) && fc_core::is_image(Path::new(right)) {
+        return "image";
+    }
+    "file"
+}
+
 #[derive(Serialize, Clone)]
 struct PendingPair {
     left: String,
     right: String,
     /// True when both sides should be compared as trees (folder or archive).
     dir_mode: bool,
-}
-
-fn looks_like_tree(path: &str) -> bool {
-    let p = Path::new(path);
-    if p.is_dir() {
-        return true;
-    }
-    let ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(
-        ext.as_str(),
-        "zip" | "jar" | "war" | "apk" | "docx" | "xlsx" | "pptx" | "rar" | "7z" | "tar" | "gz"
-            | "tgz" | "bz2" | "xz"
-    )
+    /// `dir` / `docx` / `xlsx` / `image` / `file`.
+    mode: &'static str,
 }
 
 #[tauri::command]
 fn take_pending_pair(state: State<'_, AppState>) -> Option<PendingPair> {
-    state.pending.lock().ok().and_then(|mut guard| guard.take())
+    // Two paths queued up (each right-click launches us once) become a pair.
+    let mut queue = state.queue.lock().ok()?;
+    if queue.len() < 2 {
+        return None;
+    }
+    let left = queue.remove(0);
+    let right = queue.remove(0);
+    Some(PendingPair {
+        mode: suggest_mode(&left, &right),
+        dir_mode: suggest_mode(&left, &right) == "dir",
+        left,
+        right,
+    })
+}
+
+/// What is waiting for a partner, so the window can say so instead of looking
+/// stuck after a single right-click.
+#[derive(Serialize)]
+struct QueueHint {
+    paths: Vec<String>,
+}
+
+#[tauri::command]
+fn pending_hint(state: State<'_, AppState>) -> Option<QueueHint> {
+    let queue = state.queue.lock().ok()?;
+    if queue.is_empty() {
+        return None;
+    }
+    Some(QueueHint {
+        paths: queue.clone(),
+    })
+}
+
+#[tauri::command]
+fn clear_queue(state: State<'_, AppState>) {
+    if let Ok(mut queue) = state.queue.lock() {
+        queue.clear();
+    }
+}
+
+/// `%TEMP%\fcmp-gui.port` holds the port of the running instance.
+fn instance_file() -> std::path::PathBuf {
+    std::env::temp_dir().join("fcmp-gui.port")
+}
+
+/// Hand the paths to the instance that is already running.
+fn forward_to_running(args: &[String]) -> bool {
+    let Some(port) = std::fs::read_to_string(instance_file())
+        .ok()
+        .and_then(|text| text.trim().parse::<u16>().ok())
+    else {
+        return false;
+    };
+    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    use std::io::Write;
+    let payload = format!("{}\n", args.join("\n"));
+    stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+/// Own the single-instance port and push incoming paths into the queue.
+fn start_listener(queue: Queue) {
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", 0)) {
+        Ok(listener) => listener,
+        Err(_) => return,
+    };
+    let Ok(port) = listener.local_addr().map(|addr| addr.port()) else {
+        return;
+    };
+    let _ = std::fs::write(instance_file(), port.to_string());
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut payload = String::new();
+            let mut stream = stream;
+            // The sender closes right after writing, so this reads to EOF.
+            let _ = std::io::Read::read_to_string(&mut stream, &mut payload);
+            if let Ok(mut queue) = queue.lock() {
+                for line in payload.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    queue.push(line.to_string());
+                }
+            }
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // `fcmp-gui.exe <left> <right>` preloads a comparison; anything else falls
-    // back to the empty picker.
-    let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
-    let pending = if args.len() >= 2 {
-        Some(PendingPair {
-            left: args[0].clone(),
-            right: args[1].clone(),
-            dir_mode: looks_like_tree(&args[0]) || looks_like_tree(&args[1]),
-        })
-    } else {
-        None
-    };
+    // `fcmp-gui.exe <left> <right>` preloads a comparison; a single path (what
+    // Explorer's context menu sends) waits in the queue for its partner.
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+
+    if !args.is_empty() && forward_to_running(&args) {
+        // Another window already owns this session: it got the paths, we exit.
+        return;
+    }
+
+    let queue: Queue = std::sync::Arc::new(Mutex::new(Vec::new()));
+    start_listener(queue.clone());
+
+    // Both shapes go into the same queue: two paths are a ready pair, one path
+    // waits for its partner.
+    if let Ok(mut guard) = queue.lock() {
+        guard.extend(args.iter().take(2).cloned());
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             session: Mutex::default(),
-            pending: Mutex::new(pending),
+            queue,
         })
         .setup(|app| {
             // Fit the window to the actual monitor: a fixed logical size is
@@ -363,9 +605,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             compare_files,
+            compare_docx,
+            compare_xlsx,
+            image_pair,
             get_rows,
             compare_dirs,
             take_pending_pair,
+            pending_hint,
+            clear_queue,
             peek,
             sync_plan,
             sync_apply,

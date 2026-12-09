@@ -87,6 +87,14 @@ impl TextFile {
         Self::from_data(data, path.to_path_buf(), size)
     }
 
+    /// Build a text view from bytes we synthesized ourselves (for example the
+    /// paragraphs pulled out of a `.docx`), so synthesized documents go through
+    /// exactly the same diff and viewport code as real files.
+    pub fn from_bytes(path: PathBuf, bytes: Vec<u8>) -> Result<Self> {
+        let size = bytes.len() as u64;
+        Self::from_data(Data::Owned(bytes), path, size)
+    }
+
     fn from_data(data: Data, path: PathBuf, size: u64) -> Result<Self> {
         let plan = {
             let bytes = data.as_slice();

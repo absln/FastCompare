@@ -5,7 +5,8 @@ import { open } from "@tauri-apps/plugin-dialog";
 
 type Tag = "equal" | "insert" | "delete" | "replace";
 type DirStatus = "same" | "left_only" | "right_only" | "different";
-type Mode = "file" | "dir";
+/** `docx` renders through the text view; `sheet` and `image` have their own panes. */
+type Mode = "file" | "dir" | "sheet" | "image";
 
 interface FileInfo {
   path: string;
@@ -116,6 +117,56 @@ interface OpResult {
   errors: string[];
 }
 
+interface CellDelta {
+  addr: string;
+  sheet: string;
+  left: string | null;
+  right: string | null;
+  kind: "same" | "different" | "left_only" | "right_only";
+}
+
+interface SheetDiff {
+  cells: CellDelta[];
+  sheets: string[];
+  same: number;
+  different: number;
+  left_only: number;
+  right_only: number;
+  truncated: boolean;
+}
+
+interface ImageInfo {
+  path: string;
+  format: string;
+  format_label: string;
+  width: number;
+  height: number;
+  bytes: number;
+}
+
+interface ImageSide {
+  path: string;
+  data_url: string;
+  info: ImageInfo;
+  identical: boolean;
+  error: string | null;
+}
+
+interface ImagePair {
+  left: ImageSide;
+  right: ImageSide;
+  identical: boolean;
+  same_size: boolean;
+}
+
+interface PendingPair {
+  left: string;
+  right: string;
+  dir_mode: boolean;
+  /** `dir` / `xlsx` / `image` / `file` (decided in Rust from the extension). */
+  mode: string;
+}
+
 type ViewKey =
   | "all"
   | "diff"
@@ -165,12 +216,27 @@ const OVERSCAN = 8;
 const ARCHIVE_EXT = /\.(zip|jar|war|apk|docx|xlsx|pptx|rar|7z)$/i;
 
 const mode = ref<Mode>("file");
+/** Set as soon as the user picks a mode by hand; until then extensions decide. */
+const modePinned = ref(false);
 const leftPath = ref("");
 const rightPath = ref("");
 const summary = ref<Summary | null>(null);
 const rows = ref<Row[]>([]);
 const error = ref("");
 const busy = ref(false);
+
+const sheet = ref<SheetDiff | null>(null);
+const sheetDiffOnly = ref(false);
+const sheetEl = ref<HTMLElement | null>(null);
+const sheetScrollTop = ref(0);
+const sheetViewportH = ref(600);
+
+const imagePair = ref<ImagePair | null>(null);
+const imageDiffOn = ref(false);
+const diffCanvas = ref<HTMLCanvasElement | null>(null);
+
+/** Paths sent by Explorer clicks that still wait for a partner. */
+const queueHint = ref<string[]>([]);
 
 const scrollEl = ref<HTMLElement | null>(null);
 const scrollTop = ref(0);
@@ -398,13 +464,58 @@ let ticking = false;
 
 function switchMode(next: Mode) {
   if (mode.value === next) return;
+  modePinned.value = true;
   mode.value = next;
   error.value = "";
   summary.value = null;
   rows.value = [];
   dirReport.value = null;
+  sheet.value = null;
+  imagePair.value = null;
   dirCollapsed.value = new Set();
   selected.value = null;
+}
+
+const DOCX_EXT = /\.docx$/i;
+const XLSX_EXT = /\.xlsx$/i;
+const IMAGE_EXT = /\.(png|jpe?g|gif|bmp|webp|ico|tiff?)$/i;
+
+/** Office and picture pairs get their own view without the user choosing. */
+function inferMode(left: string, right: string): Mode {
+  if (XLSX_EXT.test(left) && XLSX_EXT.test(right)) return "sheet";
+  if (IMAGE_EXT.test(left) && IMAGE_EXT.test(right)) return "image";
+  return "file";
+}
+
+/** Word documents keep the text view but are compared paragraph by paragraph. */
+const isDocxPair = computed(
+  () => DOCX_EXT.test(leftPath.value) && DOCX_EXT.test(rightPath.value),
+);
+
+const canSheet = computed(
+  () => XLSX_EXT.test(leftPath.value) && XLSX_EXT.test(rightPath.value),
+);
+const canImage = computed(
+  () => IMAGE_EXT.test(leftPath.value) && IMAGE_EXT.test(rightPath.value),
+);
+
+/** Difference-only by default would hide the "same" context people scan for. */
+const sheetVisible = computed(() => {
+  const cells = sheet.value?.cells ?? [];
+  return sheetDiffOnly.value ? cells.filter((cell) => cell.kind !== "same") : cells;
+});
+const sheetSpacer = computed(() => `${sheetVisible.value.length * DIR_ROW_H}px`);
+const sheetWindowStart = computed(() =>
+  Math.max(0, Math.floor(sheetScrollTop.value / DIR_ROW_H) - OVERSCAN),
+);
+const sheetWindowOffset = computed(() => `${sheetWindowStart.value * DIR_ROW_H}px`);
+const sheetWindow = computed(() => {
+  const count = Math.ceil(sheetViewportH.value / DIR_ROW_H) + OVERSCAN * 2;
+  return sheetVisible.value.slice(sheetWindowStart.value, sheetWindowStart.value + count);
+});
+
+function onSheetScroll(event: Event) {
+  sheetScrollTop.value = (event.target as HTMLElement).scrollTop;
 }
 
 async function pick(side: "left" | "right", kind: "file" | "dir" | "archive") {
@@ -438,6 +549,12 @@ async function compare() {
   busy.value = true;
   error.value = "";
   try {
+    // Extensions win unless the user pressed a mode button for this pair.
+    if (!modePinned.value) {
+      const inferred = inferMode(leftPath.value, rightPath.value);
+      if (inferred !== mode.value && mode.value !== "dir") mode.value = inferred;
+    }
+
     if (mode.value === "dir") {
       const report = await invoke<DirReport>("compare_dirs", {
         left: leftPath.value,
@@ -467,7 +584,32 @@ async function compare() {
       return;
     }
 
-    summary.value = await invoke<Summary>("compare_files", {
+    if (mode.value === "sheet") {
+      sheet.value = await invoke<SheetDiff>("compare_xlsx", {
+        left: leftPath.value,
+        right: rightPath.value,
+      });
+      sheetScrollTop.value = 0;
+      await nextTick();
+      if (sheetEl.value) {
+        sheetEl.value.scrollTop = 0;
+        sheetViewportH.value = sheetEl.value.clientHeight;
+      }
+      return;
+    }
+
+    if (mode.value === "image") {
+      imagePair.value = await invoke<ImagePair>("image_pair", {
+        left: leftPath.value,
+        right: rightPath.value,
+      });
+      imageDiffOn.value = false;
+      return;
+    }
+
+
+    const command = isDocxPair.value ? "compare_docx" : "compare_files";
+    summary.value = await invoke<Summary>(command, {
       left: leftPath.value,
       right: rightPath.value,
     });
@@ -834,23 +976,108 @@ function fmtFullTime(ms: number | null): string {
   return date.toLocaleString("zh-CN", { hour12: false });
 }
 
+/** Pixel difference of the two pictures: red where the pixels disagree. */
+async function paintImageDiff() {
+  const pair = imagePair.value;
+  const canvas = diffCanvas.value;
+  if (!pair || !canvas) return;
+  const load = (url: string) =>
+    new Promise<HTMLImageElement | null>((resolve) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => resolve(null);
+      image.src = url;
+    });
+  const [left, right] = await Promise.all([load(pair.left.data_url), load(pair.right.data_url)]);
+  if (!left || !right) return;
+
+  const width = Math.max(left.naturalWidth, right.naturalWidth);
+  const height = Math.max(left.naturalHeight, right.naturalHeight);
+  if (width === 0 || height === 0) return;
+  canvas.width = width;
+  canvas.height = height;
+
+  const scratch = document.createElement("canvas");
+  scratch.width = width;
+  scratch.height = height;
+  const scratchCtx = scratch.getContext("2d");
+  const ctx = canvas.getContext("2d");
+  if (!scratchCtx || !ctx) return;
+
+  const sample = (image: HTMLImageElement) => {
+    scratchCtx.clearRect(0, 0, width, height);
+    scratchCtx.drawImage(image, 0, 0);
+    return scratchCtx.getImageData(0, 0, width, height).data;
+  };
+  const leftPixels = sample(left);
+  const rightPixels = sample(right);
+
+  const out = ctx.createImageData(width, height);
+  for (let i = 0; i < out.data.length; i += 4) {
+    const leftAlpha = leftPixels[i + 3];
+    const rightAlpha = rightPixels[i + 3];
+    const red = Math.abs(leftPixels[i] - rightPixels[i]);
+    const green = Math.abs(leftPixels[i + 1] - rightPixels[i + 1]);
+    const blue = Math.abs(leftPixels[i + 2] - rightPixels[i + 2]);
+    const moved = leftAlpha !== rightAlpha || red + green + blue > 24;
+    if (moved) {
+      out.data[i] = 255;
+      out.data[i + 1] = 64;
+      out.data[i + 2] = 64;
+      out.data[i + 3] = 255;
+    } else {
+      // Unchanged pixels stay visible but greyed out, so the shape is readable.
+      out.data[i] = 64;
+      out.data[i + 1] = 64;
+      out.data[i + 2] = 64;
+      out.data[i + 3] = 255;
+    }
+  }
+  ctx.putImageData(out, 0, 0);
+}
+
+async function toggleImageDiff() {
+  imageDiffOn.value = !imageDiffOn.value;
+  if (!imageDiffOn.value) return;
+  await nextTick();
+  await paintImageDiff();
+}
+
+/** Poll for paths delivered by Explorer: two of them make a comparison. */
+async function pollQueue() {
+  try {
+    const hint = await invoke<{ paths: string[] } | null>("pending_hint");
+    queueHint.value = hint?.paths ?? [];
+    const pending = await invoke<PendingPair | null>("take_pending_pair");
+    if (!pending) return;
+    leftPath.value = pending.left;
+    rightPath.value = pending.right;
+    modePinned.value = false;
+    mode.value = ({ dir: "dir", xlsx: "sheet", sheet: "sheet", image: "image" } as Record<string, Mode>)[
+      pending.mode
+    ] ?? "file";
+    queueHint.value = [];
+    await compare();
+  } catch {
+    // The poll must never break the window; a bad path simply shows up later.
+  }
+}
+
+async function dismissQueue() {
+  queueHint.value = [];
+  await invoke("clear_queue");
+}
+
 onMounted(async () => {
   if (scrollEl.value) viewportH.value = scrollEl.value.clientHeight;
   if (dirScrollEl.value) dirViewportH.value = dirScrollEl.value.clientHeight;
   window.addEventListener("keydown", onKey);
   window.addEventListener("click", () => (menuOpen.value = false));
 
-  // Paths passed on the command line open straight into a comparison; folders
-  // and archives land in directory mode.
-  const pending = await invoke<{ left: string; right: string; dir_mode: boolean } | null>(
-    "take_pending_pair",
-  );
-  if (pending) {
-    mode.value = pending.dir_mode ? "dir" : "file";
-    leftPath.value = pending.left;
-    rightPath.value = pending.right;
-    await compare();
-  }
+  // Paths passed on the command line open straight into a comparison; one path
+  // waits in the queue for its partner from a second Explorer click.
+  await pollQueue();
+  setInterval(pollQueue, 700);
 });
 </script>
 
@@ -862,6 +1089,18 @@ onMounted(async () => {
       <div class="seg">
         <button :class="{ on: mode === 'file' }" @click="switchMode('file')">文件</button>
         <button :class="{ on: mode === 'dir' }" @click="switchMode('dir')">目录</button>
+        <button
+          :class="{ on: mode === 'sheet' }"
+          :disabled="!canSheet"
+          title="两个 .xlsx：按单元格比较"
+          @click="switchMode('sheet')"
+        >表格</button>
+        <button
+          :class="{ on: mode === 'image' }"
+          :disabled="!canImage"
+          title="两张图片：并排与像素差分"
+          @click="switchMode('image')"
+        >图片</button>
       </div>
 
       <div v-if="mode === 'dir'" class="seg views">
@@ -946,6 +1185,14 @@ onMounted(async () => {
       </div>
     </div>
 
+    <div v-if="queueHint.length" class="queuebar">
+      <span class="qk">已收到</span>
+      <span class="qp" :title="queueHint[queueHint.length - 1]">{{ queueHint[queueHint.length - 1] }}</span>
+      <span class="qh">再「比较」右键另一个文件或目录即可配对</span>
+      <span class="grow"></span>
+      <button @click="dismissQueue">清除</button>
+    </div>
+
     <div v-if="mode === 'dir' && selectedEntry" class="actionbar">
       <span class="sel" :title="selectedEntry.rel">选中 <b>{{ selectedEntry.rel }}</b></span>
       <button @click="doCopy('l2r')">复制 →</button>
@@ -961,9 +1208,16 @@ onMounted(async () => {
 
     <template v-if="mode === 'file'">
       <section v-if="summary" class="meta">
-        <span class="dim">{{ summary.left.encoding }} · {{ summary.left.eol }} · {{ summary.left.lines }} 行</span>
-        <span class="dim">→</span>
-        <span class="dim">{{ summary.right.encoding }} · {{ summary.right.eol }} · {{ summary.right.lines }} 行</span>
+        <template v-if="isDocxPair">
+          <span class="dim">Word 段落 · {{ summary.left.lines }} 段</span>
+          <span class="dim">→</span>
+          <span class="dim">Word 段落 · {{ summary.right.lines }} 段</span>
+        </template>
+        <template v-else>
+          <span class="dim">{{ summary.left.encoding }} · {{ summary.left.eol }} · {{ summary.left.lines }} 行</span>
+          <span class="dim">→</span>
+          <span class="dim">{{ summary.right.encoding }} · {{ summary.right.eol }} · {{ summary.right.lines }} 行</span>
+        </template>
         <span class="grow"></span>
         <span class="stats">
           <b class="add">+{{ summary.stats.added }}</b>
@@ -1010,6 +1264,85 @@ onMounted(async () => {
       </section>
     </template>
 
+    <template v-else-if="mode === 'sheet'">
+      <section v-if="sheet" class="meta">
+        <span class="dim">
+          {{ sheet.sheets.length }} 个工作表 · 相同 {{ sheet.same }} · 不同 {{ sheet.different }} · 仅左
+          {{ sheet.left_only }} · 仅右 {{ sheet.right_only }}
+          <template v-if="sheet.truncated"> · 单元格过多，已截断</template>
+        </span>
+        <span class="grow"></span>
+        <button class="link" @click="sheetDiffOnly = !sheetDiffOnly">
+          {{ sheetDiffOnly ? "显示全部" : "只看差异" }}
+        </button>
+      </section>
+
+      <div class="cols cellcols">
+        <span class="th addr">单元格</span>
+        <span class="th half">左侧</span>
+        <span class="th half">右侧</span>
+      </div>
+
+      <section ref="sheetEl" class="body" @scroll="onSheetScroll">
+        <div v-if="!sheet" class="placeholder">选择两个 .xlsx 工作簿后点击「比较」</div>
+        <div v-else-if="!sheetVisible.length" class="placeholder">
+          两份工作簿的单元格完全一致
+        </div>
+        <div v-else class="spacer" :style="{ height: sheetSpacer }">
+          <div class="window" :style="{ transform: `translateY(${sheetWindowOffset})` }">
+            <div
+              v-for="(cell, index) in sheetWindow"
+              :key="sheetWindowStart + index"
+              class="srow"
+              :class="cell.kind"
+            >
+              <span class="addr">{{ cell.addr }}</span>
+              <span class="val">{{ cell.left ?? "‹空›" }}</span>
+              <span class="val">{{ cell.right ?? "‹空›" }}</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </template>
+
+    <template v-else-if="mode === 'image'">
+      <section v-if="imagePair" class="meta">
+        <span class="dim">
+          {{ imagePair.left.info.format_label }}
+          {{ imagePair.left.info.width }}×{{ imagePair.left.info.height }}
+          · {{ fmtSize(imagePair.left.info.bytes) }} B
+        </span>
+        <span class="dim">→</span>
+        <span class="dim">
+          {{ imagePair.right.info.format_label }}
+          {{ imagePair.right.info.width }}×{{ imagePair.right.info.height }}
+          · {{ fmtSize(imagePair.right.info.bytes) }} B
+        </span>
+        <span class="grow"></span>
+        <b v-if="imagePair.identical" class="same">字节一致</b>
+        <button class="link" @click="toggleImageDiff">
+          {{ imageDiffOn ? "看原图" : "像素差分" }}
+        </button>
+      </section>
+
+      <section class="imageview">
+        <div v-if="!imagePair" class="placeholder">选择两张图片后点击「比较」</div>
+        <div v-else-if="imagePair.left.error || imagePair.right.error" class="placeholder">
+          {{ imagePair.left.error ?? imagePair.right.error }}
+        </div>
+        <canvas v-else-if="imageDiffOn" ref="diffCanvas" class="diffcanvas"></canvas>
+        <div v-else class="images">
+          <div class="imgbox">
+            <img :src="imagePair.left.data_url" alt="左侧图片" />
+            <span class="imglabel">左</span>
+          </div>
+          <div class="imgbox">
+            <img :src="imagePair.right.data_url" alt="右侧图片" />
+            <span class="imglabel">右</span>
+          </div>
+        </div>
+      </section>
+    </template>
     <template v-else>
       <div class="cols">
         <div class="side">
