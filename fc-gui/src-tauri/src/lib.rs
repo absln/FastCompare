@@ -142,6 +142,21 @@ fn compare_xlsx(left: String, right: String) -> Result<fc_core::SheetDiff, Strin
     fc_core::xlsx_diff(Path::new(&left), Path::new(&right)).map_err(|err| err.to_string())
 }
 
+/// Three versions of one file: the common ancestor plus the two sides.
+#[tauri::command]
+fn compare_merge(base: String, left: String, right: String) -> Result<fc_core::MergeResult, String> {
+    let base_file = fc_core::TextFile::open(Path::new(&base)).map_err(|err| err.to_string())?;
+    let left_file = fc_core::TextFile::open(Path::new(&left)).map_err(|err| err.to_string())?;
+    let right_file = fc_core::TextFile::open(Path::new(&right)).map_err(|err| err.to_string())?;
+    Ok(fc_core::merge::merge(&base_file, &left_file, &right_file))
+}
+
+/// Write the merged text wherever the user picked.
+#[tauri::command]
+fn save_text(path: String, text: String) -> Result<(), String> {
+    std::fs::write(Path::new(&path), text).map_err(|err| format!("{path}: {err}"))
+}
+
 #[tauri::command]
 fn get_rows(start: usize, count: usize, state: State<'_, AppState>) -> Result<Vec<Row>, String> {
     let guard = state
@@ -607,6 +622,8 @@ pub fn run() {
             compare_files,
             compare_docx,
             compare_xlsx,
+            compare_merge,
+            save_text,
             image_pair,
             get_rows,
             compare_dirs,

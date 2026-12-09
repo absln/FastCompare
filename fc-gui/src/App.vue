@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 type Tag = "equal" | "insert" | "delete" | "replace";
 type DirStatus = "same" | "left_only" | "right_only" | "different";
 /** `docx` renders through the text view; `sheet` and `image` have their own panes. */
-type Mode = "file" | "dir" | "sheet" | "image";
+type Mode = "file" | "dir" | "sheet" | "image" | "merge";
 
 interface FileInfo {
   path: string;
@@ -167,6 +167,24 @@ interface PendingPair {
   mode: string;
 }
 
+interface MergeBlock {
+  kind: "clean" | "left" | "right" | "conflict";
+  base: string[];
+  left: string[];
+  right: string[];
+  conflict: number | null;
+}
+
+interface MergeResult {
+  blocks: MergeBlock[];
+  conflicts: number;
+  left_changes: number;
+  right_changes: number;
+  base_lines: number;
+  left_lines: number;
+  right_lines: number;
+}
+
 type ViewKey =
   | "all"
   | "diff"
@@ -235,6 +253,12 @@ const imagePair = ref<ImagePair | null>(null);
 const imageDiffOn = ref(false);
 const diffCanvas = ref<HTMLCanvasElement | null>(null);
 
+/** Three-way merge: base is the ancestor both sides started from. */
+const basePath = ref("");
+const mergeResult = ref<MergeResult | null>(null);
+/** One choice per conflict block: 0 left, 1 right, 2 markers, 3 base. */
+const mergeChoices = ref<number[]>([]);
+
 /** Paths sent by Explorer clicks that still wait for a partner. */
 const queueHint = ref<string[]>([]);
 
@@ -283,7 +307,12 @@ const confirmBox = ref<{
   sides: ("left" | "right")[];
 } | null>(null);
 
-const canCompare = computed(() => !!leftPath.value && !!rightPath.value);
+const canCompare = computed(() => {
+  if (mode.value === "merge") {
+    return !!leftPath.value && !!rightPath.value && !!basePath.value;
+  }
+  return !!leftPath.value && !!rightPath.value;
+});
 const totalRows = computed(() => summary.value?.total_rows ?? 0);
 const spacerHeight = computed(() => `${totalRows.value * ROW_H}px`);
 const windowOffset = computed(() => `${windowStart.value * ROW_H}px`);
@@ -472,6 +501,7 @@ function switchMode(next: Mode) {
   dirReport.value = null;
   sheet.value = null;
   imagePair.value = null;
+  mergeResult.value = null;
   dirCollapsed.value = new Set();
   selected.value = null;
 }
@@ -518,7 +548,56 @@ function onSheetScroll(event: Event) {
   sheetScrollTop.value = (event.target as HTMLElement).scrollTop;
 }
 
-async function pick(side: "left" | "right", kind: "file" | "dir" | "archive") {
+/* ---------------------------------------------------------- three-way merge */
+
+/** The merged file as text, honouring every conflict decision so far. */
+const mergeText = computed(() => {
+  const blocks = mergeResult.value?.blocks ?? [];
+  const lines: string[] = [];
+  let conflict = 0;
+  for (const block of blocks) {
+    if (block.kind === "conflict") {
+      const choice = mergeChoices.value[conflict] ?? 2;
+      conflict += 1;
+      if (choice === 0) lines.push(...block.left);
+      else if (choice === 1) lines.push(...block.right);
+      else if (choice === 3) lines.push(...block.base);
+      else {
+        lines.push("<<<<<<< LEFT", ...block.left, "||||||| BASE", ...block.base, "=======", ...block.right, ">>>>>>> RIGHT");
+      }
+      continue;
+    }
+    if (block.kind === "left") lines.push(...block.left);
+    else if (block.kind === "right") lines.push(...block.right);
+    else lines.push(...block.base);
+  }
+  return lines.length ? `${lines.join("\n")}\n` : "";
+});
+
+const mergeOpenConflicts = computed(
+  () => mergeChoices.value.filter((choice) => choice === 2).length,
+);
+
+function chooseConflict(index: number, choice: number) {
+  mergeChoices.value[index] = choice;
+}
+
+async function saveMerge() {
+  try {
+    const target = await save({
+      title: "保存合并结果",
+      defaultPath: rightPath.value || leftPath.value,
+      filters: [{ name: "文本", extensions: ["txt", "md", "rs", "json", "yml", "toml", "*"] }],
+    });
+    if (typeof target !== "string") return;
+    await invoke("save_text", { path: target, text: mergeText.value });
+    error.value = "";
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+async function pick(side: "left" | "right" | "base", kind: "file" | "dir" | "archive") {
   try {
     const selectedPath = await open({
       multiple: false,
@@ -527,6 +606,7 @@ async function pick(side: "left" | "right", kind: "file" | "dir" | "archive") {
     });
     if (typeof selectedPath === "string") {
       if (side === "left") leftPath.value = selectedPath;
+      else if (side === "base") basePath.value = selectedPath;
       else rightPath.value = selectedPath;
     }
   } catch (err) {
@@ -607,6 +687,17 @@ async function compare() {
       return;
     }
 
+    if (mode.value === "merge") {
+      mergeResult.value = await invoke<MergeResult>("compare_merge", {
+        base: basePath.value,
+        left: leftPath.value,
+        right: rightPath.value,
+      });
+      mergeChoices.value = (mergeResult.value.blocks ?? [])
+        .filter((block) => block.kind === "conflict")
+        .map(() => 2); // keep the markers until somebody decides
+      return;
+    }
 
     const command = isDocxPair.value ? "compare_docx" : "compare_files";
     summary.value = await invoke<Summary>(command, {
@@ -1101,6 +1192,11 @@ onMounted(async () => {
           title="两张图片：并排与像素差分"
           @click="switchMode('image')"
         >图片</button>
+        <button
+          :class="{ on: mode === 'merge' }"
+          title="三份文件：基准 + 左右两侧，三方合并"
+          @click="switchMode('merge')"
+        >合并</button>
       </div>
 
       <div v-if="mode === 'dir'" class="seg views">
@@ -1182,6 +1278,14 @@ onMounted(async () => {
         <input v-model="rightPath" placeholder="目录、归档或文件…" spellcheck="false" @keyup.enter="compare" />
         <button class="iconbtn" title="选择目录" @click="pick('right', 'dir')">📁</button>
         <button class="iconbtn" title="选择归档" @click="pick('right', 'archive')">🗜</button>
+      </div>
+    </div>
+
+    <div v-if="mode === 'merge'" class="pathbar base">
+      <div class="side">
+        <span class="tag">基准</span>
+        <input v-model="basePath" placeholder="共同祖先文件…" spellcheck="false" @keyup.enter="compare" />
+        <button class="iconbtn" title="选择基准文件" @click="pick('base', 'file')">📄</button>
       </div>
     </div>
 
@@ -1341,6 +1445,77 @@ onMounted(async () => {
             <span class="imglabel">右</span>
           </div>
         </div>
+      </section>
+    </template>
+
+    <template v-else-if="mode === 'merge'">
+      <section v-if="mergeResult" class="meta">
+        <span class="dim">
+          基准 {{ mergeResult.base_lines }} 行 · 左 {{ mergeResult.left_lines }} 行 · 右
+          {{ mergeResult.right_lines }} 行
+        </span>
+        <span class="dim">
+          左 {{ mergeResult.left_changes }} 处改动 · 右 {{ mergeResult.right_changes }} 处改动
+        </span>
+        <span class="grow"></span>
+        <b v-if="mergeResult.conflicts === 0" class="same">无冲突</b>
+        <b v-else class="conflicted">{{ mergeResult.conflicts }} 处冲突</b>
+        <span v-if="mergeOpenConflicts" class="dim">还有 {{ mergeOpenConflicts }} 处未定</span>
+        <button class="link" @click="saveMerge">保存合并结果…</button>
+      </section>
+
+      <section class="body mergeview">
+        <div v-if="!mergeResult" class="placeholder">
+          填好基准、左、右三份文件后点「比较」
+        </div>
+        <div v-else-if="mergeResult.blocks.length === 0" class="placeholder">
+          三份文件内容一致，合并结果就是原文
+        </div>
+        <template v-else>
+          <div
+            v-for="(block, index) in mergeResult.blocks"
+            :key="index"
+            class="mblock"
+            :class="block.kind"
+          >
+            <template v-if="block.kind === 'conflict'">
+              <div class="mhead">
+                <span class="mtag">冲突 {{ (block.conflict ?? 0) + 1 }}</span>
+                <button
+                  :class="{ on: mergeChoices[block.conflict ?? 0] === 0 }"
+                  @click="chooseConflict(block.conflict ?? 0, 0)"
+                >用左</button>
+                <button
+                  :class="{ on: mergeChoices[block.conflict ?? 0] === 1 }"
+                  @click="chooseConflict(block.conflict ?? 0, 1)"
+                >用右</button>
+                <button
+                  :class="{ on: mergeChoices[block.conflict ?? 0] === 3 }"
+                  @click="chooseConflict(block.conflict ?? 0, 3)"
+                >用基准</button>
+                <button
+                  :class="{ on: mergeChoices[block.conflict ?? 0] === 2 }"
+                  @click="chooseConflict(block.conflict ?? 0, 2)"
+                >留标记</button>
+              </div>
+              <div class="mpanes">
+                <div class="mpane left">
+                  <div class="mpanehead">左</div>
+                  <pre>{{ block.left.join("\n") || "‹空›" }}</pre>
+                </div>
+                <div class="mpane base">
+                  <div class="mpanehead">基准</div>
+                  <pre>{{ block.base.join("\n") || "‹空›" }}</pre>
+                </div>
+                <div class="mpane right">
+                  <div class="mpanehead">右</div>
+                  <pre>{{ block.right.join("\n") || "‹空›" }}</pre>
+                </div>
+              </div>
+            </template>
+            <pre v-else class="mlines" :class="block.kind">{{ block.kind === "left" ? block.left.join("\n") : block.kind === "right" ? block.right.join("\n") : block.base.join("\n") }}</pre>
+          </div>
+        </template>
       </section>
     </template>
     <template v-else>

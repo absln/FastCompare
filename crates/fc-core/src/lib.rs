@@ -18,6 +18,7 @@ pub mod error;
 pub mod image_info;
 pub mod office;
 pub mod inline;
+pub mod merge;
 pub mod ops;
 pub mod preview;
 pub mod sync;
@@ -33,6 +34,7 @@ pub use dirdiff::{compare_dirs, DirEntry, DirOptions, DirReport, DirStats, Statu
 pub use error::{Error, Result};
 pub use image_info::{ImageInfo, is_image};
 pub use inline::{inline_segments, Segment};
+pub use merge::{merge, merge_files, render, MergeBlock, MergeKind, MergeResult};
 pub use office::{docx_lines, docx_text, xlsx_diff, CellDelta, CellKind, SheetDiff};
 pub use ops::{copy as copy_entry, delete as delete_entry, move_entry};
 pub use preview::{preview, Preview};

@@ -55,6 +55,18 @@ struct Cli {
     /// With --sync: print the plan and stop, copying nothing
     #[arg(long)]
     dry_run: bool,
+
+    /// Three-way merge: LEFT and RIGHT share BASE as their common ancestor
+    #[arg(long)]
+    merge: bool,
+
+    /// Common ancestor for --merge
+    #[arg(long, value_name = "BASE")]
+    base: Option<PathBuf>,
+
+    /// With --merge: write the merged text here instead of stdout
+    #[arg(long, short = 'o', value_name = "FILE")]
+    output: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -120,6 +132,9 @@ fn main() -> ExitCode {
 
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if cli.merge {
+        return merge_report(&cli);
+    }
     if let Some(direction) = cli.sync {
         return sync_report(&cli, direction.into());
     }
@@ -319,6 +334,65 @@ fn dir_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    })
+}
+
+/// `--merge`: LEFT and RIGHT are two versions of BASE. Non-overlapping edits
+/// are applied, overlapping ones stay as conflict blocks.
+fn merge_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let base_path = match &cli.base {
+        Some(path) => path,
+        None => return Err("--merge 需要 --base <基准文件>".into()),
+    };
+
+    let base = TextFile::open(base_path)?;
+    let left = TextFile::open(&cli.left)?;
+    let right = TextFile::open(&cli.right)?;
+    let result = fc_core::merge::merge(&base, &left, &right);
+    let text = fc_core::merge::render(&result, &[]);
+
+    if let Some(path) = &cli.output {
+        std::fs::write(path, text.as_bytes())?;
+    }
+
+    if cli.json {
+        let body = serde_json::json!({
+            "clean": result.clean(),
+            "conflicts": result.conflicts,
+            "left_changes": result.left_changes,
+            "right_changes": result.right_changes,
+            "base": FileInfo::of(&base),
+            "left": FileInfo::of(&left),
+            "right": FileInfo::of(&right),
+            "merged": text,
+            "blocks": result.blocks,
+        });
+        println!("{}", serde_json::to_string_pretty(&body)?);
+    } else {
+        if cli.output.is_none() && !cli.stats_only {
+            print!("{text}");
+        }
+        let target = match &cli.output {
+            Some(path) => format!("，已写入 {}", path.display()),
+            None => String::new(),
+        };
+        if result.clean() {
+            println!(
+                "\n干净合并：左 {} 处改动、右 {} 处改动，无冲突{}",
+                result.left_changes, result.right_changes, target
+            );
+        } else {
+            println!(
+                "\n{} 处冲突：左 {} 处改动、右 {} 处改动，冲突处已标上 <<<<<<< / ======= / >>>>>>>{}",
+                result.conflicts, result.left_changes, result.right_changes, target
+            );
+        }
+    }
+
+    Ok(if result.clean() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     })
 }
 
