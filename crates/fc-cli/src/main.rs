@@ -1,8 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
 use fc_core::diff::{diff_files, DiffOptions, DiffResult, Tag, WsPolicy};
+use fc_core::hexdiff::{self, HexCell};
 use fc_core::streamdiff::{self, LineReader, Pair, Scan};
 use fc_core::{binary, DirStatus, Error, FileInfo, Mode, TextFile, TextReport};
 #[derive(Parser, Debug)]
@@ -44,6 +45,10 @@ struct Cli {
     /// Only print the summary line
     #[arg(long)]
     stats_only: bool,
+
+    /// Print differing rows as 16-byte hex (implies binary comparison)
+    #[arg(long)]
+    hex: bool,
 
     /// Force the memory-mapped pipeline (maps both files whole). Faster on
     /// small inputs, but a 1 GB pair costs 2 GB of address space.
@@ -154,7 +159,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     };
     let mode: Mode = cli.mode.into();
 
-    if mode == Mode::Binary {
+    if mode == Mode::Binary || cli.hex {
         return binary_report(&cli);
     }
 
@@ -392,11 +397,77 @@ fn binary_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         );
     }
 
+    if cli.hex && !cli.stats_only {
+        print_hex_windows(&cli.left, &cli.right)?;
+    }
+
     Ok(if summary.identical {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
     })
+}
+
+/// Print the differing rows plus one row of context on each side. Long files
+/// stop after `MAX_RUNS` windows; the summary above already says how much
+/// differs.
+fn print_hex_windows(left: &Path, right: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    const MAX_RUNS: usize = 200;
+    let runs = hexdiff::diff_runs(left, right, MAX_RUNS)?;
+    if runs.runs.is_empty() {
+        return Ok(());
+    }
+    let total = hexdiff::summary(left, right)?.total_rows;
+
+    println!();
+    let mut last_printed: Option<usize> = None;
+    for &(start, end) in &runs.runs {
+        let from = start.saturating_sub(1);
+        let to = (end + 1).min(total);
+        if let Some(prev) = last_printed {
+            if from > prev {
+                println!("   …");
+            }
+        }
+        for row in hexdiff::rows(left, right, from, to - from)? {
+            let dirty = row.left.iter().any(|cell| cell.diff);
+            let line = hex_line(&row.left, row.offset);
+            let other = hex_line(&row.right, row.offset);
+            if dirty {
+                println!("- {line}");
+                println!("+ {other}");
+            } else {
+                println!("  {line}");
+            }
+        }
+        last_printed = Some(to);
+    }
+    if runs.truncated {
+        println!("\n(only the first {MAX_RUNS} differing runs are shown)");
+    }
+    Ok(())
+}
+
+fn hex_line(cells: &[HexCell], offset: u64) -> String {
+    let mut out = format!("{offset:08x}  ");
+    for cell in cells {
+        match cell.byte {
+            Some(byte) => out.push_str(&format!("{byte:02x} ")),
+            None => out.push_str("   "),
+        }
+    }
+    for _ in cells.len()..16 {
+        out.push_str("   ");
+    }
+    out.push(' ');
+    for cell in cells {
+        match cell.byte {
+            Some(byte) if (0x20..=0x7e).contains(&byte) => out.push(byte as char),
+            Some(_) => out.push('.'),
+            None => out.push(' '),
+        }
+    }
+    out
 }
 
 fn dir_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {

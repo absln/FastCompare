@@ -5,8 +5,8 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 
 type Tag = "equal" | "insert" | "delete" | "replace";
 type DirStatus = "same" | "left_only" | "right_only" | "different";
-/** `docx` renders through the text view; `sheet` and `image` have their own panes. */
-type Mode = "file" | "dir" | "sheet" | "image" | "merge";
+/** `docx` renders through the text view; `sheet`, `image` and `hex` have their own panes. */
+type Mode = "file" | "dir" | "sheet" | "hex" | "image" | "merge";
 
 interface FileInfo {
   path: string;
@@ -46,6 +46,29 @@ interface Row {
   rt: string;
   lsl?: Segment[];
   rsl?: Segment[];
+}
+
+interface HexCell {
+  byte: number | null;
+  diff: boolean;
+}
+
+interface HexRow {
+  index: number;
+  offset: number;
+  left: HexCell[];
+  right: HexCell[];
+}
+
+interface HexSummary {
+  left_size: number;
+  right_size: number;
+  identical: boolean;
+  first_diff_offset: number | null;
+  first_diff_row: number | null;
+  diff_bytes: number;
+  diff_rows: number;
+  total_rows: number;
 }
 
 interface DirEntry {
@@ -257,6 +280,17 @@ const rows = ref<Row[]>([]);
 const error = ref("");
 const busy = ref(false);
 
+/** Hex view: 16 bytes per row, read by offset, never mapped whole. */
+const hexSummary = ref<HexSummary | null>(null);
+const hexRows = ref<HexRow[]>([]);
+const hexStart = ref(0);
+/** Row the last jump landed on, so 上一处/下一处 step from it rather than the edge. */
+const hexCursor = ref<number | null>(null);
+const hexScrollEl = ref<HTMLElement | null>(null);
+const hexScrollTop = ref(0);
+const hexViewportH = ref(600);
+let hexJumping = false;
+
 const sheet = ref<SheetDiff | null>(null);
 const sheetDiffOnly = ref(false);
 const sheetEl = ref<HTMLElement | null>(null);
@@ -330,6 +364,8 @@ const canCompare = computed(() => {
 const totalRows = computed(() => summary.value?.total_rows ?? 0);
 const spacerHeight = computed(() => `${totalRows.value * ROW_H}px`);
 const windowOffset = computed(() => `${windowStart.value * ROW_H}px`);
+const hexSpacer = computed(() => `${(hexSummary.value?.total_rows ?? 0) * ROW_H}px`);
+const hexWindowOffset = computed(() => `${hexStart.value * ROW_H}px`);
 
 const isDiffView = computed(
   () => view.value !== "all" && view.value !== "same" && view.value !== "structure" && view.value !== "minor",
@@ -516,6 +552,9 @@ function switchMode(next: Mode) {
   sheet.value = null;
   imagePair.value = null;
   mergeResult.value = null;
+  hexSummary.value = null;
+  hexRows.value = [];
+  hexCursor.value = null;
   dirCollapsed.value = new Set();
   selected.value = null;
 }
@@ -736,6 +775,9 @@ function swap() {
   rows.value = [];
   dirReport.value = null;
   selected.value = null;
+  hexSummary.value = null;
+  hexRows.value = [];
+  hexCursor.value = null;
 }
 
 async function compare() {
@@ -744,9 +786,24 @@ async function compare() {
   error.value = "";
   try {
     // Extensions win unless the user pressed a mode button for this pair.
-    if (!modePinned.value) {
+    if (!modePinned.value && mode.value !== "hex") {
       const inferred = inferMode(leftPath.value, rightPath.value);
       if (inferred !== mode.value && mode.value !== "dir") mode.value = inferred;
+    }
+
+    // A pair with non-text bytes (including legacy .doc/.xls) opens the hex
+    // view instead of failing with "content looks binary".
+    if (mode.value === "file" && !isDocxPair.value) {
+      const binary = await invoke<boolean>("binary_pair", {
+        left: leftPath.value,
+        right: rightPath.value,
+      });
+      if (binary) mode.value = "hex";
+    }
+
+    if (mode.value === "hex") {
+      await compareHex();
+      return;
     }
 
     if (mode.value === "dir") {
@@ -890,6 +947,119 @@ async function jumpToFirst() {
   scrollEl.value.scrollTop = Math.max(0, current.first_diff_row * ROW_H - 60);
   scrollTop.value = scrollEl.value.scrollTop;
   await fetchWindow(true);
+}
+
+/* ------------------------------------------------------------- hex view */
+
+function hex2(byte: number | null): string {
+  return byte === null ? "  " : byte.toString(16).padStart(2, "0");
+}
+
+function hexAscii(byte: number | null): string {
+  if (byte === null) return " ";
+  return byte >= 0x20 && byte <= 0x7e ? String.fromCharCode(byte) : ".";
+}
+
+function hexOffset(offset: number): string {
+  return offset.toString(16).padStart(8, "0");
+}
+
+async function compareHex() {
+  summary.value = null;
+  rows.value = [];
+  hexSummary.value = null;
+  hexRows.value = [];
+  hexCursor.value = null;
+
+  const next = await invoke<HexSummary>("compare_hex", {
+    left: leftPath.value,
+    right: rightPath.value,
+  });
+  hexSummary.value = next;
+  stamps.value = { left: "", right: "" };
+
+  await nextTick();
+  if (hexScrollEl.value) {
+    hexScrollEl.value.scrollTop = 0;
+    hexScrollTop.value = 0;
+    hexViewportH.value = hexScrollEl.value.clientHeight;
+  }
+  if (next.first_diff_row !== null) await hexGoTo(next.first_diff_row);
+  else await fetchHexWindow(true);
+}
+
+async function fetchHexWindow(force = false) {
+  const current = hexSummary.value;
+  if (!current || current.total_rows === 0) {
+    hexRows.value = [];
+    return;
+  }
+  const first = Math.max(0, Math.floor(hexScrollTop.value / ROW_H) - OVERSCAN);
+  const count = Math.ceil(hexViewportH.value / ROW_H) + OVERSCAN * 2;
+  if (!force && first === hexStart.value && hexRows.value.length > 0) return;
+
+  hexStart.value = first;
+  try {
+    hexRows.value = await invoke<HexRow[]>("hex_rows", {
+      left: leftPath.value,
+      right: rightPath.value,
+      start: first,
+      count,
+    });
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+function onHexScroll(event: Event) {
+  const el = event.target as HTMLElement;
+  hexScrollTop.value = el.scrollTop;
+  // A manual scroll drops the jump anchor; our own jumps keep it.
+  if (!hexJumping) hexCursor.value = null;
+  if (ticking) return;
+  ticking = true;
+  requestAnimationFrame(async () => {
+    ticking = false;
+    await fetchHexWindow();
+  });
+}
+
+async function hexGoTo(row: number) {
+  if (!hexScrollEl.value) return;
+  hexCursor.value = row;
+  hexJumping = true;
+  hexScrollEl.value.scrollTop = Math.max(
+    0,
+    row * ROW_H - Math.floor(hexViewportH.value / 3),
+  );
+  hexScrollTop.value = hexScrollEl.value.scrollTop;
+  await fetchHexWindow(true);
+  requestAnimationFrame(() => {
+    hexJumping = false;
+  });
+}
+
+async function jumpHex(forward: boolean) {
+  const current = hexSummary.value;
+  if (!current || !hexScrollEl.value) return;
+  const from = hexCursor.value ?? Math.floor(hexScrollTop.value / ROW_H);
+  try {
+    const row = await invoke<number | null>("hex_jump", {
+      left: leftPath.value,
+      right: rightPath.value,
+      from,
+      forward,
+    });
+    if (row !== null) await hexGoTo(row);
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+async function jumpHexFirst() {
+  const row = hexSummary.value?.first_diff_row;
+  if (row === null || row === undefined) return;
+  await hexGoTo(row);
 }
 
 function setView(next: ViewKey) {
@@ -1297,6 +1467,11 @@ onMounted(async () => {
 
       <div class="seg">
         <button :class="{ on: mode === 'file' }" @click="switchMode('file')">文件</button>
+        <button
+          :class="{ on: mode === 'hex' }"
+          title="任意二进制：16 字节一行，左右逐字节对齐"
+          @click="switchMode('hex')"
+        >十六进制</button>
         <button :class="{ on: mode === 'dir' }" @click="switchMode('dir')">目录</button>
         <button
           :class="{ on: mode === 'sheet' }"
@@ -1523,6 +1698,74 @@ onMounted(async () => {
                   :key="i"
                   :class="{ chg: seg.changed }"
                 >{{ seg.text }}</span><template v-if="!row.rsl?.length">{{ row.rt }}</template></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </template>
+
+    <template v-else-if="mode === 'hex'">
+      <section v-if="hexSummary" class="meta">
+        <span class="dim">左 {{ fmtSize(hexSummary.left_size) }} B</span>
+        <span class="dim">→</span>
+        <span class="dim">右 {{ fmtSize(hexSummary.right_size) }} B</span>
+        <span class="dim">· 16 字节/行</span>
+        <span class="grow"></span>
+        <b v-if="hexSummary.identical" class="same">字节一致</b>
+        <b v-else class="mod">
+          {{ hexSummary.diff_rows }} 行 · {{ fmtSize(hexSummary.diff_bytes) }} 字节不同
+        </b>
+        <button
+          v-if="hexSummary.first_diff_row !== null"
+          class="link"
+          @click="jumpHexFirst"
+        >首处</button>
+        <button class="link" title="上一处差异" @click="jumpHex(false)">↑ 上一处</button>
+        <button class="link" title="下一处差异" @click="jumpHex(true)">下一处 ↓</button>
+      </section>
+
+      <section ref="hexScrollEl" class="body hexview" @scroll="onHexScroll">
+        <div v-if="!hexSummary" class="placeholder">
+          二进制文件按 16 字节一行、左右逐字节对齐比较
+        </div>
+        <div v-else class="spacer" :style="{ height: hexSpacer }">
+          <div class="window" :style="{ transform: `translateY(${hexWindowOffset})` }">
+            <div
+              v-for="(row, index) in hexRows"
+              :key="hexStart + index"
+              class="hrow"
+              :class="{ dirty: row.left.some((cell) => cell.diff) }"
+            >
+              <div class="hside">
+                <span class="hoff">{{ hexOffset(row.offset) }}</span>
+                <span class="hbytes"><span
+                  v-for="(cell, i) in row.left"
+                  :key="i"
+                  class="hb"
+                  :class="{ d: cell.diff, hole: cell.byte === null }"
+                >{{ hex2(cell.byte) }}</span></span>
+                <span class="hascii"><span
+                  v-for="(cell, i) in row.left"
+                  :key="i"
+                  class="ha"
+                  :class="{ d: cell.diff }"
+                >{{ hexAscii(cell.byte) }}</span></span>
+              </div>
+              <div class="hside">
+                <span class="hoff">{{ hexOffset(row.offset) }}</span>
+                <span class="hbytes"><span
+                  v-for="(cell, i) in row.right"
+                  :key="i"
+                  class="hb"
+                  :class="{ d: cell.diff, hole: cell.byte === null }"
+                >{{ hex2(cell.byte) }}</span></span>
+                <span class="hascii"><span
+                  v-for="(cell, i) in row.right"
+                  :key="i"
+                  class="ha"
+                  :class="{ d: cell.diff }"
+                >{{ hexAscii(cell.byte) }}</span></span>
               </div>
             </div>
           </div>

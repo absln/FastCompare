@@ -206,6 +206,45 @@ fn start_session(
     Ok(summary)
 }
 
+/// Byte-level summary for the hex view (sizes, first difference, differing rows).
+#[tauri::command]
+fn compare_hex(left: String, right: String) -> Result<fc_core::HexSummary, String> {
+    fc_core::hexdiff::summary(Path::new(&left), Path::new(&right)).map_err(|err| err.to_string())
+}
+
+/// One screen of 16-byte rows, read by offset so a 1 GB pair never loads whole.
+#[tauri::command]
+fn hex_rows(
+    left: String,
+    right: String,
+    start: usize,
+    count: usize,
+) -> Result<Vec<fc_core::HexRow>, String> {
+    fc_core::hexdiff::rows(Path::new(&left), Path::new(&right), start, count)
+        .map_err(|err| err.to_string())
+}
+
+/// Next / previous differing row, scanning outward from the current window.
+#[tauri::command]
+fn hex_jump(left: String, right: String, from: usize, forward: bool) -> Result<Option<usize>, String> {
+    fc_core::hexdiff::jump(Path::new(&left), Path::new(&right), from, forward)
+        .map_err(|err| err.to_string())
+}
+
+/// True when at least one side cannot be read as text: the GUI opens the pair
+/// straight into the hex view instead of failing with an error.
+#[tauri::command]
+fn binary_pair(left: String, right: String) -> bool {
+    matches!(
+        streamdiff::probe_pair(
+            Path::new(&left),
+            Path::new(&right),
+            &DiffOptions::default()
+        ),
+        Ok(Pair::Binary)
+    )
+}
+
 /// Workbook cells, compared one cell at a time.
 #[tauri::command]
 fn compare_xlsx(left: String, right: String) -> Result<fc_core::SheetDiff, String> {
@@ -758,12 +797,16 @@ pub fn run() {
             compare_files,
             compare_docx,
             compare_xlsx,
+            compare_hex,
             compare_merge,
             save_text,
             load_text,
             file_stamp,
             image_pair,
             get_rows,
+            hex_rows,
+            hex_jump,
+            binary_pair,
             compare_dirs,
             take_pending_pair,
             pending_hint,
