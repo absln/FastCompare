@@ -1,0 +1,15 @@
+[package]
+name = "fcmp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command line file comparison tool (text and binary)"
+
+[[bin]]
+name = "fcmp"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde_json.workspace = true
+fc-core = { path = "../fc-core" }

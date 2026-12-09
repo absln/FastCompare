@@ -1,0 +1,218 @@
+//! A line-indexed view over a text file.
+//!
+//! Small files are read into memory; large files are memory-mapped so that the
+//! UI can pull a window of lines without loading the whole file into the heap.
+//! Non-UTF-8 content is decoded once into UTF-8 bytes (the only representation
+//! the rest of the crate ever sees).
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use memmap2::Mmap;
+
+use crate::detect::{self, EncodingKind};
+use crate::error::{Error, Result};
+
+/// Above this size we map the file instead of reading it into a `Vec`.
+const MMAP_THRESHOLD: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Eol {
+    Lf,
+    Crlf,
+    Cr,
+    Mixed,
+    /// No line terminator found at all.
+    None,
+}
+
+impl Eol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Eol::Lf => "LF",
+            Eol::Crlf => "CRLF",
+            Eol::Cr => "CR",
+            Eol::Mixed => "mixed",
+            Eol::None => "none",
+        }
+    }
+}
+
+enum Data {
+    Mapped(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl Data {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Data::Mapped(map) => &map[..],
+            Data::Owned(vec) => &vec[..],
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Plan {
+    /// Keep the bytes as they are; skip a BOM of the given length.
+    Raw { base: usize, kind: EncodingKind },
+    /// Bytes are not valid UTF-8 and must be decoded.
+    Decode,
+}
+
+pub struct TextFile {
+    pub path: PathBuf,
+    data: Data,
+    base: usize,
+    pub encoding: EncodingKind,
+    pub eol: Eol,
+    pub lossy: bool,
+    pub size: u64,
+    line_starts: Vec<usize>,
+}
+
+impl TextFile {
+    pub fn open(path: &Path) -> Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        let size = meta.len();
+
+        let data = if size > MMAP_THRESHOLD {
+            let file = File::open(path)?;
+            // Safety: the mapping is read-only and lives as long as `self`.
+            Data::Mapped(unsafe { Mmap::map(&file)? })
+        } else {
+            Data::Owned(std::fs::read(path)?)
+        };
+
+        Self::from_data(data, path.to_path_buf(), size)
+    }
+
+    fn from_data(data: Data, path: PathBuf, size: u64) -> Result<Self> {
+        let plan = {
+            let bytes = data.as_slice();
+            if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                Plan::Raw {
+                    base: 3,
+                    kind: EncodingKind::Utf8Bom,
+                }
+            } else if detect::is_utf8(bytes) {
+                Plan::Raw {
+                    base: 0,
+                    kind: EncodingKind::Utf8,
+                }
+            } else {
+                Plan::Decode
+            }
+        };
+
+        let (data, base, encoding, lossy) = match plan {
+            Plan::Raw { base, kind } => (data, base, kind, false),
+            Plan::Decode => {
+                let decoded = detect::decode(data.as_slice());
+                (Data::Owned(decoded.bytes), 0, decoded.kind, decoded.lossy)
+            }
+        };
+
+        if data.as_slice().is_empty() && size > 0 {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decoder produced an empty buffer",
+            )));
+        }
+
+        if detect::looks_binary(data.as_slice()) {
+            return Err(Error::Binary(path));
+        }
+
+        let slice = &data.as_slice()[base..];
+        let eol = detect_eol(slice);
+        let line_starts = index_lines(slice);
+
+        Ok(Self {
+            path,
+            data,
+            base,
+            encoding,
+            eol,
+            lossy,
+            size,
+            line_starts,
+        })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.data.as_slice()[self.base..]
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.line_starts.len()
+    }
+
+    /// Byte span of line `idx`, terminators excluded.
+    pub fn line_span(&self, idx: usize) -> (usize, usize) {
+        let slice = self.bytes();
+        let start = match self.line_starts.get(idx) {
+            Some(start) => *start,
+            None => return (0, 0),
+        };
+        let mut end = match self.line_starts.get(idx + 1) {
+            Some(next) => *next,
+            None => slice.len(),
+        };
+        if end > start && slice[end - 1] == b'\n' {
+            end -= 1;
+            if end > start && slice[end - 1] == b'\r' {
+                end -= 1;
+            }
+        }
+        (start, end)
+    }
+
+    pub fn line(&self, idx: usize) -> &str {
+        let (start, end) = self.line_span(idx);
+        let slice = self.bytes();
+        // The buffer is UTF-8 by construction (validated or decoded above).
+        std::str::from_utf8(&slice[start..end]).unwrap_or_default()
+    }
+
+    pub fn line_strs(&self) -> Vec<&str> {
+        (0..self.line_count()).map(|i| self.line(i)).collect()
+    }
+
+    /// Window of `(line_number, text)` used by the GUI viewport command.
+    pub fn window(&self, start: usize, count: usize) -> Vec<(usize, String)> {
+        let end = (start + count).min(self.line_count());
+        (start..end)
+            .map(|i| (i, self.line(i).to_string()))
+            .collect()
+    }
+}
+
+fn index_lines(slice: &[u8]) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(slice.len() / 48 + 1);
+    starts.push(0);
+    for (i, byte) in slice.iter().enumerate() {
+        if *byte == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    if starts.last() == Some(&slice.len()) {
+        starts.pop();
+    }
+    starts
+}
+
+fn detect_eol(slice: &[u8]) -> Eol {
+    let window = &slice[..slice.len().min(1 << 20)];
+    let crlf = window.windows(2).filter(|pair| pair == b"\r\n").count();
+    let lf = window.iter().filter(|byte| **byte == b'\n').count() - crlf;
+    let cr = window.iter().filter(|byte| **byte == b'\r').count() - crlf;
+
+    match (lf > 0, crlf > 0, cr > 0) {
+        (false, false, false) => Eol::None,
+        (true, false, false) => Eol::Lf,
+        (false, true, false) => Eol::Crlf,
+        (false, false, true) => Eol::Cr,
+        _ => Eol::Mixed,
+    }
+}

@@ -1,0 +1,102 @@
+# fcmp
+
+跨平台文件对比工具，开源 + 自用。Rust 引擎负责解析与差分，Tauri 2 + Vue 3 + TypeScript 负责界面。
+
+> 本项目全部功能自研，不反编译、不复制任何商业软件（如 Beyond Compare）的代码、资源与界面，也不读取其私有格式。
+
+## 当前状态（M0）
+
+| 能力 | 状态 |
+| --- | --- |
+| 文本逐行对比、忽略空白 / 大小写 / 空行 | ✅ |
+| 编码探测：UTF-8、UTF-8 BOM、GBK / GB18030、UTF-16 LE·BE | ✅ |
+| 换行符归一（CRLF / LF / CR） | ✅ |
+| 二进制比较：首个差异偏移、差异字节与块数 | ✅ |
+| 大文件 mmap + 行索引 | ✅ |
+| CLI（文本 / JSON 报告 / 退出码） | ✅ |
+| Tauri + Vue 3 界面骨架（选择文件、统计、差异列表） | ✅ |
+| Word(.docx)、Excel(.xlsx)、图片对比 | 计划中（M2–M4） |
+| 目录比较、目录同步、三方合并 | 计划中（M4–M6） |
+| 文件管理器右键菜单 | 计划中（M7） |
+
+`.doc` / `.xls` 等旧格式与任意二进制文件一律走二进制比较，不做结构解析。
+
+## 构建
+
+```bash
+cargo test --workspace          # 引擎测试
+cargo build --release -p fcmp   # CLI
+```
+
+界面：
+
+```bash
+cd fc-gui
+pnpm install
+pnpm build        # vue-tsc 类型检查 + vite 打包
+pnpm tauri dev    # 开发运行（需要 WebView2 / 系统 WebView）
+```
+
+## CLI
+
+```
+fcmp <left> <right> [--mode auto|text|bin]
+                    [--whitespace none|trailing|all]
+                    [--ignore-case] [--ignore-blank]
+                    [--context N] [--json] [--stats-only]
+```
+
+退出码：`0` 一致、`1` 有差异、`2` 出错，可直接用于 CI。
+
+```bash
+fcmp a.txt b.txt --context 2
+fcmp a.txt b.txt --json > report.json
+fcmp a.dat b.dat --mode bin
+```
+
+JSON 报告字段：`mode`、`left`/`right`（路径、大小、行数、编码、换行符）、`stats`（added / removed / changed / hunks）、`hunks`（每块的 `tag` 与左右起止）。
+
+## 性能基准
+
+```powershell
+cargo build --release -p fcmp
+powershell -File scripts/bench.ps1 -SizeMB 200
+```
+
+脚本会生成一对日志文件（右侧在开头插入一行，导致后续所有行位移）并测量耗时与峰值内存。这是最坏情况：一行插入让整份文件的每一行都移位。
+
+实测（本机，release，日志文本每行约 150 字节）：
+
+| 场景 | 耗时 | 峰值内存 |
+| --- | --- | --- |
+| 文本对比 255 MB / 160 万行 | 0.75 s | 750 MB |
+| 文本对比 1 GB / 660 万行（首行插入） | 2.9 s | 3.0 GB |
+| 二进制对比 1 GB | 1.3 s | — |
+
+## 目录结构
+
+```
+crates/fc-core     引擎：编码探测、行索引、差分、二进制比较
+crates/fc-cli      fcmp 命令行
+fc-gui             Tauri 2 外壳 + Vue 3 前端
+fc-gui/src-tauri   命令层（compare_files / get_hunk / get_viewport）
+scripts            语料生成与基准脚本
+corpus             测试样本
+```
+
+## 设计要点
+
+- **前端不加载整份文件**：正文与差异都留在 Rust 侧，界面按可视窗口取行（`get_viewport`）。这是大文件仍能滚动的关键。
+- **单一表示**：所有文本先归一为 UTF-8 字节，行索引基于字节偏移，界面与差分只面对一种编码。
+- **二进制兜底**：含 NUL 或解析失败即进二进制视图，不弹解析错误。
+
+## 已知限制（M0）
+
+- 差分需要把两侧行表与归一化键都放进内存，实测 1 GB 文件峰值约 3 GB，与「1 GB ≤ 300 MB」的目标还有明显差距。M1 第一件事是补上「哈希预筛 + 只对变化区间做 Myers」，把内存压到接近文件本身大小；在此之前处理 1 GB 以上文件请留意机器内存。
+- 界面目前只支持文本文件；二进制、Word、Excel 视图在后续里程碑补。
+- 行内字符级高亮、虚拟滚动双栏在 M1 实现，当前差异列表为分页渲染。
+- 未做增量刷新：外部修改文件后需重新比较。
+
+## 许可
+
+MIT。见 [LICENSE](LICENSE)。

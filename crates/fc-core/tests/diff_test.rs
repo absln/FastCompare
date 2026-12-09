@@ -1,0 +1,146 @@
+use std::fs;
+
+use fc_core::diff::{diff_slices, DiffOptions, Tag, WsPolicy};
+use fc_core::{Error, TextFile};
+use tempfile::tempdir;
+
+fn write(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join(name);
+    fs::write(&path, bytes).unwrap();
+    // Keep the directory alive for the caller by leaking the temp dir; tests are short lived.
+    std::mem::forget(dir);
+    path
+}
+
+#[test]
+fn identical_slices_have_no_hunks() {
+    let diff = diff_slices(&["a", "b", "c"], &["a", "b", "c"], &DiffOptions::default());
+    assert_eq!(diff.stats.hunks, 0);
+    assert!(diff.identical());
+}
+
+#[test]
+fn detect_insert_and_delete() {
+    let diff = diff_slices(&["a", "b", "c"], &["a", "c"], &DiffOptions::default());
+    assert_eq!(diff.stats.hunks, 1);
+    assert_eq!(diff.stats.removed, 1);
+    assert_eq!(diff.stats.added, 0);
+    assert_eq!(diff.hunks.iter().filter(|h| h.tag != Tag::Equal).count(), 1);
+}
+
+#[test]
+fn whitespace_policies() {
+    let left = ["let x = 1;", "let y = 2;"];
+    let right = ["let x = 1;   ", "let y = 2;"];
+
+    let strict = diff_slices(&left, &right, &DiffOptions::default());
+    assert_eq!(strict.stats.hunks, 1);
+
+    let trailing = diff_slices(
+        &left,
+        &right,
+        &DiffOptions {
+            ws: WsPolicy::Trailing,
+            ..Default::default()
+        },
+    );
+    assert_eq!(trailing.stats.hunks, 0);
+}
+
+#[test]
+fn ignore_case_option() {
+    let left = ["Hello"];
+    let right = ["hello"];
+    assert_eq!(
+        diff_slices(&left, &right, &DiffOptions::default())
+            .stats
+            .hunks,
+        1
+    );
+    assert_eq!(
+        diff_slices(
+            &left,
+            &right,
+            &DiffOptions {
+                ignore_case: true,
+                ..Default::default()
+            }
+        )
+        .stats
+        .hunks,
+        0
+    );
+}
+
+#[test]
+fn ignore_blank_lines() {
+    let left = ["a", "", "b"];
+    let right = ["a", "", "", "b"];
+    assert_eq!(
+        diff_slices(&left, &right, &DiffOptions::default())
+            .stats
+            .hunks,
+        1
+    );
+    assert_eq!(
+        diff_slices(
+            &left,
+            &right,
+            &DiffOptions {
+                ignore_blank: true,
+                ..Default::default()
+            }
+        )
+        .stats
+        .hunks,
+        0
+    );
+}
+
+#[test]
+fn crlf_and_lf_compare_equal() {
+    let left = write("left.txt", b"a\r\nb\r\nc\r\n");
+    let right = write("right.txt", b"a\nb\nc\n");
+    let l = TextFile::open(&left).unwrap();
+    let r = TextFile::open(&right).unwrap();
+    assert_eq!(l.line_count(), 3);
+    assert_eq!(l.eol.label(), "CRLF");
+    assert_eq!(r.eol.label(), "LF");
+
+    let diff = fc_core::diff::diff_files(&l, &r, &DiffOptions::default());
+    assert_eq!(diff.stats.hunks, 0);
+}
+
+#[test]
+fn utf8_bom_is_stripped() {
+    let path = write("bom.txt", b"\xEF\xBB\xBFhello\nworld\n");
+    let file = TextFile::open(&path).unwrap();
+    assert_eq!(file.line(0), "hello");
+    assert_eq!(file.line_count(), 2);
+}
+
+#[test]
+fn gbk_is_decoded() {
+    // "中文" in GBK
+    let path = write("gbk.txt", &[0xD6, 0xD0, 0xCE, 0xC4, b'\n']);
+    let file = TextFile::open(&path).unwrap();
+    assert_eq!(file.line(0), "中文");
+}
+
+#[test]
+fn nul_bytes_mean_binary() {
+    let path = write("bin.dat", &[0x00, 0x01, 0x02, 0xFF]);
+    match TextFile::open(&path) {
+        Err(Error::Binary(_)) => {}
+        other => panic!("expected binary error, got {:?}", other.map(|f| f.path)),
+    }
+}
+
+#[test]
+fn trailing_line_without_newline_counts() {
+    let path = write("noeol.txt", b"a\nb");
+    let file = TextFile::open(&path).unwrap();
+    assert_eq!(file.line_count(), 2);
+    assert_eq!(file.line(1), "b");
+}

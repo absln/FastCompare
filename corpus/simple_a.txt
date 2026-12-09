@@ -1,0 +1,12 @@
+# Project plan
+
+- scope: document comparison
+- engine: Rust core
+- gui: Tauri + Vue 3
+- sync: dry run first
+- merge: three way
+
+## Notes
+
+The quick brown fox jumps over the lazy dog.
+Encoding must be detected before diffing.

@@ -1,0 +1,13 @@
+# Rust
+target/
+**/target/
+
+# frontend
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+
+# tooling output
+*.log
+bench-out/
