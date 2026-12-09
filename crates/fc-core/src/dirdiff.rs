@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::archive::ZipSource;
+use crate::archive::{open_rar, open_sevenz, ZipSource};
 
 const MAX_ENTRIES: usize = 200_000;
 const CHUNK: usize = 64 * 1024;
@@ -167,10 +167,12 @@ pub fn open_source(path: &Path) -> std::io::Result<Box<dyn Source>> {
         "zip" | "jar" | "war" | "apk" | "docx" | "xlsx" | "pptx" => {
             Ok(Box::new(ZipSource::open(path)?))
         }
-        "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" => Err(std::io::Error::new(
+        "rar" => open_rar(path),
+        "7z" => open_sevenz(path),
+        "tar" | "gz" | "tgz" | "bz2" | "xz" => Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             format!(
-                "{}：暂不支持把该归档格式当作目录（目前支持 zip/jar/apk 与 Office OpenXML）",
+                "{}：暂不支持该归档格式（zip / rar / 7z 可直接当目录比较）",
                 path.file_name().unwrap_or_default().to_string_lossy()
             ),
         )),

@@ -158,11 +158,70 @@ fn zip_entry_content_is_compared_bytewise() {
 }
 
 #[test]
-fn unsupported_archive_format_is_reported() {
+fn sevenz_compares_like_a_folder() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(src.join("same.txt"), b"same\n").unwrap();
+    fs::write(src.join("diff.txt"), b"alpha\n").unwrap();
+    fs::write(src.join("sub/a.txt"), b"nested\n").unwrap();
+
+    let archive = dir.path().join("packed.7z");
+    let mut writer = sevenz_rust::SevenZWriter::create(&archive).unwrap();
+    writer.push_source_path(&src, |_| true).unwrap();
+    writer.finish().unwrap();
+
+    // Change one file after packing, so the folder and the archive differ.
+    fs::write(src.join("diff.txt"), b"beta\n").unwrap();
+
+    let rep = report(&src, &archive);
+    assert_eq!(status_of(&rep, "same.txt"), Some(Status::Same));
+    assert_eq!(status_of(&rep, "diff.txt"), Some(Status::Different));
+    assert_eq!(entry(&rep, "sub").status, Status::Same);
+    assert!(rep.right_label.ends_with("packed.7z"));
+}
+
+#[test]
+fn rar_compares_like_a_folder() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let left = dir.path().join("left");
+    fs::create_dir_all(&left).unwrap();
+    fs::write(left.join("same.txt"), b"same\n").unwrap();
+    fs::write(left.join("first.txt"), b"alpha\n").unwrap();
+
+    // Build a real RAR so the reader path is exercised, not just the dispatch.
+    let archive = dir.path().join("packed.rar");
+    let mut writer = rar_rs::ArchiveWriter::create(&archive).unwrap();
+    writer
+        .add_bytes("same.txt", b"same\n", Default::default())
+        .unwrap();
+    writer
+        .add_bytes("first.txt", b"beta\n", Default::default())
+        .unwrap();
+    writer.finish().unwrap();
+
+    let rep = report(&left, &archive);
+    assert_eq!(status_of(&rep, "same.txt"), Some(Status::Same));
+    assert_eq!(status_of(&rep, "first.txt"), Some(Status::Different));
+    assert!(rep.right_label.ends_with("packed.rar"));
+}
+
+#[test]
+fn broken_archive_format_is_reported() {
     let dir = tempfile::TempDir::new().unwrap();
     let fake = dir.path().join("x.rar");
     fs::write(&fake, b"not really rar").unwrap();
     let err = compare_dirs(&fake, &fake, &DirOptions::plain()).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("RAR"));
+}
+
+#[test]
+fn tar_is_still_refused_with_a_clear_message() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let fake = dir.path().join("x.tar");
+    fs::write(&fake, b"not really tar").unwrap();
+    let err = compare_dirs(&fake, &fake, &DirOptions::plain()).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-    assert!(err.to_string().contains("暂不支持"));
+    assert!(err.to_string().contains("zip / rar / 7z"));
 }

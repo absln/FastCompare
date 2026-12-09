@@ -1,14 +1,111 @@
-//! Zip-backed [`Source`]: lets a `.zip` (or any zip container such as
-//! `.jar`/`.apk`/`.docx`) be compared exactly like a folder.
+//! Archive-backed sources: a `.zip` (or any zip container such as
+//! `.jar`/`.apk`/`.docx`) is read in place, while `.rar` / `.7z` are unpacked to
+//! a temporary directory and then compared exactly like a folder.
+//!
+//! RAR and 7z have no random-access readers worth using here (7z is a solid
+//! stream, RAR needs per-entry extraction state), so extracting once is both
+//! simpler and no slower than random access would be.
 
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::Path;
 
+use tempfile::TempDir;
 use zip::ZipArchive;
 
-use crate::dirdiff::{ManifestEntry, Source};
+use crate::dirdiff::{LocalSource, ManifestEntry, Source};
+
+/// A tree that had to be unpacked before it could be compared.
+///
+/// The temp directory is owned here, so dropping the source removes the
+/// extraction.
+pub struct ExtractedSource {
+    label: String,
+    /// Held only for its `Drop`; never read.
+    _temp: TempDir,
+    local: LocalSource,
+}
+
+impl ExtractedSource {
+    fn new(path: &Path, temp: TempDir) -> Self {
+        let local = LocalSource::new(temp.path());
+        Self {
+            label: path.display().to_string(),
+            _temp: temp,
+            local,
+        }
+    }
+}
+
+impl Source for ExtractedSource {
+    fn scan(&mut self) -> std::io::Result<Vec<ManifestEntry>> {
+        self.local.scan()
+    }
+
+    fn open(&mut self, rel: &str) -> std::io::Result<Box<dyn Read + '_>> {
+        self.local.open(rel)
+    }
+
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+}
+
+/// Unpack a `.7z` into a temp directory.
+pub fn open_sevenz(path: &Path) -> std::io::Result<Box<dyn Source>> {
+    let temp = tempfile::Builder::new().prefix("fcmp-7z-").tempdir()?;
+    sevenz_rust::decompress_file(path, temp.path()).map_err(|err| {
+        archive_error(
+            path,
+            format!("7z 解包失败（可能已加密或文件损坏）：{err}"),
+        )
+    })?;
+    Ok(Box::new(ExtractedSource::new(path, temp)))
+}
+
+/// Unpack a `.rar` into a temp directory, entry by entry.
+pub fn open_rar(path: &Path) -> std::io::Result<Box<dyn Source>> {
+    let temp = tempfile::Builder::new().prefix("fcmp-rar-").tempdir()?;
+    let mut archive = rar_reader::Archive::open_path(path, rar_reader::Limits::default())
+        .map_err(|err| archive_error(path, format!("RAR 解析失败：{err}")))?;
+
+    let files: Vec<(usize, String)> = archive
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.is_file())
+        .filter_map(|(index, entry)| {
+            // `sanitized_path` rejects `..`, absolute paths, drive letters and
+            // device names, so nothing can escape the temp directory.
+            entry
+                .sanitized_path()
+                .ok()
+                .map(|rel| (index, rel))
+        })
+        .collect();
+
+    for (index, rel) in files {
+        let dest = temp.path().join(&rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = File::create(&dest)?;
+        archive
+            .extract(index, &mut out)
+            .map_err(|err| archive_error(path, format!("RAR 解压失败（可能已加密）：{err}")))?;
+    }
+
+    Ok(Box::new(ExtractedSource::new(path, temp)))
+}
+
+fn archive_error(path: &Path, message: String) -> std::io::Error {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{name}：{message}"))
+}
 
 pub struct ZipSource {
     archive: ZipArchive<BufReader<File>>,
