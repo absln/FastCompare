@@ -40,7 +40,14 @@ impl ExtractedSource {
 
 impl Source for ExtractedSource {
     fn scan(&mut self) -> std::io::Result<Vec<ManifestEntry>> {
-        self.local.scan()
+        let mut manifest = self.local.scan()?;
+        // The files were just written by us, so their timestamps say "now" and
+        // carry no information about the archive. Reporting them would make
+        // every row look newer than the folder it is compared with.
+        for entry in &mut manifest {
+            entry.mtime = None;
+        }
+        Ok(manifest)
     }
 
     fn open(&mut self, rel: &str) -> std::io::Result<Box<dyn Read + '_>> {
@@ -111,8 +118,8 @@ pub struct ZipSource {
     archive: ZipArchive<BufReader<File>>,
     /// Directory rel -> child rels.
     children: HashMap<String, Vec<String>>,
-    /// rel -> (is_dir, size)
-    meta: HashMap<String, (bool, u64)>,
+    /// rel -> (is_dir, size, mtime)
+    meta: HashMap<String, (bool, u64, Option<i64>)>,
     /// rel -> index inside the archive, for files only.
     index: HashMap<String, usize>,
     label: String,
@@ -138,7 +145,7 @@ impl ZipSource {
         for i in 0..self.archive.len() {
             // Read the metadata in a scope so the entry (which borrows the
             // archive) is dropped before we touch `self` again.
-            let (rel, is_dir, size) = {
+            let (rel, is_dir, size, mtime) = {
                 let entry = self.archive.by_index(i).map_err(zip_err)?;
                 let Some(path) = entry.enclosed_name() else {
                     // Absolute or `..` components: refuse to map it into the tree.
@@ -148,6 +155,7 @@ impl ZipSource {
                     path_to_rel(&path),
                     entry.is_dir() || entry.name().ends_with('/'),
                     entry.size(),
+                    entry.last_modified().and_then(zip_mtime),
                 )
             };
             if rel.is_empty() {
@@ -156,9 +164,9 @@ impl ZipSource {
 
             self.register_dir_chain(&rel);
             if is_dir {
-                self.add_entry(&rel, true, size);
+                self.add_entry(&rel, true, size, mtime);
             } else {
-                self.add_entry(&rel, false, size);
+                self.add_entry(&rel, false, size, mtime);
                 self.index.insert(rel, i);
             }
         }
@@ -176,13 +184,13 @@ impl ZipSource {
                 format!("{parent}/{segment}")
             };
             if !child.is_empty() && !self.meta.contains_key(&child) {
-                self.add_entry(&child, true, 0);
+                self.add_entry(&child, true, 0, None);
             }
             parent = child;
         }
     }
 
-    fn add_entry(&mut self, rel: &str, is_dir: bool, size: u64) {
+    fn add_entry(&mut self, rel: &str, is_dir: bool, size: u64, mtime: Option<i64>) {
         let parent = match rel.rfind('/') {
             Some(pos) => &rel[..pos],
             None => "",
@@ -191,18 +199,19 @@ impl ZipSource {
         if !list.iter().any(|existing| existing == rel) {
             list.push(rel.to_string());
         }
-        self.meta.insert(rel.to_string(), (is_dir, size));
+        self.meta.insert(rel.to_string(), (is_dir, size, mtime));
     }
 }
 
 impl Source for ZipSource {
     fn scan(&mut self) -> std::io::Result<Vec<ManifestEntry>> {
         let mut out = Vec::new();
-        for (rel, (is_dir, size)) in &self.meta {
+        for (rel, (is_dir, size, mtime)) in &self.meta {
             out.push(ManifestEntry {
                 rel: rel.clone(),
                 is_dir: *is_dir,
                 size: *size,
+                mtime: *mtime,
             });
         }
         Ok(out)
@@ -227,6 +236,28 @@ fn path_to_rel(path: &Path) -> String {
         .map(|c| c.as_os_str().to_string_lossy().to_string())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// ZIP stores local wall-clock time in DOS format: years start at 1980 and
+/// seconds have two-second resolution. Reading it as UTC would shift every
+/// entry by the machine's offset, so it is resolved against the local zone.
+fn zip_mtime(stamp: zip::DateTime) -> Option<i64> {
+    use chrono::TimeZone;
+
+    let naive = chrono::NaiveDate::from_ymd_opt(
+        i32::from(stamp.year()),
+        u32::from(stamp.month()),
+        u32::from(stamp.day()),
+    )?
+    .and_hms_opt(
+        u32::from(stamp.hour()),
+        u32::from(stamp.minute()),
+        u32::from(stamp.second()),
+    )?;
+    chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|dt| dt.timestamp_millis())
 }
 
 fn zip_err(err: zip::result::ZipError) -> std::io::Error {

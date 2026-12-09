@@ -883,6 +883,7 @@ name = "fc-core"
 version = "0.1.0"
 dependencies = [
  "chardetng",
+ "chrono",
  "encoding_rs",
  "memmap2",
  "rar-reader",

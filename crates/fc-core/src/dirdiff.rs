@@ -22,6 +22,9 @@ use crate::archive::{open_rar, open_sevenz, ZipSource};
 
 const MAX_ENTRIES: usize = 200_000;
 const CHUNK: usize = 64 * 1024;
+/// Timestamps closer than this are noise (copying a file seconds apart),
+/// so identical bytes with a sub-second difference stay plain "same".
+const MINOR_TOLERANCE_MS: i64 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,10 +59,16 @@ pub struct DirEntry {
     pub status: Status,
     pub left_size: Option<u64>,
     pub right_size: Option<u64>,
+    /// Modification time in milliseconds since the epoch, when the source
+    /// knows it (folders and zip do; rar/7z unpacking loses it).
+    pub left_mtime: Option<i64>,
+    pub right_mtime: Option<i64>,
     /// Identical descendants folded into this row.
     pub collapsed: usize,
     /// One side is a directory, the other a file.
     pub kind_mismatch: bool,
+    /// Same bytes, different modification time – the only difference left.
+    pub minor: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -68,6 +77,8 @@ pub struct DirStats {
     pub different: usize,
     pub left_only: usize,
     pub right_only: usize,
+    /// Same bytes, different timestamp.
+    pub minor: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,6 +97,8 @@ pub struct ManifestEntry {
     pub rel: String,
     pub is_dir: bool,
     pub size: u64,
+    /// Milliseconds since the epoch, when the source can supply it.
+    pub mtime: Option<i64>,
 }
 
 /// A comparable tree: a folder, an archive, later maybe a remote.
@@ -134,22 +147,34 @@ fn walk_local(dir: &Path, rel: &str, out: &mut Vec<ManifestEntry>) -> std::io::R
             format!("{rel}/{name}")
         };
         let file_type = entry.file_type()?;
+        let metadata = entry.metadata().ok();
+        let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = metadata.as_ref().and_then(|m| m.modified().ok()).and_then(to_millis);
         if file_type.is_dir() {
             out.push(ManifestEntry {
                 rel: child_rel.clone(),
                 is_dir: true,
                 size: 0,
+                mtime,
             });
             walk_local(&entry.path(), &child_rel, out)?;
         } else {
             out.push(ManifestEntry {
                 rel: child_rel,
                 is_dir: false,
-                size: entry.metadata().map(|m| m.len()).unwrap_or(0),
+                size,
+                mtime,
             });
         }
     }
     Ok(())
+}
+
+/// Timestamps before 1970 (or unavailable) simply stay unknown.
+fn to_millis(time: std::time::SystemTime) -> Option<i64> {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as i64)
 }
 
 /// Open a path as a source: folders stay folders, archives are parsed as trees.
@@ -228,12 +253,15 @@ pub fn compare_sources(
     })
 }
 
+/// `(is_dir, size, mtime)` as indexed from a manifest.
+type Meta = (bool, u64, Option<i64>);
+
 struct Builder<'a> {
     opts: DirOptions,
     left: &'a mut dyn Source,
     right: &'a mut dyn Source,
-    left_map: HashMap<String, (bool, u64)>,
-    right_map: HashMap<String, (bool, u64)>,
+    left_map: HashMap<String, Meta>,
+    right_map: HashMap<String, Meta>,
     left_children: HashMap<String, Vec<String>>,
     right_children: HashMap<String, Vec<String>>,
     entries: Vec<DirEntry>,
@@ -257,7 +285,7 @@ impl<'a> Builder<'a> {
                 .entry(parent.to_string())
                 .or_default()
                 .push(entry.rel.clone());
-            map.insert(entry.rel, (entry.is_dir, entry.size));
+            map.insert(entry.rel, (entry.is_dir, entry.size, entry.mtime));
         }
         for list in children.values_mut() {
             list.sort();
@@ -291,7 +319,7 @@ impl<'a> Builder<'a> {
             let right = self.right_map.get(&rel).copied();
 
             match (left, right) {
-                (Some((l_dir, _)), Some((r_dir, _))) if l_dir && r_dir => {
+                (Some((true, _, lm)), Some((true, _, rm))) => {
                     let index = self.push(DirEntry {
                         rel: rel.clone(),
                         name,
@@ -300,8 +328,11 @@ impl<'a> Builder<'a> {
                         status: Status::Different,
                         left_size: None,
                         right_size: None,
+                        left_mtime: lm,
+                        right_mtime: rm,
                         collapsed: 0,
                         kind_mismatch: false,
+                        minor: false,
                     });
                     let (same, count) = self.walk(&rel, depth + 1);
                     if same {
@@ -315,9 +346,14 @@ impl<'a> Builder<'a> {
                         all_same = false;
                     }
                 }
-                (Some((l_dir, l_size)), Some((r_dir, r_size))) if !l_dir && !r_dir => {
+                (Some((false, l_size, l_time)), Some((false, r_size, r_time))) => {
                     let same = l_size == r_size
                         && (!self.opts.content_check || self.same_content(&rel));
+                    let minor = same
+                        && matches!((l_time, r_time), (Some(a), Some(b)) if (a - b).abs() > MINOR_TOLERANCE_MS);
+                    if minor {
+                        self.stats.minor += 1;
+                    }
                     self.push(DirEntry {
                         rel,
                         name,
@@ -326,8 +362,11 @@ impl<'a> Builder<'a> {
                         status: if same { Status::Same } else { Status::Different },
                         left_size: Some(l_size),
                         right_size: Some(r_size),
+                        left_mtime: l_time,
+                        right_mtime: r_time,
                         collapsed: 0,
                         kind_mismatch: false,
+                        minor,
                     });
                     if same {
                         self.stats.same += 1;
@@ -337,7 +376,7 @@ impl<'a> Builder<'a> {
                         all_same = false;
                     }
                 }
-                (Some((_, l_size)), Some((_, r_size))) => {
+                (Some((_, l_size, l_time)), Some((_, r_size, r_time))) => {
                     self.push(DirEntry {
                         rel,
                         name,
@@ -346,13 +385,16 @@ impl<'a> Builder<'a> {
                         status: Status::Different,
                         left_size: Some(l_size),
                         right_size: Some(r_size),
+                        left_mtime: l_time,
+                        right_mtime: r_time,
                         collapsed: 0,
                         kind_mismatch: true,
+                        minor: false,
                     });
                     self.stats.different += 1;
                     all_same = false;
                 }
-                (Some((l_dir, l_size)), None) => {
+                (Some((l_dir, l_size, l_time)), None) => {
                     let count = if l_dir {
                         count_subtree(&self.left_children, &rel)
                     } else {
@@ -366,13 +408,16 @@ impl<'a> Builder<'a> {
                         status: Status::LeftOnly,
                         left_size: Some(l_size),
                         right_size: None,
+                        left_mtime: l_time,
+                        right_mtime: None,
                         collapsed: count,
                         kind_mismatch: false,
+                        minor: false,
                     });
                     self.stats.left_only += 1;
                     all_same = false;
                 }
-                (None, Some((r_dir, r_size))) => {
+                (None, Some((r_dir, r_size, r_time))) => {
                     let count = if r_dir {
                         count_subtree(&self.right_children, &rel)
                     } else {
@@ -386,8 +431,11 @@ impl<'a> Builder<'a> {
                         status: Status::RightOnly,
                         left_size: None,
                         right_size: Some(r_size),
+                        left_mtime: None,
+                        right_mtime: r_time,
                         collapsed: count,
                         kind_mismatch: false,
+                        minor: false,
                     });
                     self.stats.right_only += 1;
                     all_same = false;
