@@ -75,6 +75,7 @@ button:disabled {
 
 .picker .path {
   flex: 1;
+  min-width: 0;
   text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -134,7 +135,8 @@ button:disabled {
 
 .body {
   flex: 1;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   position: relative;
 }
 
@@ -161,10 +163,12 @@ button:disabled {
 
 .pane-row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  /* minmax(0, 1fr) keeps long lines from inflating the column and pushing the
+     right pane out of the window. */
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   height: 20px;
   line-height: 20px;
-  min-width: 100%;
+  width: 100%;
 }
 
 .cell {
@@ -173,6 +177,7 @@ button:disabled {
   padding: 0 10px;
   white-space: pre;
   overflow: hidden;
+  min-width: 0;
   border-right: 1px solid var(--border);
 }
 
@@ -217,4 +222,18 @@ button:disabled {
 
 .cell.empty .text {
   color: transparent;
+}
+
+/* Char-level highlight: the run that actually differs, painted on top of the
+   line-level background so the eye lands inside the changed line. */
+.cell .text .chg {
+  background: rgba(255, 139, 139, 0.3);
+  color: #ffdede;
+  border-radius: 2px;
+}
+
+.pane-row.insert .cell:last-child .text .chg,
+.pane-row.replace .cell:last-child .text .chg {
+  background: rgba(126, 226, 168, 0.26);
+  color: #e2fff0;
 }

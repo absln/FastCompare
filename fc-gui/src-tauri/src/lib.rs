@@ -2,9 +2,9 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use fc_core::diff::{diff_files, DiffOptions, Hunk, Tag};
-use fc_core::{FileInfo, Stats, TextFile};
+use fc_core::{inline_segments, FileInfo, Segment, Stats, TextFile};
 use serde::Serialize;
-use tauri::State;
+use tauri::{Manager, State};
 
 /// One visual row per line, so both panes always stay aligned.
 struct Session {
@@ -19,6 +19,9 @@ struct Session {
 #[derive(Default)]
 struct AppState {
     session: Mutex<Option<Session>>,
+    /// File pair handed over on the command line (`fcmp-gui.exe a b`), used by
+    /// the shell integration once it exists and handy for scripted checks.
+    pending: Mutex<Option<(String, String)>>,
 }
 
 #[derive(Serialize)]
@@ -40,6 +43,11 @@ struct Row {
     rn: Option<usize>,
     lt: String,
     rt: String,
+    /// Char-level runs for the left pane; only present on modified rows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    lsl: Vec<Segment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    rsl: Vec<Segment>,
 }
 
 fn rows_of(hunk: &Hunk) -> usize {
@@ -178,12 +186,23 @@ fn get_rows(start: usize, count: usize, state: State<'_, AppState>) -> Result<Ve
             }
         };
 
+        // Modified rows carry char-level runs so the viewer can highlight the
+        // exact characters that moved; the cost is bounded by the window size.
+        let (lsl, rsl) = if hunk.tag == Tag::Replace && !lt.is_empty() && !rt.is_empty() {
+            let (l, r) = inline_segments(&lt, &rt);
+            (l, r)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         out.push(Row {
             tag: hunk.tag,
             ln,
             rn,
             lt,
             rt,
+            lsl,
+            rsl,
         });
         offset += 1;
     }
@@ -191,12 +210,51 @@ fn get_rows(start: usize, count: usize, state: State<'_, AppState>) -> Result<Ve
     Ok(out)
 }
 
+#[tauri::command]
+fn take_pending_pair(state: State<'_, AppState>) -> Option<(String, String)> {
+    state.pending.lock().ok().and_then(|mut guard| guard.take())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // `fcmp-gui.exe <left> <right>` preloads a comparison; anything else falls
+    // back to the empty picker.
+    let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
+    let pending = if args.len() >= 2 {
+        Some((args[0].clone(), args[1].clone()))
+    } else {
+        None
+    };
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![compare_files, get_rows])
+        .manage(AppState {
+            session: Mutex::default(),
+            pending: Mutex::new(pending),
+        })
+        .setup(|app| {
+            // Fit the window to the actual monitor: a fixed logical size is
+            // meaningless on a 200% display where the desktop is only ~960px
+            // wide, and the panes would be clipped off-screen.
+            if let Some(window) = app.get_webview_window("main") {
+                if let Ok(Some(monitor)) = window.current_monitor() {
+                    let scale = monitor.scale_factor();
+                    let logical_w = monitor.size().width as f64 / scale;
+                    let logical_h = monitor.size().height as f64 / scale;
+                    let _ = window.set_size(tauri::LogicalSize::new(
+                        (logical_w * 0.86).min(1400.0),
+                        (logical_h * 0.86).min(900.0),
+                    ));
+                    let _ = window.center();
+                }
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            compare_files,
+            get_rows,
+            take_pending_pair
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

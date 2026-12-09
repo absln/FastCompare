@@ -36,6 +36,14 @@ interface Row {
   rn: number | null;
   lt: string;
   rt: string;
+  /** Char-level runs for modified rows; absent when the whole line is plain. */
+  lsl?: Segment[];
+  rsl?: Segment[];
+}
+
+interface Segment {
+  text: string;
+  changed: boolean;
 }
 
 const ROW_H = 20;
@@ -148,8 +156,15 @@ async function jumpToFirst() {
   await fetchWindow(true);
 }
 
-onMounted(() => {
+onMounted(async () => {
   if (scrollEl.value) viewportH.value = scrollEl.value.clientHeight;
+  // Files passed on the command line open straight into a comparison.
+  const pending = await invoke<[string, string] | null>("take_pending_pair");
+  if (pending) {
+    leftPath.value = pending[0];
+    rightPath.value = pending[1];
+    await compare();
+  }
 });
 </script>
 
@@ -206,12 +221,20 @@ onMounted(() => {
             <div class="cell" :class="{ empty: row.ln === null, changed: row.tag === 'delete' || row.tag === 'replace' }">
               <span class="ln">{{ row.ln ?? "" }}</span>
               <span class="mark">{{ row.tag === "delete" || row.tag === "replace" ? "-" : " " }}</span>
-              <span class="text">{{ row.lt }}</span>
+              <span class="text"><span
+                v-for="(seg, i) in row.lsl"
+                :key="i"
+                :class="{ chg: seg.changed }"
+              >{{ seg.text }}</span><template v-if="!row.lsl?.length">{{ row.lt }}</template></span>
             </div>
             <div class="cell" :class="{ empty: row.rn === null, changed: row.tag === 'insert' || row.tag === 'replace' }">
               <span class="ln">{{ row.rn ?? "" }}</span>
               <span class="mark">{{ row.tag === "insert" || row.tag === "replace" ? "+" : " " }}</span>
-              <span class="text">{{ row.rt }}</span>
+              <span class="text"><span
+                v-for="(seg, i) in row.rsl"
+                :key="i"
+                :class="{ chg: seg.changed }"
+              >{{ seg.text }}</span><template v-if="!row.rsl?.length">{{ row.rt }}</template></span>
             </div>
           </div>
         </div>

@@ -19,4 +19,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 fc-core = { path = "../../crates/fc-core" }
 
+[features]
+# Required for standalone builds: without it the binary keeps pointing at the
+# dev server (http://localhost:1420) and shows an empty error page.
+custom-protocol = ["tauri/custom-protocol"]
+
 [workspace]

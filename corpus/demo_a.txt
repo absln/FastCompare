@@ -1,0 +1,12 @@
+# fcmp demo file (left)
+fn compute_total(items: Vec<Item>) -> u64 {
+    let mut sum = 0;
+    for item in items {
+        sum += item.price;
+    }
+    sum
+}
+
+// 错误信息：无法打开文件，请检查路径
+const TIMEOUT_MS: u64 = 30_000;
+let label = "upload finished";

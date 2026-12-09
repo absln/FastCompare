@@ -4,12 +4,14 @@
 //! - [`detect`] – encoding probing / binary detection
 //! - [`textfile`] – memory-mapped, line-indexed view of a text file
 //! - [`diff`] – line diff with normalisation options
+//! - [`inline`] – character-level segmentation of changed line pairs
 //! - [`binary`] – byte-level comparison for non-text inputs
 
 pub mod binary;
 pub mod detect;
 pub mod diff;
 pub mod error;
+pub mod inline;
 pub mod textfile;
 
 use std::path::Path;
@@ -19,6 +21,7 @@ use serde::Serialize;
 pub use binary::BinarySummary;
 pub use diff::{DiffOptions, Hunk, Stats, Tag, WsPolicy};
 pub use error::{Error, Result};
+pub use inline::{inline_segments, Segment};
 pub use textfile::{Eol, TextFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -15,6 +15,7 @@
 | 大文件 mmap + 行索引 | ✅ |
 | CLI（文本 / JSON 报告 / 退出码） | ✅ |
 | Tauri + Vue 3 双栏界面：虚拟滚动、两侧行号对齐、跳到首处差异 | ✅ |
+| 行内字符级高亮（改动行内精确标出变了哪些字） | ✅ |
 | Word(.docx)、Excel(.xlsx)、图片对比 | 计划中（M2–M4） |
 | 目录比较、目录同步、三方合并 | 计划中（M4–M6） |
 | 文件管理器右键菜单 | 计划中（M7） |
@@ -35,6 +36,23 @@ cd fc-gui
 pnpm install
 pnpm build        # vue-tsc 类型检查 + vite 打包
 pnpm tauri dev    # 开发运行（需要 WebView2 / 系统 WebView）
+```
+
+打成可独立运行的 exe（不依赖 dev server）：
+
+```powershell
+pnpm --dir fc-gui build
+cargo build --release --features custom-protocol `
+  --manifest-path fc-gui/src-tauri/Cargo.toml
+# 产物：fc-gui/src-tauri/target/release/fcmp-gui.exe
+```
+
+`--features custom-protocol` 不能省：缺了它二进制仍指向 `http://localhost:1420`，启动后只会显示「localhost refused to connect」的空页面。
+
+也可以直接带上两个文件路径启动，省去手动选择：
+
+```powershell
+fcmp-gui.exe corpus\demo_a.txt corpus\demo_b.txt
 ```
 
 ## CLI
@@ -79,7 +97,7 @@ powershell -File scripts/bench.ps1 -SizeMB 200
 crates/fc-core     引擎：编码探测、行索引、差分、二进制比较
 crates/fc-cli      fcmp 命令行
 fc-gui             Tauri 2 外壳 + Vue 3 前端
-fc-gui/src-tauri   命令层（compare_files / get_hunk / get_viewport）
+fc-gui/src-tauri   命令层（compare_files / get_rows / take_pending_pair）
 scripts            语料生成与基准脚本
 corpus             测试样本
 ```
