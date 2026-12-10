@@ -587,6 +587,12 @@ const windowStart = ref(0);
 const dirInfo = ref<DirOpen | null>(null);
 /** True while the full tree is still being indexed behind the visible root. */
 const dirDeepening = ref(false);
+/**
+ * A `dir-ready` payload that arrived before `dir_open` returned (a small tree
+ * finishes scanning in under a millisecond). It is applied as soon as the new
+ * tab knows its own id, instead of being dropped by the id check.
+ */
+const dirReadyPending = ref<DirReady | null>(null);
 /** Children per folder, key = rel ("" is the root). */
 const dirChildren = ref<Record<string, DirEntry[]>>({});
 /** How many rows that folder has in total, which drives "load more". */
@@ -877,6 +883,7 @@ function resetDirTree() {
   dirLoading.value = new Set();
   selected.value = null;
   dirAnchor.value = null;
+  dirReadyPending.value = null;
   dirToken += 1;
 }
 
@@ -1201,7 +1208,14 @@ async function compare() {
       });
       dirInfo.value = info;
       dirDeepening.value = info.shallow;
-      await loadDirChildren("", true);
+      // A tiny tree can finish its deep scan before this reply even lands.
+      const ready = dirReadyPending.value;
+      dirReadyPending.value = null;
+      if (info.shallow && ready?.id === info.id) {
+        await applyDirReady(ready);
+      } else {
+        await loadDirChildren("", true);
+      }
       await nextTick();
       if (dirScrollEl.value) {
         dirScrollEl.value.scrollTop = 0;
@@ -1342,6 +1356,26 @@ async function toggleDir(rel: string) {
   dirExpanded.value = next;
   // Opening a folder is the first moment its rows are needed; ask for them now.
   if (!dirChildren.value[rel]) await loadDirChildren(rel, true);
+}
+
+/** Swap the shallow root for the real totals and reload the visible root. */
+async function applyDirReady(payload: DirReady) {
+  const info = dirInfo.value;
+  if (!info || payload.id !== info.id) return;
+  info.left_total = payload.left_total;
+  info.right_total = payload.right_total;
+  info.truncated = payload.truncated;
+  dirDeepening.value = false;
+  // Deeper pages were empty/unknown during the shallow phase, so start the
+  // visible tree again from the root, keeping the tab and its paths as-is.
+  dirChildren.value = {};
+  dirTotals.value = {};
+  dirExpanded.value = new Set();
+  dirLoading.value = new Set();
+  selected.value = null;
+  dirReadyPending.value = null;
+  dirToken += 1;
+  await loadDirChildren("", true);
 }
 
 function cancelDirScan() {
@@ -2032,20 +2066,13 @@ onMounted(async () => {
   // scan lands, reload the root so statuses and child counts become real.
   void listen<DirReady>("dir-ready", (event) => {
     const info = dirInfo.value;
-    if (!info || event.payload.id !== info.id) return;
-    info.left_total = event.payload.left_total;
-    info.right_total = event.payload.right_total;
-    info.truncated = event.payload.truncated;
-    dirDeepening.value = false;
-    // Deeper pages were empty/unknown during the shallow phase, so start the
-    // visible tree again from the root, keeping the tab and its paths as-is.
-    dirChildren.value = {};
-    dirTotals.value = {};
-    dirExpanded.value = new Set();
-    dirLoading.value = new Set();
-    selected.value = null;
-    dirToken += 1;
-    void loadDirChildren("", true);
+    if (!info || event.payload.id !== info.id) {
+      // The reply that owns this id has not reached the window yet; keep the
+      // payload so it is not lost to the race.
+      dirReadyPending.value = event.payload;
+      return;
+    }
+    void applyDirReady(event.payload);
   });
 
   // Paths passed on the command line open straight into a comparison; one path
