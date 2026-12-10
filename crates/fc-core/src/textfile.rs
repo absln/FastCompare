@@ -224,3 +224,80 @@ fn detect_eol(slice: &[u8]) -> Eol {
         _ => Eol::Mixed,
     }
 }
+
+/// Rewrite an existing text file from edited UTF-8 text, keeping the original
+/// encoding (including BOM) and line endings. A missing file is written as
+/// plain UTF-8 with LF endings.
+pub fn rewrite_text(path: &Path, text: &str) -> std::result::Result<(), String> {
+    use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
+
+    let original = if path.exists() {
+        Some(TextFile::open(path).map_err(|err| err.to_string())?)
+    } else {
+        None
+    };
+    let kind = original
+        .as_ref()
+        .map(|file| file.encoding)
+        .unwrap_or(EncodingKind::Utf8);
+    let eol = original.as_ref().map(|file| file.eol).unwrap_or(Eol::Lf);
+
+    let mut body = text.replace("\r\n", "\n");
+    if !body.ends_with('\n') && ends_with_newline(path) {
+        body.push('\n');
+    }
+    let line_break = match eol {
+        Eol::Crlf => "\r\n",
+        Eol::Cr => "\r",
+        _ => "\n",
+    };
+    if line_break != "\n" {
+        body = body.replace('\n', line_break);
+    }
+
+    let (payload, had_errors) = match kind {
+        EncodingKind::Utf8 => (body.into_bytes(), false),
+        EncodingKind::Utf8Bom => {
+            let mut bytes = vec![0xEF, 0xBB, 0xBF];
+            bytes.extend_from_slice(body.as_bytes());
+            (bytes, false)
+        }
+        EncodingKind::Utf16Le | EncodingKind::Utf16Be => {
+            let encoding = if matches!(kind, EncodingKind::Utf16Le) {
+                UTF_16LE
+            } else {
+                UTF_16BE
+            };
+            let (encoded, _, lossy) = encoding.encode(&body);
+            let mut bytes = if matches!(kind, EncodingKind::Utf16Le) {
+                vec![0xFF, 0xFE]
+            } else {
+                vec![0xFE, 0xFF]
+            };
+            bytes.extend_from_slice(&encoded);
+            (bytes, lossy)
+        }
+        EncodingKind::Legacy(name) => {
+            let encoding = Encoding::for_label(name.as_bytes())
+                .ok_or_else(|| format!("无法识别原文件编码：{name}"))?;
+            let (encoded, _, lossy) = encoding.encode(&body);
+            (encoded.into_owned(), lossy)
+        }
+    };
+    if had_errors {
+        return Err(format!("有字符无法用原编码（{}）保存", kind.label()));
+    }
+    std::fs::write(path, payload).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+fn ends_with_newline(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    if file.seek(SeekFrom::End(-1)).is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte).is_ok() && (byte[0] == b'\n' || byte[0] == b'\r')
+}

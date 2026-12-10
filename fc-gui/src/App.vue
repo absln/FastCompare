@@ -4,6 +4,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { isIgnored, parseIgnoreRules } from "./gitignore";
+import { LANG_MENU, langFromPath, tokenize } from "./syntax";
+import type { LangKey, Token } from "./syntax";
 
 type Tag = "equal" | "insert" | "delete" | "replace";
 type DirStatus = "same" | "left_only" | "right_only" | "different";
@@ -31,9 +33,12 @@ interface Summary {
   right: FileInfo;
   stats: Stats;
   total_rows: number;
+  diff_rows: number;
+  same_rows: number;
   first_diff_row: number | null;
   hunk_count: number;
   change_rows: number[];
+  change_rows_diff: number[];
   change_rows_truncated: boolean;
 }
 
@@ -295,6 +300,24 @@ const activeId = ref<string>("home");
 const sessions = ref<SessionRecord[]>([]);
 const homeLeft = ref("");
 const homeRight = ref("");
+
+/**
+ * Ordered file pairs backing each file tab opened by double-clicking a folder
+ * row. Ctrl+N / Ctrl+P use it to continue into the neighbouring pair once the
+ * current file has no more differences in that direction.
+ */
+interface PairNav {
+  dirLeft: string;
+  dirRight: string;
+  rels: string[];
+  index: number;
+}
+const pairNav = new Map<string, PairNav>();
+
+function pairKey(left: string, right: string): string {
+  return `${left}\u0000${right}`;
+}
+
 let tabSeq = 0;
 let persistTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -357,7 +380,8 @@ function applyRecord(record: SessionRecord) {
   // Directories are always shown as the full structure; text tabs keep their
   // line-level view.
   const wanted = record.view as ViewKey;
-  view.value = mode.value === "dir" ? "all" : wanted === "all" ? "all" : "diff";
+  view.value =
+    mode.value === "dir" ? "all" : wanted === "diff" || wanted === "same" ? wanted : "all";
 }
 
 function ensureTab(): TabState {
@@ -582,7 +606,10 @@ const dirScrollEl = ref<HTMLElement | null>(null);
 const dirScrollTop = ref(0);
 const dirViewportH = ref(600);
 
-const view = ref<ViewKey>("diff");
+const view = ref<ViewKey>("all");
+const langChoice = ref<LangKey>("auto");
+const showLineNumbers = ref(true);
+const fileCopyConfirm = ref<"l2r" | "r2l" | null>(null);
 const filterText = ref("");
 const selected = ref<string | null>(null);
 const light = ref(false);
@@ -621,20 +648,61 @@ const canCompare = computed(() => {
   }
   return !!leftPath.value && !!rightPath.value;
 });
-const totalRows = computed(() => summary.value?.total_rows ?? 0);
+const totalRows = computed(() => {
+  const current = summary.value;
+  if (!current) return 0;
+  if (mode.value !== "file") return current.total_rows;
+  if (view.value === "diff") return current.diff_rows;
+  if (view.value === "same") return current.same_rows;
+  return current.total_rows;
+});
 const spacerHeight = computed(() => `${totalRows.value * ROW_H}px`);
+
+const activeLang = computed<LangKey>(() =>
+  langChoice.value === "auto" ? langFromPath(leftPath.value || rightPath.value) : langChoice.value,
+);
+
+const emptyHint = computed(() => {
+  if (!summary.value) return "选择两个文件后点击「比较」";
+  if (view.value === "same") return "两侧没有相同的行";
+  if (view.value === "diff") return "两侧内容一致，没有差异";
+  return "文件是空的";
+});
+
+function tokens(text: string): Token[] {
+  return tokenize(text, activeLang.value);
+}
+
+/** True when the visible row begins a new difference block. */
+function isHunkStart(index: number): boolean {
+  const row = rows.value[index];
+  const prev = rows.value[index - 1];
+  if (!row || row.tag === "equal") return false;
+  if (!prev) return true;
+  if (prev.tag === "equal") return true;
+  if (row.ln !== null && prev.ln !== null && row.ln > prev.ln + 1) return true;
+  if (row.rn !== null && prev.rn !== null && row.rn > prev.rn + 1) return true;
+  return false;
+}
+
+/** Change starts, recomputed only when a new comparison lands. */
+const changeStops = computed(() => {
+  const current = summary.value;
+  if (!current) return [] as number[];
+  if (mode.value === "file") {
+    if (view.value === "diff") return current.change_rows_diff;
+    if (view.value === "same") return [] as number[];
+  }
+  return current.change_rows;
+});
 
 /** Percent offsets for the change marks in the overview strip. */
 const changeMarks = computed(() => {
-  const current = summary.value;
-  if (!current || !current.total_rows) return [] as number[];
-  return current.change_rows.map((row) =>
-    Math.min(99.6, Math.max(0, (row / current.total_rows) * 100)),
+  if (!totalRows.value) return [] as number[];
+  return changeStops.value.map((row) =>
+    Math.min(99.6, Math.max(0, (row / totalRows.value) * 100)),
   );
 });
-
-/** Change starts, recomputed only when a new comparison lands. */
-const changeStops = computed(() => summary.value?.change_rows ?? []);
 const windowOffset = computed(() => `${windowStart.value * ROW_H}px`);
 const hexSpacer = computed(() => `${(hexSummary.value?.total_rows ?? 0) * ROW_H}px`);
 const hexWindowOffset = computed(() => `${hexStart.value * ROW_H}px`);
@@ -866,9 +934,9 @@ async function loadDirChildren(rel: string, reset = false): Promise<void> {
 
 function switchMode(next: Mode) {
   if (mode.value === next) return;
-  // Folder tabs start on "all"; text tabs keep their line-level choice.
+  // Folder tabs always show the full structure; text tabs start on "all".
   if (mode.value !== "dir" && next === "dir") view.value = "all";
-  if (mode.value === "dir" && next !== "dir") view.value = "diff";
+  if (mode.value === "dir" && next !== "dir") view.value = "all";
   modePinned.value = true;
   mode.value = next;
   error.value = "";
@@ -1034,6 +1102,48 @@ async function revertEdit(side: "left" | "right") {
     editDirty.value[side] = false;
     error.value = "";
   } catch (err) {
+    error.value = String(err);
+  }
+}
+
+/** Write the active pane back to its original file, then compare again. */
+async function saveEdit() {
+  const side = editActive.value;
+  const text = side === "left" ? editLeft.value : editRight.value;
+  const target = side === "left" ? leftPath.value : rightPath.value;
+  try {
+    await invoke("save_text", { path: target, text });
+    editing.value = false;
+    editDirty.value = { left: false, right: false };
+    refreshNotice.value = `已保存${side === "left" ? "左" : "右"}侧：${fileName(target)}`;
+    error.value = "";
+    await compare();
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+function askFileCopy(dir: "l2r" | "r2l") {
+  if (!summary.value || isDocxPair.value) return;
+  fileCopyConfirm.value = dir;
+}
+
+/** Replace the target file with the source file's whole current content. */
+async function runFileCopy() {
+  const dir = fileCopyConfirm.value;
+  if (!dir) return;
+  const source = dir === "l2r" ? leftPath.value : rightPath.value;
+  const target = dir === "l2r" ? rightPath.value : leftPath.value;
+  try {
+    await invoke<number>("file_copy", { from: source, to: target });
+    fileCopyConfirm.value = null;
+    editing.value = false;
+    editDirty.value = { left: false, right: false };
+    refreshNotice.value = `已把${dir === "l2r" ? "左" : "右"}侧内容复制到${dir === "l2r" ? "右" : "左"}侧`;
+    error.value = "";
+    await compare();
+  } catch (err) {
+    fileCopyConfirm.value = null;
     error.value = String(err);
   }
 }
@@ -1230,7 +1340,10 @@ async function compare() {
     rows.value = [];
     windowStart.value = 0;
 
-    const target = summary.value.first_diff_row ?? 0;
+    const target =
+      view.value === "diff" || view.value === "same"
+        ? 0
+        : (summary.value.first_diff_row ?? 0);
     await nextTick();
     if (scrollEl.value) {
       scrollEl.value.scrollTop = Math.max(0, target * ROW_H - 60);
@@ -1253,8 +1366,7 @@ async function compare() {
 }
 
 async function fetchWindow(force = false) {
-  const current = summary.value;
-  if (!current || current.total_rows === 0) {
+  if (!summary.value || totalRows.value === 0) {
     rows.value = [];
     return;
   }
@@ -1265,14 +1377,29 @@ async function fetchWindow(force = false) {
 
   windowStart.value = first;
   try {
-    rows.value = await invoke<Row[]>("get_rows", { start: first, count });
+    rows.value =
+      mode.value === "file" && view.value !== "all"
+        ? await invoke<Row[]>("get_view_rows", { start: first, count, view: view.value })
+        : await invoke<Row[]>("get_rows", { start: first, count });
   } catch (err) {
     error.value = String(err);
   }
 }
 
-function onScroll(event: Event) {
-  const el = event.target as HTMLElement;
+async function pickTextView(event: Event) {
+  const next = (event.target as HTMLSelectElement).value as ViewKey;
+  if (next === view.value) return;
+  view.value = next;
+  selected.value = null;
+  scrollTop.value = 0;
+  windowStart.value = 0;
+  rows.value = [];
+  await nextTick();
+  if (scrollEl.value) scrollEl.value.scrollTop = 0;
+  await fetchWindow(true);
+}
+
+function onScroll(event: Event) {  const el = event.target as HTMLElement;
   scrollTop.value = el.scrollTop;
   if (ticking) return;
   ticking = true;
@@ -1337,10 +1464,18 @@ function onOverviewClick(event: MouseEvent) {  const el = scrollEl.value;
 }
 
 /** F7 / F8: step to the previous / next change and wrap at the ends. */
-function jumpChange(forward: boolean) {
+/**
+ * Step to the next / previous change. When the current file has no change left
+ * in that direction, continue with the neighbouring file pair from the folder
+ * comparison that opened this tab.
+ */
+async function jumpChange(forward: boolean, allowSibling = true): Promise<boolean> {
   const rows = changeStops.value;
   const el = scrollEl.value;
-  if (!rows.length || !el) return;
+  if (!el) return false;
+  if (!rows.length) {
+    return allowSibling ? jumpSibling(forward) : false;
+  }
   const top = el.scrollTop / ROW_H + 0.5;
   let target: number | undefined;
   if (forward) {
@@ -1353,8 +1488,36 @@ function jumpChange(forward: boolean) {
       }
     }
   }
-  if (target === undefined) target = forward ? rows[0] : rows[rows.length - 1];
+  if (target === undefined) {
+    if (allowSibling && (await jumpSibling(forward))) return true;
+    target = forward ? rows[0] : rows[rows.length - 1];
+  }
   el.scrollTop = Math.max(0, target * ROW_H - 60);
+  return true;
+}
+
+/** Open the next / previous paired file recorded by the originating folder tab. */
+async function jumpSibling(forward: boolean): Promise<boolean> {
+  const key = pairKey(leftPath.value, rightPath.value);
+  const nav = pairNav.get(key);
+  if (!nav) return false;
+  const index = nav.index + (forward ? 1 : -1);
+  if (index < 0 || index >= nav.rels.length) return false;
+  const rel = nav.rels[index];
+  const left = joinPath(nav.dirLeft, rel);
+  const right = joinPath(nav.dirRight, rel);
+  pairNav.set(pairKey(left, right), { ...nav, index });
+  // Continue in this tab: Ctrl+N across a folder should feel like one
+  // continuous walk, not a pile of new tabs.
+  leftPath.value = left;
+  rightPath.value = right;
+  view.value = "all";
+  editing.value = false;
+  rows.value = [];
+  windowStart.value = 0;
+  await compare();
+  if (!forward) await jumpChange(false, false);
+  return true;
 }
 
 async function jumpToFirst() {  const current = summary.value;
@@ -1544,10 +1707,20 @@ function onKey(event: KeyboardEvent) {
     activateHome();
     return;
   }
-  if (mode.value === "file" && summary.value) {
+  if (mode.value === "file" && summary.value && !editing.value) {
+    if (event.ctrlKey && !event.shiftKey && event.key.toLowerCase() === "n") {
+      event.preventDefault();
+      void jumpChange(true);
+      return;
+    }
+    if (event.ctrlKey && !event.shiftKey && event.key.toLowerCase() === "p") {
+      event.preventDefault();
+      void jumpChange(false);
+      return;
+    }
     if (event.key === "F8" || event.key === "F7") {
       event.preventDefault();
-      jumpChange(event.key === "F8");
+      void jumpChange(event.key === "F8");
       return;
     }
   }
@@ -1593,7 +1766,29 @@ async function openPair(entry: DirEntry) {
   if (!canOpenPairs.value || entry.is_dir) return;
   const left = joinPath(leftPath.value, entry.rel);
   const right = joinPath(rightPath.value, entry.rel);
+  rememberPairNav(left, right, entry.rel);
   await openPairPaths(left, right, false);
+}
+
+/** Remember the ordered file list of the folder tab a file pair came from. */
+function rememberPairNav(left: string, right: string, rel: string) {
+  const rels = dirRawRows.value
+    .filter(
+      (row) =>
+        !row.is_dir &&
+        !row.more &&
+        row.status !== "left_only" &&
+        row.status !== "right_only",
+    )
+    .map((row) => row.rel);
+  const index = rels.indexOf(rel);
+  if (index < 0) return;
+  pairNav.set(pairKey(left, right), {
+    dirLeft: leftPath.value,
+    dirRight: rightPath.value,
+    rels,
+    index,
+  });
 }
 
 /**
@@ -1657,7 +1852,7 @@ async function openPairPaths(left: string, right: string, dirMode: boolean) {
     right,
     base: null,
     comparator: dirMode ? "dir" : "auto",
-    view: dirMode ? "all" : "diff",
+    view: "all",
     nameFilter: "",
     pinned: false,
     createdAt: 0,
@@ -1970,7 +2165,7 @@ async function pollQueue() {
     mode.value = ({ dir: "dir", xlsx: "sheet", sheet: "sheet", image: "image" } as Record<string, Mode>)[
       pending.mode
     ] ?? "file";
-    view.value = mode.value === "dir" ? "all" : "diff";
+    view.value = "all";
     queueHint.value = [];
     await compare();
   } catch {
@@ -2025,7 +2220,48 @@ onMounted(async () => {
           <option v-for="item in COMPARATOR_MENU" :key="item.key" :value="item.key">{{ item.label }}</option>
         </select>
       </label>
+      <label v-if="mode === 'file'" class="cmpbox" title="显示范围">
+        <span class="cmpk">范围</span>
+        <select :value="view" @change="pickTextView">
+          <option value="all">显示所有</option>
+          <option value="diff">仅差异</option>
+          <option value="same">仅相同</option>
+        </select>
+      </label>
+      <label v-if="mode === 'file'" class="cmpbox" title="语法高亮；默认按扩展名判断">
+        <span class="cmpk">语法</span>
+        <select v-model="langChoice">
+          <option v-for="item in LANG_MENU" :key="item.key" :value="item.key">{{ item.label }}</option>
+        </select>
+      </label>
       <div class="grow"></div>
+
+      <template v-if="mode === 'file'">
+        <button
+          class="iconbtn wide"
+          title="把左侧文件内容整体复制到右侧（会覆盖右侧）"
+          :disabled="!summary || isDocxPair"
+          @click="askFileCopy('l2r')"
+        >复制 →</button>
+        <button
+          class="iconbtn wide"
+          title="把右侧文件内容整体复制到左侧（会覆盖左侧）"
+          :disabled="!summary || isDocxPair"
+          @click="askFileCopy('r2l')"
+        >← 复制</button>
+        <button
+          class="iconbtn"
+          title="上一差异（Ctrl+P）；已到开头则打开上一对文件"
+          :disabled="!summary"
+          @click="jumpChange(false)"
+        >▲</button>
+        <button
+          class="iconbtn"
+          title="下一差异（Ctrl+N）；已到结尾则打开下一对文件"
+          :disabled="!summary"
+          @click="jumpChange(true)"
+        >▼</button>
+      </template>
 
       <button
         v-if="mode === 'dir'"
@@ -2197,13 +2433,14 @@ onMounted(async () => {
           <b class="mod">{{ summary.stats.changed }} 处修改</b>
           <b v-if="summary.hunk_count === 0" class="same">内容一致</b>
         </span>
-        <span v-if="summary.change_rows.length" class="jumpbox">
-          <button class="link" title="上一处差异（F7）" @click="jumpChange(false)">▲ 上一处</button>
-          <button class="link" title="下一处差异（F8）" @click="jumpChange(true)">▼ 下一处</button>
+        <span v-if="changeStops.length" class="jumpbox">
+          <button class="link" title="上一处差异（Ctrl+P / F7）" @click="jumpChange(false)">▲ 上一处</button>
+          <button class="link" title="下一处差异（Ctrl+N / F8）" @click="jumpChange(true)">▼ 下一处</button>
           <span class="dim">
             {{ summary.change_rows.length }}{{ summary.change_rows_truncated ? "+" : "" }} 处标记
           </span>
         </span>
+        <button class="link" :class="{ on: showLineNumbers }" @click="showLineNumbers = !showLineNumbers">行号</button>
         <button v-if="!isDocxPair" class="link" @click="toggleEdit">编辑</button>
       </section>
 
@@ -2219,12 +2456,13 @@ onMounted(async () => {
       <section v-if="refreshNotice" class="notebar">{{ refreshNotice }}</section>
 
       <section v-if="editing" class="editbar">
-        <span class="dim">编辑中 · 原文件不会被改写 · 当前 <b>{{ editActive === "left" ? "左" : "右" }}</b></span>
+        <span class="dim">编辑中 · 保存会写回原文件 · 当前 <b>{{ editActive === "left" ? "左" : "右" }}</b></span>
         <span v-if="editDirty.left || editDirty.right" class="dirty">有未保存的改动</span>
         <span class="grow"></span>
         <button @click="revertEdit('left')">重新载入左</button>
         <button @click="revertEdit('right')">重新载入右</button>
         <button class="link" @click="saveEditAs">保存为第三份…</button>
+        <button class="primary" title="把当前编辑侧写回原文件" @click="saveEdit">保存当前</button>
         <button @click="toggleEdit">退出编辑</button>
       </section>
 
@@ -2259,33 +2497,49 @@ onMounted(async () => {
         </div>
       </section>
 
-      <section v-else ref="scrollEl" class="body" @scroll="onScroll">
-        <div v-if="!summary" class="placeholder">选择两个文件后点击「比较」</div>
+      <section v-else ref="scrollEl" class="body" :class="{ nolines: !showLineNumbers }" @scroll="onScroll">
+        <div v-if="!summary || totalRows === 0" class="placeholder">{{ emptyHint }}</div>
         <div v-else class="spacer" :style="{ height: spacerHeight }">
           <div class="window" :style="{ transform: `translateY(${windowOffset})` }">
             <div
               v-for="(row, index) in rows"
               :key="windowStart + index"
               class="pane-row"
-              :class="row.tag"
+              :class="[row.tag, { hunkstart: isHunkStart(index) }]"
             >
               <div class="cell" :class="{ empty: row.ln === null, changed: row.tag === 'delete' || row.tag === 'replace' }">
                 <span class="ln">{{ row.ln ?? "" }}</span>
                 <span class="mark">{{ row.tag === "delete" || row.tag === "replace" ? "-" : " " }}</span>
-                <span class="text"><span
+                <span class="text syntax"><template v-if="row.lsl?.length"><span
                   v-for="(seg, i) in row.lsl"
                   :key="i"
                   :class="{ chg: seg.changed }"
-                >{{ seg.text }}</span><template v-if="!row.lsl?.length">{{ row.lt }}</template></span>
+                ><span
+                  v-for="(tok, j) in tokens(seg.text)"
+                  :key="j"
+                  :class="tok.cls ? 'tok-' + tok.cls : ''"
+                >{{ tok.text }}</span></span></template><template v-else><span
+                  v-for="(tok, j) in tokens(row.lt)"
+                  :key="j"
+                  :class="tok.cls ? 'tok-' + tok.cls : ''"
+                >{{ tok.text }}</span></template></span>
               </div>
               <div class="cell" :class="{ empty: row.rn === null, changed: row.tag === 'insert' || row.tag === 'replace' }">
                 <span class="ln">{{ row.rn ?? "" }}</span>
                 <span class="mark">{{ row.tag === "insert" || row.tag === "replace" ? "+" : " " }}</span>
-                <span class="text"><span
+                <span class="text syntax"><template v-if="row.rsl?.length"><span
                   v-for="(seg, i) in row.rsl"
                   :key="i"
                   :class="{ chg: seg.changed }"
-                >{{ seg.text }}</span><template v-if="!row.rsl?.length">{{ row.rt }}</template></span>
+                ><span
+                  v-for="(tok, j) in tokens(seg.text)"
+                  :key="j"
+                  :class="tok.cls ? 'tok-' + tok.cls : ''"
+                >{{ tok.text }}</span></span></template><template v-else><span
+                  v-for="(tok, j) in tokens(row.rt)"
+                  :key="j"
+                  :class="tok.cls ? 'tok-' + tok.cls : ''"
+                >{{ tok.text }}</span></template></span>
               </div>
             </div>
           </div>
@@ -2673,6 +2927,22 @@ onMounted(async () => {
           <button class="primary" :disabled="syncBusy || !planData.actions.length" @click="runSync">
             {{ syncBusy ? "同步中…" : "执行" }}
           </button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="fileCopyConfirm" class="overlay" @click.self="fileCopyConfirm = null">
+      <div class="dialog narrow">
+        <h3>确认复制文件内容</h3>
+        <p class="path">
+          {{ fileName(fileCopyConfirm === "l2r" ? rightPath : leftPath) }}
+        </p>
+        <p class="warn">
+          将用{{ fileCopyConfirm === "l2r" ? "左" : "右" }}侧文件的全部内容覆盖这个文件，<b>原内容会丢失</b>。
+        </p>
+        <div class="buttons">
+          <button @click="fileCopyConfirm = null">取消</button>
+          <button class="danger" @click="runFileCopy">覆盖</button>
         </div>
       </div>
     </div>

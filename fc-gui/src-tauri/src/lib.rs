@@ -102,6 +102,12 @@ struct Summary {
     /// Start row of every non-equal hunk, capped so a pathological diff cannot
     /// blow up the summary payload. Drives the overview strip and F7/F8.
     change_rows: Vec<usize>,
+    /// Rows that survive the "only differences" filter, and where each change
+    /// starts once equal hunks are removed. Lets the frontend switch views
+    /// without rebuilding the session.
+    diff_rows: usize,
+    same_rows: usize,
+    change_rows_diff: Vec<usize>,
     change_rows_truncated: bool,
 }
 
@@ -198,8 +204,11 @@ fn start_session(
 
     let mut hunk_rows = Vec::with_capacity(diff.hunks.len() + 1);
     let mut acc = 0usize;
+    let mut diff_rows = 0usize;
+    let mut same_rows = 0usize;
     let mut first_diff_row = None;
     let mut change_rows = Vec::new();
+    let mut change_rows_diff = Vec::new();
     for hunk in &diff.hunks {
         hunk_rows.push(acc);
         if hunk.tag != Tag::Equal {
@@ -208,7 +217,11 @@ fn start_session(
             }
             if change_rows.len() < CHANGE_MARKER_LIMIT {
                 change_rows.push(acc);
+                change_rows_diff.push(diff_rows);
             }
+            diff_rows += rows_of(hunk);
+        } else {
+            same_rows += rows_of(hunk);
         }
         acc += rows_of(hunk);
     }
@@ -219,10 +232,13 @@ fn start_session(
         right: right_doc.info(),
         stats: diff.stats,
         total_rows: acc,
+        diff_rows,
+        same_rows,
         first_diff_row,
         hunk_count: diff.stats.hunks,
         change_rows_truncated: change_rows.len() >= CHANGE_MARKER_LIMIT,
         change_rows,
+        change_rows_diff,
     };
 
     let mut guard = state
@@ -297,7 +313,17 @@ fn compare_merge(base: String, left: String, right: String) -> Result<fc_core::M
 /// Write the merged text wherever the user picked.
 #[tauri::command]
 fn save_text(path: String, text: String) -> Result<(), String> {
-    std::fs::write(Path::new(&path), text).map_err(|err| format!("{path}: {err}"))
+    fc_core::textfile::rewrite_text(Path::new(&path), &text)
+}
+
+/// Replace one side of a file pair with the other side, byte for byte. Keeps
+/// the source encoding, BOM and line endings intact and has no edit-size cap.
+#[tauri::command]
+fn file_copy(from: String, to: String) -> Result<u64, String> {
+    if std::fs::canonicalize(Path::new(&from)).ok() == std::fs::canonicalize(Path::new(&to)).ok() {
+        return Err("左右两侧指向同一个文件，无需复制".to_string());
+    }
+    std::fs::copy(Path::new(&from), Path::new(&to)).map_err(|err| format!("{to}: {err}"))
 }
 
 /// Whole file as UTF-8 text, for the editable panes.
@@ -366,6 +392,75 @@ fn file_stamp(path: String) -> Option<FileStamp> {
     })
 }
 
+fn make_row(session: &Session, index: usize, offset: usize) -> Result<Row, String> {
+    let hunk = &session.hunks[index];
+    let (ln, rn, lt, rt) = match hunk.tag {
+        Tag::Equal => {
+            let l = hunk.left_start + offset;
+            let r = hunk.right_start + offset;
+            (
+                Some(l + 1),
+                Some(r + 1),
+                session.left.line(l)?,
+                session.right.line(r)?,
+            )
+        }
+        Tag::Delete => {
+            let l = hunk.left_start + offset;
+            (
+                Some(l + 1),
+                None,
+                session.left.line(l)?,
+                String::new(),
+            )
+        }
+        Tag::Insert => {
+            let r = hunk.right_start + offset;
+            (None, Some(r + 1), String::new(), session.right.line(r)?)
+        }
+        Tag::Replace => {
+            let left = if offset < hunk.left_len {
+                let l = hunk.left_start + offset;
+                Some((l + 1, session.left.line(l)?))
+            } else {
+                None
+            };
+            let right = if offset < hunk.right_len {
+                let r = hunk.right_start + offset;
+                Some((r + 1, session.right.line(r)?))
+            } else {
+                None
+            };
+
+            match (left, right) {
+                (Some((ln, lt)), Some((rn, rt))) => (Some(ln), Some(rn), lt, rt),
+                (Some((ln, lt)), None) => (Some(ln), None, lt, String::new()),
+                (None, Some((rn, rt))) => (None, Some(rn), String::new(), rt),
+                (None, None) => (None, None, String::new(), String::new()),
+            }
+        }
+    };
+
+    // Modified rows carry char-level runs so the viewer can highlight the
+    // exact characters that moved; the cost is bounded by the window size.
+    let (lsl, rsl) = if hunk.tag == Tag::Replace && !lt.is_empty() && !rt.is_empty() {
+        let (l, r) = inline_segments(&lt, &rt);
+        (l, r)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    Ok(Row {
+        tag: hunk.tag,
+        ln,
+        rn,
+        lt,
+        rt,
+        lsl,
+        rsl,
+    })
+}
+
 #[tauri::command]
 fn get_rows(start: usize, count: usize, state: State<'_, AppState>) -> Result<Vec<Row>, String> {
     let guard = state
@@ -375,12 +470,74 @@ fn get_rows(start: usize, count: usize, state: State<'_, AppState>) -> Result<Ve
     let session = guard
         .as_ref()
         .ok_or_else(|| "no active comparison".to_string())?;
+    get_rows_inner(session, start, count)
+}
 
+/// Rows for the "only differences" / "only identical" views. Equal and
+/// non-equal hunks are contiguous, so the filtered row number maps back by
+/// walking the hunk table; no separate index is stored.
+#[tauri::command]
+fn get_view_rows(
+    start: usize,
+    count: usize,
+    view: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<Row>, String> {
+    let guard = state
+        .session
+        .lock()
+        .map_err(|_| "state poisoned".to_string())?;
+    let session = guard
+        .as_ref()
+        .ok_or_else(|| "no active comparison".to_string())?;
+
+    let want_same = match view.as_str() {
+        "all" => return get_rows_inner(session, start, count),
+        "diff" => false,
+        "same" => true,
+        _ => return Err(format!("未知的查看模式：{view}")),
+    };
+    filtered_rows(session, want_same, start, count)
+}
+
+fn filtered_rows(
+    session: &Session,
+    want_same: bool,
+    start: usize,
+    count: usize,
+) -> Result<Vec<Row>, String> {
+    let mut seen = 0usize;
+    let mut out = Vec::with_capacity(count.min(session.total_rows));
+    for (index, hunk) in session.hunks.iter().enumerate() {
+        if (hunk.tag == Tag::Equal) != want_same {
+            continue;
+        }
+        let rows = rows_of(hunk);
+        if rows == 0 {
+            continue;
+        }
+        if seen + rows <= start {
+            seen += rows;
+            continue;
+        }
+        let skip = start.saturating_sub(seen);
+        for offset in skip..rows {
+            out.push(make_row(session, index, offset)?);
+            if out.len() >= count {
+                return Ok(out);
+            }
+        }
+        seen += rows;
+    }
+
+    Ok(out)
+}
+
+fn get_rows_inner(session: &Session, start: usize, count: usize) -> Result<Vec<Row>, String> {
     let end = (start + count).min(session.total_rows);
     if start >= end {
         return Ok(Vec::new());
     }
-
     let mut index = session
         .hunk_rows
         .partition_point(|&row| row <= start)
@@ -389,7 +546,6 @@ fn get_rows(start: usize, count: usize, state: State<'_, AppState>) -> Result<Ve
     let mut out = Vec::with_capacity(end - start);
 
     for _ in start..end {
-        // Skip zero-row hunks so the walk always terminates.
         while offset >= rows_of(&session.hunks[index]) {
             index += 1;
             offset = 0;
@@ -397,81 +553,9 @@ fn get_rows(start: usize, count: usize, state: State<'_, AppState>) -> Result<Ve
                 return Ok(out);
             }
         }
-
-        let hunk = &session.hunks[index];
-        let (ln, rn, lt, rt) = match hunk.tag {
-            Tag::Equal => {
-                let l = hunk.left_start + offset;
-                let r = hunk.right_start + offset;
-                (
-                    Some(l + 1),
-                    Some(r + 1),
-                    session.left.line(l)?,
-                    session.right.line(r)?,
-                )
-            }
-            Tag::Delete => {
-                let l = hunk.left_start + offset;
-                (
-                    Some(l + 1),
-                    None,
-                    session.left.line(l)?,
-                    String::new(),
-                )
-            }
-            Tag::Insert => {
-                let r = hunk.right_start + offset;
-                (
-                    None,
-                    Some(r + 1),
-                    String::new(),
-                    session.right.line(r)?,
-                )
-            }
-            Tag::Replace => {
-                let left = if offset < hunk.left_len {
-                    let l = hunk.left_start + offset;
-                    Some((l + 1, session.left.line(l)?))
-                } else {
-                    None
-                };
-                let right = if offset < hunk.right_len {
-                    let r = hunk.right_start + offset;
-                    Some((r + 1, session.right.line(r)?))
-                } else {
-                    None
-                };
-
-                match (left, right) {
-                    (Some((ln, lt)), Some((rn, rt))) => (Some(ln), Some(rn), lt, rt),
-                    (Some((ln, lt)), None) => (Some(ln), None, lt, String::new()),
-                    (None, Some((rn, rt))) => (None, Some(rn), String::new(), rt),
-                    (None, None) => (None, None, String::new(), String::new()),
-                }
-            }
-        };
-
-        // Modified rows carry char-level runs so the viewer can highlight the
-        // exact characters that moved; the cost is bounded by the window size.
-        let (lsl, rsl) = if hunk.tag == Tag::Replace && !lt.is_empty() && !rt.is_empty() {
-            let (l, r) = inline_segments(&lt, &rt);
-            (l, r)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        out.push(Row {
-            tag: hunk.tag,
-            ln,
-            rn,
-            lt,
-            rt,
-            lsl,
-            rsl,
-        });
+        out.push(make_row(session, index, offset)?);
         offset += 1;
     }
-
     Ok(out)
 }
 
@@ -1137,10 +1221,12 @@ pub fn run() {
             compare_hex,
             compare_merge,
             save_text,
+            file_copy,
             load_text,
             file_stamp,
             image_pair,
             get_rows,
+            get_view_rows,
             hex_rows,
             hex_jump,
             binary_pair,
@@ -1166,6 +1252,66 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    fn sample() -> Session {
+        let left = TextFile::from_bytes(
+            std::path::PathBuf::from("left.txt"),
+            b"a\nb\nc\nd\ne\n".to_vec(),
+        )
+        .unwrap();
+        let right = TextFile::from_bytes(
+            std::path::PathBuf::from("right.txt"),
+            b"a\nB\nc\nD\ne\nf\n".to_vec(),
+        )
+        .unwrap();
+        let diff = diff_files(&left, &right, &DiffOptions::default());
+        let mut hunk_rows = Vec::with_capacity(diff.hunks.len() + 1);
+        let mut total_rows = 0usize;
+        for hunk in &diff.hunks {
+            hunk_rows.push(total_rows);
+            total_rows += rows_of(hunk);
+        }
+        hunk_rows.push(total_rows);
+        Session {
+            left: Doc::Mapped(left),
+            right: Doc::Mapped(right),
+            hunks: diff.hunks,
+            hunk_rows,
+            total_rows,
+        }
+    }
+
+    #[test]
+    fn filtered_views_stay_inside_the_requested_kind() {
+        let session = sample();
+        let diff = filtered_rows(&session, false, 0, usize::MAX).unwrap();
+        let same = filtered_rows(&session, true, 0, usize::MAX).unwrap();
+        assert!(!diff.is_empty() && !same.is_empty());
+        assert!(diff.iter().all(|row| row.tag != Tag::Equal));
+        assert!(same.iter().all(|row| row.tag == Tag::Equal));
+        assert_eq!(diff.len() + same.len(), session.total_rows);
+    }
+
+    #[test]
+    fn a_window_in_the_middle_matches_the_full_slice() {
+        let session = sample();
+        let full = filtered_rows(&session, false, 0, usize::MAX).unwrap();
+        let window = filtered_rows(&session, false, 1, 2).unwrap();
+        let expected: Vec<_> = full[1..3]
+            .iter()
+            .map(|row| (row.tag, row.ln, row.rn, row.lt.clone(), row.rt.clone()))
+            .collect();
+        let got: Vec<_> = window
+            .iter()
+            .map(|row| (row.tag, row.ln, row.rn, row.lt.clone(), row.rt.clone()))
+            .collect();
+        assert_eq!(got, expected);
+    }
+}
+
 #[cfg(test)]
 mod queue_tests {
     use super::*;

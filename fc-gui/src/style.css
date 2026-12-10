@@ -36,6 +36,10 @@ body {
   --leftonly: #e0686f;
   --rightonly: #77c07a;
   --minor: #c07ad6;
+  --tok-com: #7d8799;
+  --tok-str: #c3e88d;
+  --tok-num: #f2b56b;
+  --tok-kw: #82aaff;
   --shadow: rgba(0, 0, 0, 0.45);
 }
 
@@ -55,6 +59,10 @@ body {
   --leftonly: #c0272d;
   --rightonly: #1b7f37;
   --minor: #8a2fa8;
+  --tok-com: #8a94a6;
+  --tok-str: #2f7d1f;
+  --tok-num: #a35a00;
+  --tok-kw: #1e56b5;
   --shadow: rgba(0, 0, 0, 0.18);
 }
 
@@ -452,6 +460,32 @@ body {
   background: color-mix(in srgb, var(--diff) 32%, transparent);
   border-radius: 2px;
 }
+
+/* Optional line numbers and a thin rule at every difference block start. */
+.body.nolines .pane-row .ln {
+  display: none;
+}
+
+.pane-row.hunkstart .cell {
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--diff) 55%, transparent);
+}
+
+.meta .link.on {
+  color: var(--fg);
+  background: var(--sel);
+  border-radius: 3px;
+}
+
+.editbar button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.tok-com { color: var(--tok-com); }
+.tok-str { color: var(--tok-str); }
+.tok-num { color: var(--tok-num); }
+.tok-kw { color: var(--tok-kw); }
 
 /* ---------------------------------------------------------------- dir rows */
 
