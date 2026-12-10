@@ -2413,6 +2413,98 @@ function askDelete() {
   deleteToTrash.value = true;
 }
 
+function relUnder(rel: string, root: string): boolean {
+  return rel === root || rel.startsWith(`${root}/`);
+}
+
+function dropDirRowSide(entry: DirEntry, side: "left" | "right"): boolean {
+  const hadLeft = entry.status !== "right_only";
+  const hadRight = entry.status !== "left_only";
+  const left = hadLeft && side !== "left";
+  const right = hadRight && side !== "right";
+  if (!left && !right) return false;
+  entry.status = left ? "left_only" : "right_only";
+  if (!left) {
+    entry.left_size = null;
+    entry.left_mtime = null;
+  }
+  if (!right) {
+    entry.right_size = null;
+    entry.right_mtime = null;
+  }
+  entry.kind_mismatch = false;
+  entry.minor = false;
+  return true;
+}
+
+/**
+ * After a delete, take the rows out of the loaded pages in place. A full
+ * re-compare would reset scroll, expansion and the current selection.
+ */
+function applyDeleteToTree(
+  applied: { rel: string; sides: ("left" | "right")[] }[],
+  removed: { left: number; right: number },
+) {
+  if (mode.value !== "dir" || !applied.length) return;
+  const next: Record<string, DirEntry[]> = {};
+  const totals = { ...dirTotals.value };
+  const expanded = new Set(dirExpanded.value);
+  const removedRoots = new Set<string>();
+  for (const target of applied) {
+    const entry = Object.values(dirChildren.value)
+      .flat()
+      .find((item) => item.rel === target.rel);
+    if (!entry) continue;
+    const hadLeft = entry.status !== "right_only";
+    const hadRight = entry.status !== "left_only";
+    const left = hadLeft && !target.sides.includes("left");
+    const right = hadRight && !target.sides.includes("right");
+    if (!left && !right) removedRoots.add(target.rel);
+  }
+
+  for (const [folder, rows] of Object.entries(dirChildren.value)) {
+    next[folder] = rows.filter((entry) => {
+      for (const target of applied) {
+        if (!relUnder(entry.rel, target.rel)) continue;
+        if (removedRoots.has(target.rel)) return false;
+        let alive = true;
+        for (const side of target.sides) alive = dropDirRowSide(entry, side) && alive;
+        if (!alive) return false;
+      }
+      return true;
+    });
+  }
+
+  for (const root of removedRoots) {
+    const parent = root.includes("/") ? root.slice(0, root.lastIndexOf("/")) : "";
+    totals[parent] = Math.max(0, (totals[parent] ?? 0) - 1);
+    for (const rel of expanded) {
+      if (relUnder(rel, root)) expanded.delete(rel);
+    }
+  }
+  for (const key of Object.keys(totals)) {
+    if ([...removedRoots].some((root) => relUnder(key, root))) delete totals[key];
+  }
+  for (const key of Object.keys(next)) {
+    if ([...removedRoots].some((root) => relUnder(key, root))) delete next[key];
+  }
+
+  dirChildren.value = next;
+  dirTotals.value = totals;
+  dirExpanded.value = expanded;
+  if (dirInfo.value) {
+    dirInfo.value.left_total = Math.max(0, dirInfo.value.left_total - removed.left);
+    dirInfo.value.right_total = Math.max(0, dirInfo.value.right_total - removed.right);
+  }
+  selected.value = null;
+  pickedKeys.value = new Set();
+  focusedSide.value = "left";
+  pickAnchor.value = null;
+  dirAnchor.value = null;
+  peekLeft.value = null;
+  peekRight.value = null;
+}
+
 async function runDelete() {
   const box = confirmBox.value;
   if (!box) return;
@@ -2426,27 +2518,41 @@ async function runDelete() {
     let bytes = 0;
     let count = 0;
     const errors: string[] = [];
+    const applied: { rel: string; sides: ("left" | "right")[] }[] = [];
+    const removed = { left: 0, right: 0 };
     for (const target of box.targets) {
+      const done: ("left" | "right")[] = [];
       for (const side of target.sides) {
-        count += 1;
         const base = side === "left" ? leftPath.value : rightPath.value;
-        const result = await invoke<OpResult>("row_delete", {
-          base,
-          rel: target.rel,
-          recycle: toTrash,
-        });
-        files += result.copied_files;
-        dirs += result.created_dirs;
-        bytes += result.bytes;
-        errors.push(...result.errors);
+        try {
+          const result = await invoke<OpResult>("row_delete", {
+            base,
+            rel: target.rel,
+            recycle: toTrash,
+          });
+          count += 1;
+          files += result.copied_files;
+          dirs += result.created_dirs;
+          bytes += result.bytes;
+          errors.push(...result.errors);
+          removed[side] += result.copied_files + result.created_dirs;
+          done.push(side);
+        } catch (err) {
+          errors.push(`${target.rel}（${side === "left" ? "左" : "右"}）：${String(err)}`);
+        }
       }
+      if (done.length) applied.push({ rel: target.rel, sides: done });
     }
     const how = toTrash && !hasArchive ? "已移入回收站" : "已删除";
-    opNote.value = `${how} ${count} 项：${files} 个文件 / ${dirs} 个目录，${fmtSize(bytes)}${
+    const detail =
+      dirs > 0
+        ? `${count} 项，含 ${files} 个文件、${dirs} 个目录`
+        : `${count} 项，${files} 个文件`;
+    opNote.value = `${how} ${detail}，${fmtSize(bytes)}${
       errors.length ? `，${errors.length} 处失败` : ""
     }`;
     if (errors.length) error.value = errors.join("；");
-    await afterMutation(null);
+    applyDeleteToTree(applied, removed);
   } catch (err) {
     error.value = String(err);
   }

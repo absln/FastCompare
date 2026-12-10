@@ -23,6 +23,7 @@ fn delete_removes_a_file_and_a_whole_subtree() {
 
     let tree = delete(&left, "pkg").unwrap();
     assert_eq!(tree.copied_files, 2, "two files counted");
+    assert_eq!(tree.created_dirs, 2, "the folder itself plus its subfolder");
     assert!(!left.join("pkg").exists());
 }
 

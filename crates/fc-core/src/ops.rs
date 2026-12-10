@@ -43,6 +43,7 @@ pub fn delete(base: &Path, rel: &str) -> std::io::Result<SyncResult> {
     let mut result = SyncResult::default();
     let meta = fs::symlink_metadata(&path)?;
     if meta.is_dir() {
+        result.created_dirs += 1;
         count_tree(&path, &mut result)?;
         fs::remove_dir_all(&path)?;
     } else {
@@ -64,6 +65,7 @@ pub fn recycle(base: &Path, rel: &str) -> std::io::Result<SyncResult> {
     let mut result = SyncResult::default();
     let meta = fs::symlink_metadata(&path)?;
     if meta.is_dir() {
+        result.created_dirs += 1;
         count_tree(&path, &mut result)?;
         trash::delete(&path)
             .map_err(|err| std::io::Error::other(format!("移入回收站失败：{err}")))?;
