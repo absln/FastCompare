@@ -1149,7 +1149,7 @@ body {
   color: var(--dim);
 }
 
-.images.overlay {
+.images.imageoverlay {
   grid-template-columns: minmax(0, 1fr);
 }
 

@@ -2671,12 +2671,18 @@ async function paintImageDiff() {
   ctx.putImageData(out, 0, 0);
 }
 
-async function setImageView(next: ImageView) {
+function setImageView(next: ImageView) {
   imageView.value = next;
-  if (next !== "diff") return;
+}
+
+// A new picture pair or a switch to the heatmap both need a repaint. Doing it
+// from a watcher also covers the case where the canvas did not exist yet when
+// the compare finished.
+watch([imageView, imagePair], async () => {
+  if (imageView.value !== "diff") return;
   await nextTick();
   await paintImageDiff();
-}
+});
 
 /** Poll for paths delivered by Explorer: two of them make a comparison. */
 async function pollQueue() {
@@ -3327,7 +3333,7 @@ onMounted(async () => {
           {{ imagePair.left.error ?? imagePair.right.error }}
         </div>
         <canvas v-else-if="imageView === 'diff'" ref="diffCanvas" class="diffcanvas"></canvas>
-        <div v-else-if="imageView === 'overlay'" class="images overlay">
+        <div v-else-if="imageView === 'overlay'" class="images imageoverlay">
           <div class="imgbox overlaybox">
             <img :src="imagePair.left.data_url" alt="左侧图片" />
             <img

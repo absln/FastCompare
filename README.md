@@ -173,7 +173,7 @@ powershell -File scripts/bench.ps1 -SizeMB 200
 crates/fc-core     引擎：编码探测、行索引、差分、二进制比较、目录/归档比较、Office 解析、图片元信息、三方合并
 crates/fc-cli      fcmp 命令行
 fc-gui             Tauri 2 外壳 + Vue 3 前端
-fc-gui/src-tauri   命令层（compare_files / compare_docx / compare_xlsx / image_pair / get_rows / compare_dirs / peek / sync_plan / sync_apply / row_delete / row_copy / row_move / compare_merge / save_text / load_text / file_stamp）
+fc-gui/src-tauri   命令层（compare_files / compare_docx / compare_xlsx / compare_hex / compare_merge / image_pair / get_rows / compare_dirs / row_delete / row_copy / row_move / copy_into_archive / copy_out_of_archive / save_text / load_text / file_stamp）
 scripts            语料生成、基准、右键菜单安装脚本
 corpus             测试样本
 docs               功能说明书与截图
