@@ -836,6 +836,24 @@ body {
   line-height: 1.6;
 }
 
+.dialog .warn.sub {
+  color: var(--dim);
+}
+
+.dialog .trashline {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.dialog .trashline input {
+  accent-color: var(--accent);
+  margin: 0;
+}
+
 .dialog .counts {
   font-size: 11px;
 }

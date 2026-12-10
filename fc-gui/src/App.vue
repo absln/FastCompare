@@ -284,6 +284,42 @@ function entryPath(base: string, rel: string): string {
   return TREE_ARCHIVE.test(base) ? `${base}::${rel}` : joinPath(base, rel);
 }
 
+/** Parent of a directory path; archive members climb inside the archive first. */
+function parentPath(path: string): string {
+  const trimmed = path.trim();
+  if (!trimmed) return "";
+  const at = trimmed.lastIndexOf("::");
+  if (at > 0) {
+    const base = trimmed.slice(0, at);
+    const inner = trimmed.slice(at + 2).replace(/\/+$/, "");
+    const slash = inner.lastIndexOf("/");
+    if (slash >= 0) return `${base}::${inner.slice(0, slash)}`;
+    return base;
+  }
+  const value = trimmed.replace(/[\\/]+$/, "");
+  // A UNC share root has no parent above it that is still a normal folder.
+  if (/^(\\\\|\/\/)[^\\/]+[\\/][^\\/]+$/.test(value)) return "";
+  const sep = Math.max(value.lastIndexOf("\\"), value.lastIndexOf("/"));
+  if (sep < 0) return "";
+  const parent = value.slice(0, sep);
+  if (/^[A-Za-z]:$/.test(parent)) return `${parent}\\`;
+  if (!parent && value.startsWith("/")) return "/";
+  return parent;
+}
+
+function canGoUp(path: string): boolean {
+  return !!path.trim() && !!parentPath(path) && parentPath(path) !== path;
+}
+
+async function goUp(side: "left" | "right") {
+  const current = side === "left" ? leftPath.value : rightPath.value;
+  const parent = parentPath(current);
+  if (!parent || parent === current) return;
+  if (side === "left") leftPath.value = parent;
+  else rightPath.value = parent;
+  await compare();
+}
+
 const mode = ref<Mode>("file");
 /** Set as soon as the user picks a mode by hand; until then extensions decide. */
 const modePinned = ref(false);
@@ -787,6 +823,16 @@ const confirmBox = ref<{
   dir: "l2r" | "r2l";
   targets: { rel: string; sides: ("left" | "right")[] }[];
 } | null>(null);
+/** Deletions go to the OS recycle bin unless the box is cleared. */
+const deleteToTrash = ref(true);
+
+const deleteTouchesArchive = computed(() => {
+  const box = confirmBox.value;
+  if (!box || box.kind !== "delete") return false;
+  return box.targets.some((target) =>
+    target.sides.some((side) => TREE_ARCHIVE.test(side === "left" ? leftPath.value : rightPath.value)),
+  );
+});
 
 const canCompare = computed(() => {
   if (mode.value === "merge") {
@@ -2364,11 +2410,14 @@ function askDelete() {
     dir: "l2r",
     targets: [...grouped].map(([rel, sides]) => ({ rel, sides })),
   };
+  deleteToTrash.value = true;
 }
 
 async function runDelete() {
   const box = confirmBox.value;
   if (!box) return;
+  const toTrash = deleteToTrash.value;
+  const hasArchive = deleteTouchesArchive.value;
   confirmBox.value = null;
   error.value = "";
   try {
@@ -2381,14 +2430,19 @@ async function runDelete() {
       for (const side of target.sides) {
         count += 1;
         const base = side === "left" ? leftPath.value : rightPath.value;
-        const result = await invoke<OpResult>("row_delete", { base, rel: target.rel });
+        const result = await invoke<OpResult>("row_delete", {
+          base,
+          rel: target.rel,
+          recycle: toTrash,
+        });
         files += result.copied_files;
         dirs += result.created_dirs;
         bytes += result.bytes;
         errors.push(...result.errors);
       }
     }
-    opNote.value = `已删除 ${count} 项：${files} 个文件 / ${dirs} 个目录，${fmtSize(bytes)}${
+    const how = toTrash && !hasArchive ? "已移入回收站" : "已删除";
+    opNote.value = `${how} ${count} 项：${files} 个文件 / ${dirs} 个目录，${fmtSize(bytes)}${
       errors.length ? `，${errors.length} 处失败` : ""
     }`;
     if (errors.length) error.value = errors.join("；");
@@ -2868,12 +2922,26 @@ onMounted(async () => {
       <div class="side">
         <span class="tag">左</span>
         <input v-model="leftPath" placeholder="目录、归档或文件…" spellcheck="false" @keyup.enter="compare" />
+        <button
+          v-if="mode === 'dir'"
+          class="iconbtn"
+          title="回到上一层目录"
+          :disabled="!canGoUp(leftPath)"
+          @click="goUp('left')"
+        >↑</button>
         <button class="iconbtn" title="选择目录" @click="pick('left', 'dir')">📁</button>
         <button class="iconbtn" title="选择归档" @click="pick('left', 'archive')">🗜</button>
       </div>
       <div class="side">
         <span class="tag">右</span>
         <input v-model="rightPath" placeholder="目录、归档或文件…" spellcheck="false" @keyup.enter="compare" />
+        <button
+          v-if="mode === 'dir'"
+          class="iconbtn"
+          title="回到上一层目录"
+          :disabled="!canGoUp(rightPath)"
+          @click="goUp('right')"
+        >↑</button>
         <button class="iconbtn" title="选择目录" @click="pick('right', 'dir')">📁</button>
         <button class="iconbtn" title="选择归档" @click="pick('right', 'archive')">🗜</button>
       </div>
@@ -3473,11 +3541,23 @@ onMounted(async () => {
         </p>
         <p class="warn">
           <template v-if="confirmBox.kind === 'delete'">
-            将从 {{ confirmTargets() }} 删除。目录会连同整棵子树删除，<b>不可恢复</b>。
+            <template v-if="deleteToTrash">
+              将从 {{ confirmTargets() }} 删除，并默认移入系统<b>回收站</b>，需要时可由你自行恢复。目录会连同整棵子树一起移入。
+            </template>
+            <template v-else>
+              将从 {{ confirmTargets() }} <b>永久删除</b>，不进入回收站，不可恢复。目录会连同整棵子树一起删除。
+            </template>
           </template>
           <template v-else>
             将从 {{ confirmTargets() }}。移动等于复制后删除源侧，<b>不可恢复</b>。
           </template>
+        </p>
+        <label v-if="confirmBox.kind === 'delete'" class="trashline">
+          <input v-model="deleteToTrash" type="checkbox" />
+          移入回收站（默认）
+        </label>
+        <p v-if="confirmBox.kind === 'delete' && deleteTouchesArchive" class="warn sub">
+          选中的归档成员无法单独放入回收站：会直接重写 zip 容器，rar / 7z 成员仍不可删。
         </p>
         <div class="buttons">
           <button @click="confirmBox = null">取消</button>

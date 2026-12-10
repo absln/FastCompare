@@ -1130,6 +1130,7 @@ fn row_delete(
     app: State<'_, AppState>,
     base: String,
     rel: String,
+    recycle: bool,
 ) -> Result<fc_core::SyncResult, String> {
     if is_tree_archive(&base) {
         if !is_zip_container(&base) {
@@ -1158,7 +1159,11 @@ fn row_delete(
             }
         }
     }
-    fc_core::ops::delete(Path::new(&base), &rel).map_err(|err| err.to_string())
+    if recycle {
+        fc_core::ops::recycle(Path::new(&base), &rel).map_err(|err| err.to_string())
+    } else {
+        fc_core::ops::delete(Path::new(&base), &rel).map_err(|err| err.to_string())
+    }
 }
 
 #[tauri::command]

@@ -53,6 +53,29 @@ pub fn delete(base: &Path, rel: &str) -> std::io::Result<SyncResult> {
     Ok(result)
 }
 
+/// Move a file or directory subtree to the operating system's recycle bin.
+///
+/// The GUI defaults to this; permanent deletion stays available behind an
+/// unchecked box. Nothing is counted until the trash call succeeds.
+pub fn recycle(base: &Path, rel: &str) -> std::io::Result<SyncResult> {
+    safe_rel(rel)?;
+    require_dir(base, "目标")?;
+    let path = base.join(rel);
+    let mut result = SyncResult::default();
+    let meta = fs::symlink_metadata(&path)?;
+    if meta.is_dir() {
+        count_tree(&path, &mut result)?;
+        trash::delete(&path)
+            .map_err(|err| std::io::Error::other(format!("移入回收站失败：{err}")))?;
+    } else {
+        result.copied_files = 1;
+        result.bytes = meta.len();
+        trash::delete(&path)
+            .map_err(|err| std::io::Error::other(format!("移入回收站失败：{err}")))?;
+    }
+    Ok(result)
+}
+
 /// Copy one entry (and its subtree) onto the other side, overwriting it.
 pub fn copy(from: &Path, to: &Path, rel: &str) -> std::io::Result<SyncResult> {
     safe_rel(rel)?;

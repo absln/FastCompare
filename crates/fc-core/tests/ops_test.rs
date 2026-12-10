@@ -1,6 +1,6 @@
 use std::fs;
 
-use fc_core::ops::{copy, delete, move_entry};
+use fc_core::ops::{copy, delete, move_entry, recycle};
 
 fn setup() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
@@ -24,6 +24,25 @@ fn delete_removes_a_file_and_a_whole_subtree() {
     let tree = delete(&left, "pkg").unwrap();
     assert_eq!(tree.copied_files, 2, "two files counted");
     assert!(!left.join("pkg").exists());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn recycle_moves_to_the_bin_and_restores() {
+    let (_dir, left, _right) = setup();
+    let target = left.join("solo.txt");
+    let result = recycle(&left, "solo.txt").unwrap();
+    assert_eq!(result.copied_files, 1);
+    assert!(!target.exists());
+
+    let item = trash::os_limited::list()
+        .unwrap()
+        .into_iter()
+        .find(|item| item.original_path() == target)
+        .expect("the file is in the recycle bin");
+    trash::os_limited::restore_all([item]).unwrap();
+    assert!(target.exists());
+    delete(&left, "solo.txt").unwrap();
 }
 
 #[test]
