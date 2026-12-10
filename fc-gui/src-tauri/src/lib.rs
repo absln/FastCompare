@@ -93,6 +93,10 @@ struct Summary {
     /// Row index of the first non-equal hunk, for the "jump to first change" button.
     first_diff_row: Option<usize>,
     hunk_count: usize,
+    /// Start row of every non-equal hunk, capped so a pathological diff cannot
+    /// blow up the summary payload. Drives the overview strip and F7/F8.
+    change_rows: Vec<usize>,
+    change_rows_truncated: bool,
 }
 
 #[derive(Serialize)]
@@ -109,6 +113,10 @@ struct Row {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rsl: Vec<Segment>,
 }
+
+/// Above this many change markers the summary stops listing them; the strip
+/// and the jump buttons then work on the first N and say so.
+const CHANGE_MARKER_LIMIT: usize = 4096;
 
 fn rows_of(hunk: &Hunk) -> usize {
     hunk.left_len.max(hunk.right_len)
@@ -185,10 +193,16 @@ fn start_session(
     let mut hunk_rows = Vec::with_capacity(diff.hunks.len() + 1);
     let mut acc = 0usize;
     let mut first_diff_row = None;
+    let mut change_rows = Vec::new();
     for hunk in &diff.hunks {
         hunk_rows.push(acc);
-        if first_diff_row.is_none() && hunk.tag != Tag::Equal {
-            first_diff_row = Some(acc);
+        if hunk.tag != Tag::Equal {
+            if first_diff_row.is_none() {
+                first_diff_row = Some(acc);
+            }
+            if change_rows.len() < CHANGE_MARKER_LIMIT {
+                change_rows.push(acc);
+            }
         }
         acc += rows_of(hunk);
     }
@@ -201,6 +215,8 @@ fn start_session(
         total_rows: acc,
         first_diff_row,
         hunk_count: diff.stats.hunks,
+        change_rows_truncated: change_rows.len() >= CHANGE_MARKER_LIMIT,
+        change_rows,
     };
 
     let mut guard = state

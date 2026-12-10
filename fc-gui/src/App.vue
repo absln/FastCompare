@@ -31,6 +31,8 @@ interface Summary {
   total_rows: number;
   first_diff_row: number | null;
   hunk_count: number;
+  change_rows: number[];
+  change_rows_truncated: boolean;
 }
 
 interface Segment {
@@ -628,6 +630,18 @@ const canCompare = computed(() => {
 });
 const totalRows = computed(() => summary.value?.total_rows ?? 0);
 const spacerHeight = computed(() => `${totalRows.value * ROW_H}px`);
+
+/** Percent offsets for the change marks in the overview strip. */
+const changeMarks = computed(() => {
+  const current = summary.value;
+  if (!current || !current.total_rows) return [] as number[];
+  return current.change_rows.map((row) =>
+    Math.min(99.6, Math.max(0, (row / current.total_rows) * 100)),
+  );
+});
+
+/** Change starts, recomputed only when a new comparison lands. */
+const changeStops = computed(() => summary.value?.change_rows ?? []);
 const windowOffset = computed(() => `${windowStart.value * ROW_H}px`);
 const hexSpacer = computed(() => `${(hexSummary.value?.total_rows ?? 0) * ROW_H}px`);
 const hexWindowOffset = computed(() => `${hexStart.value * ROW_H}px`);
@@ -1309,6 +1323,36 @@ function cancelDirScan() {
   error.value = "";
 }
 
+/** Clicking the strip jumps to roughly that part of the file. */
+function onOverviewClick(event: MouseEvent) {  const el = scrollEl.value;
+  const bar = event.currentTarget as HTMLElement | null;
+  if (!el || !bar) return;
+  const rect = bar.getBoundingClientRect();
+  const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+  el.scrollTop = Math.max(0, ratio * (totalRows.value - 1) * ROW_H - 60);
+}
+
+/** F7 / F8: step to the previous / next change and wrap at the ends. */
+function jumpChange(forward: boolean) {
+  const rows = changeStops.value;
+  const el = scrollEl.value;
+  if (!rows.length || !el) return;
+  const top = el.scrollTop / ROW_H + 0.5;
+  let target: number | undefined;
+  if (forward) {
+    target = rows.find((row) => row > top + 1);
+  } else {
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      if (rows[i] < top - 1) {
+        target = rows[i];
+        break;
+      }
+    }
+  }
+  if (target === undefined) target = forward ? rows[0] : rows[rows.length - 1];
+  el.scrollTop = Math.max(0, target * ROW_H - 60);
+}
+
 async function jumpToFirst() {  const current = summary.value;
   if (!current || current.first_diff_row === null) return;
   if (!scrollEl.value) return;
@@ -1505,6 +1549,13 @@ function onKey(event: KeyboardEvent) {
     event.preventDefault();
     activateHome();
     return;
+  }
+  if (mode.value === "file" && summary.value) {
+    if (event.key === "F8" || event.key === "F7") {
+      event.preventDefault();
+      jumpChange(event.key === "F8");
+      return;
+    }
   }
   if (mode.value !== "dir") return;
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -2078,10 +2129,23 @@ onMounted(async () => {
           <b class="mod">{{ summary.stats.changed }} 处修改</b>
           <b v-if="summary.hunk_count === 0" class="same">内容一致</b>
         </span>
-        <button v-if="summary.first_diff_row !== null" class="link" @click="jumpToFirst">
-          跳到首处差异
-        </button>
+        <span v-if="summary.change_rows.length" class="jumpbox">
+          <button class="link" title="上一处差异（F7）" @click="jumpChange(false)">▲ 上一处</button>
+          <button class="link" title="下一处差异（F8）" @click="jumpChange(true)">▼ 下一处</button>
+          <span class="dim">
+            {{ summary.change_rows.length }}{{ summary.change_rows_truncated ? "+" : "" }} 处标记
+          </span>
+        </span>
         <button v-if="!isDocxPair" class="link" @click="toggleEdit">编辑</button>
+      </section>
+
+      <section v-if="summary && changeMarks.length" class="ovbar" title="整份文件的差异分布，点击任意位置跳过去" @click="onOverviewClick">
+        <i
+          v-for="(pos, i) in changeMarks"
+          :key="i"
+          class="ovtick"
+          :style="{ left: pos + '%' }"
+        ></i>
       </section>
 
       <section v-if="refreshNotice" class="notebar">{{ refreshNotice }}</section>

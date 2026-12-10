@@ -1658,3 +1658,27 @@ body {
 .drow.more .moreline {
   color: var(--accent);
 }
+/* Overview strip: one tick per change, positioned by row / total rows. */
+.ovbar {
+  position: relative;
+  height: 12px;
+  margin: 0 1px 3px;
+  background: #1b1b1d;
+  border: 1px solid #333;
+  border-radius: 3px;
+  overflow: hidden;
+  cursor: pointer;
+}
+.ovtick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  margin-left: -1px;
+  background: #ff5f56;
+}
+.jumpbox {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}
