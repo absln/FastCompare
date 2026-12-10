@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
+import { isIgnored, parseIgnoreRules } from "./gitignore";
 
 type Tag = "equal" | "insert" | "delete" | "replace";
 type DirStatus = "same" | "left_only" | "right_only" | "different";
@@ -254,28 +255,27 @@ type ViewKey =
   | "minor";
 
 const VIEW_MENU: { key: ViewKey; label: string }[] = [
-  { key: "diff", label: "显示差异" },
-  { key: "diff_no_orphan", label: "显示差异（不含孤立项）" },
-  { key: "orphan", label: "显示孤立项" },
-  { key: "left_newer", label: "显示左侧较新" },
-  { key: "right_newer", label: "显示右侧较新" },
-  { key: "left_newer_orphan", label: "显示左侧较新 + 左侧孤立" },
-  { key: "right_newer_orphan", label: "显示右侧较新 + 右侧孤立" },
-  { key: "left_orphan", label: "显示左侧孤立" },
-  { key: "right_orphan", label: "显示右侧孤立" },
+  { key: "all", label: "全部（默认）" },
+  { key: "diff", label: "仅差异" },
+  { key: "orphan", label: "仅独有" },
+  { key: "left_orphan", label: "仅左边独有" },
+  { key: "right_orphan", label: "仅右边独有" },
+  { key: "left_newer", label: "左边最新" },
+  { key: "right_newer", label: "右边最新" },
+  { key: "same", label: "仅相同" },
 ];
 
 const VIEW_LABEL: Record<ViewKey, string> = {
   all: "全部",
-  diff: "显示差异",
-  diff_no_orphan: "差异（不含孤立项）",
+  diff: "仅差异",
+  diff_no_orphan: "仅差异",
   orphan: "孤立项",
-  left_newer: "左侧较新",
-  right_newer: "右侧较新",
-  left_newer_orphan: "左侧较新 + 左侧孤立",
-  right_newer_orphan: "右侧较新 + 右侧孤立",
-  left_orphan: "左侧孤立",
-  right_orphan: "右侧孤立",
+  left_newer: "左边最新",
+  right_newer: "右边最新",
+  left_newer_orphan: "左边最新 + 仅左边独有",
+  right_newer_orphan: "右边最新 + 仅右边独有",
+  left_orphan: "仅左边独有",
+  right_orphan: "仅右边独有",
   same: "相同",
   structure: "仅结构",
   minor: "次要差异",
@@ -373,7 +373,6 @@ function applyRecord(record: SessionRecord) {
   rightPath.value = record.right;
   basePath.value = record.base ?? "";
   filterText.value = record.nameFilter ?? "";
-  view.value = (record.view || "diff") as ViewKey;
   modePinned.value = record.comparator !== "auto";
   if (modePinned.value) {
     switchMode(record.comparator as Mode);
@@ -382,6 +381,13 @@ function applyRecord(record: SessionRecord) {
     switchMode(inferMode(record.left, record.right));
     modePinned.value = false;
   }
+  // Old sessions may carry a view that no longer exists in the dropdown.
+  const wanted = record.view as ViewKey;
+  view.value = VIEW_MENU.some((item) => item.key === wanted)
+    ? wanted
+    : mode.value === "dir"
+      ? "all"
+      : "diff";
 }
 
 function ensureTab(): TabState {
@@ -607,7 +613,6 @@ const dirScrollTop = ref(0);
 const dirViewportH = ref(600);
 
 const view = ref<ViewKey>("diff");
-const menuOpen = ref(false);
 const filterText = ref("");
 const selected = ref<string | null>(null);
 const light = ref(false);
@@ -664,10 +669,6 @@ const windowOffset = computed(() => `${windowStart.value * ROW_H}px`);
 const hexSpacer = computed(() => `${(hexSummary.value?.total_rows ?? 0) * ROW_H}px`);
 const hexWindowOffset = computed(() => `${hexStart.value * ROW_H}px`);
 
-const isDiffView = computed(
-  () => view.value !== "all" && view.value !== "same" && view.value !== "structure" && view.value !== "minor",
-);
-
 /** Directories that can be opened: they have something below them. */
 const expandable = computed(() => {
   const set = new Set<string>();
@@ -679,38 +680,10 @@ const expandable = computed(() => {
   return set;
 });
 
-function globToRegex(glob: string): RegExp {
-  const escaped = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
-  return new RegExp(`^${escaped}$`, "i");
-}
+const ignoreRules = computed(() => parseIgnoreRules(filterText.value));
 
-interface Term {
-  exclude: boolean;
-  re: RegExp;
-}
-
-const filterTerms = computed<Term[]>(() =>
-  filterText.value
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((raw) =>
-      raw.startsWith("-")
-        ? { exclude: true, re: globToRegex(raw.slice(1)) }
-        : { exclude: false, re: globToRegex(raw) },
-    ),
-);
-
-function excluded(name: string): boolean {
-  return filterTerms.value.some((term) => term.exclude && term.re.test(name));
-}
-
-function namePasses(name: string): boolean {
-  const terms = filterTerms.value;
-  if (!terms.length) return true;
-  if (terms.some((term) => term.exclude && term.re.test(name))) return false;
-  const includes = terms.filter((term) => !term.exclude);
-  if (!includes.length) return true;
-  return includes.some((term) => term.re.test(name));
+function ignored(rel: string, isDir: boolean): boolean {
+  return isIgnored(ignoreRules.value, rel, isDir);
 }
 
 function newerLeft(entry: DirEntry): boolean {
@@ -742,7 +715,9 @@ function matchesView(entry: DirEntry): boolean {
     case "minor":
       return entry.minor;
     case "diff":
-      return entry.status !== "same" || entry.minor;
+      // "Only differences" means both sides exist but the content differs;
+      // one-sided items have their own option in the dropdown.
+      return entry.status === "different";
     case "diff_no_orphan":
       return entry.status === "different";
     case "orphan":
@@ -823,11 +798,11 @@ const keepFlags = computed<boolean[]>(() => {
       keep[i] = true;
       continue;
     }
-    if (entry.is_dir && excluded(entry.name)) {
+    if (entry.is_dir && ignored(entry.rel, true)) {
       hiddenBelow = entry.depth;
       continue;
     }
-    if (!namePasses(entry.name)) continue;
+    if (ignored(entry.rel, entry.is_dir)) continue;
     if (!matchesView(entry)) continue;
     keep[i] = true;
   }
@@ -921,6 +896,9 @@ async function loadDirChildren(rel: string, reset = false): Promise<void> {
 
 function switchMode(next: Mode) {
   if (mode.value === next) return;
+  // Folder tabs start on "all"; text tabs keep their line-level choice.
+  if (mode.value !== "dir" && next === "dir") view.value = "all";
+  if (mode.value === "dir" && next !== "dir") view.value = "diff";
   modePinned.value = true;
   mode.value = next;
   error.value = "";
@@ -1539,12 +1517,15 @@ async function jumpHexFirst() {
 
 function setView(next: ViewKey) {
   view.value = next;
-  menuOpen.value = false;
   selected.value = null;
   if (dirScrollEl.value) {
     dirScrollEl.value.scrollTop = 0;
     dirScrollTop.value = 0;
   }
+}
+
+function onViewPick(event: Event) {
+  setView((event.target as HTMLSelectElement).value as ViewKey);
 }
 
 /** Expand every loaded folder, pulling one page per folder, up to a budget. */
@@ -1726,7 +1707,7 @@ async function openPairPaths(left: string, right: string, dirMode: boolean) {
     right,
     base: null,
     comparator: dirMode ? "dir" : "auto",
-    view: "diff",
+    view: dirMode ? "all" : "diff",
     nameFilter: "",
     pinned: false,
     createdAt: 0,
@@ -2039,6 +2020,7 @@ async function pollQueue() {
     mode.value = ({ dir: "dir", xlsx: "sheet", sheet: "sheet", image: "image" } as Record<string, Mode>)[
       pending.mode
     ] ?? "file";
+    view.value = mode.value === "dir" ? "all" : "diff";
     queueHint.value = [];
     await compare();
   } catch {
@@ -2057,7 +2039,6 @@ onMounted(async () => {
   if (scrollEl.value) viewportH.value = scrollEl.value.clientHeight;
   if (dirScrollEl.value) dirViewportH.value = dirScrollEl.value.clientHeight;
   window.addEventListener("keydown", onKey);
-  window.addEventListener("click", () => (menuOpen.value = false));
 
   // The home page is the default landing view, so the recent list must be
   // there before the first frame the user sees.
@@ -2094,41 +2075,13 @@ onMounted(async () => {
           <option v-for="item in COMPARATOR_MENU" :key="item.key" :value="item.key">{{ item.label }}</option>
         </select>
       </label>
-      <div v-if="mode === 'dir'" class="seg views">
-        <button :class="{ on: view === 'all' }" @click="setView('all')">全部</button>
-        <div class="split">
-          <button :class="{ on: isDiffView }" @click="setView('diff')">差异</button>
-          <button
-            class="caret"
-            :class="{ on: isDiffView }"
-            title="查看模式"
-            @click.stop="menuOpen = !menuOpen"
-          >▾</button>
-          <div v-if="menuOpen" class="menu" @click.stop>
-            <button
-              v-for="item in VIEW_MENU"
-              :key="item.key"
-              :class="{ active: view === item.key }"
-              @click="setView(item.key)"
-            >{{ item.label }}</button>
-          </div>
-        </div>
-        <button :class="{ on: view === 'same' }" @click="setView('same')">相同</button>
-        <button :class="{ on: view === 'structure' }" @click="setView('structure')">结构</button>
-        <button :class="{ on: view === 'minor' }" @click="setView('minor')">次要</button>
-      </div>
+      <label v-if="mode === 'dir'" class="viewbox" title="目录显示范围">
+        <select :value="view" @change="onViewPick">
+          <option v-for="item in VIEW_MENU" :key="item.key" :value="item.key">{{ item.label }}</option>
+        </select>
+      </label>
 
       <div class="grow"></div>
-
-      <div v-if="mode === 'dir'" class="filterbox">
-        <span class="fl">过滤</span>
-        <input
-          v-model="filterText"
-          placeholder="-*.pyc -node_modules"
-          spellcheck="false"
-        />
-        <button v-if="filterText" class="clear" title="清空过滤" @click="filterText = ''">✕</button>
-      </div>
 
       <button
         v-if="mode === 'dir'"
@@ -2150,22 +2103,19 @@ onMounted(async () => {
           <path d="M2 2l4 4M6 3v3H3M14 14l-4-4M10 13v-3h3" />
         </svg>
       </button>
-      <button class="iconbtn" title="交换左右" @click="swap">⇄</button>
       <button class="iconbtn" title="重新比较" :disabled="!canCompare || busy" @click="compare">⟳</button>
-      <template v-if="mode === 'dir'">
-        <button
-          class="iconbtn wide"
-          title="把左侧缺失与更新的内容补到右侧（不删除任何东西）"
-          :disabled="!dirInfo || !bothPlainDirs"
-          @click="requestSync('l2r')"
-        >→ 同步</button>
-        <button
-          class="iconbtn wide"
-          title="把右侧缺失与更新的内容补到左侧（不删除任何东西）"
-          :disabled="!dirInfo || !bothPlainDirs"
-          @click="requestSync('r2l')"
-        >← 同步</button>
-      </template>
+      <button class="iconbtn" title="交换左右" @click="swap">⇄</button>
+
+      <div v-if="mode === 'dir'" class="filterbox" title="gitignore 语法：*.pyc node_modules/ !keep.log">
+        <span class="fl">过滤</span>
+        <input
+          v-model="filterText"
+          placeholder="*.pyc  node_modules/  !keep.log"
+          spellcheck="false"
+        />
+        <button v-if="filterText" class="clear" title="清空过滤" @click="filterText = ''">✕</button>
+      </div>
+
       <button class="iconbtn" title="切换深浅色" @click="toggleTheme">{{ light ? "☾" : "☀" }}</button>
     </header>
     <nav class="tabbar">
