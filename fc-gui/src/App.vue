@@ -265,6 +265,17 @@ const DIR_PAGE = 500;
 const OVERSCAN = 8;
 const TREE_ARCHIVE = /\.(zip|jar|war|apk|rar|7z)$/i;
 
+/** `folder/pack.zip::src/main.rs` is a file that lives inside an archive. */
+function isArchiveEntry(path: string): boolean {
+  const at = path.indexOf("::");
+  return at > 0 && TREE_ARCHIVE.test(path.slice(0, at));
+}
+
+/** Turn a folder row into either a real path or an archive-internal path. */
+function entryPath(base: string, rel: string): string {
+  return TREE_ARCHIVE.test(base) ? `${base}::${rel}` : joinPath(base, rel);
+}
+
 const mode = ref<Mode>("file");
 /** Set as soon as the user picks a mode by hand; until then extensions decide. */
 const modePinned = ref(false);
@@ -957,6 +968,8 @@ const IMAGE_EXT = /\.(png|jpe?g|gif|bmp|webp|ico|tiff?)$/i;
 
 /** Office and picture pairs get their own view without the user choosing. */
 function inferMode(left: string, right: string): Mode {
+  // Archive entries are opened as plain text; container-level pairs stay trees.
+  if (isArchiveEntry(left) || isArchiveEntry(right)) return "file";
   // An archive is compared as a tree, so it pairs with folders and with other
   // archives exactly like a directory does.
   if (TREE_ARCHIVE.test(left) || TREE_ARCHIVE.test(right)) return "dir";
@@ -967,15 +980,32 @@ function inferMode(left: string, right: string): Mode {
 
 /** Word documents keep the text view but are compared paragraph by paragraph. */
 const isDocxPair = computed(
-  () => DOCX_EXT.test(leftPath.value) && DOCX_EXT.test(rightPath.value),
+  () =>
+    !isArchiveEntry(leftPath.value) &&
+    !isArchiveEntry(rightPath.value) &&
+    DOCX_EXT.test(leftPath.value) &&
+    DOCX_EXT.test(rightPath.value),
 );
 
 const canSheet = computed(
-  () => XLSX_EXT.test(leftPath.value) && XLSX_EXT.test(rightPath.value),
+  () =>
+    !isArchiveEntry(leftPath.value) &&
+    !isArchiveEntry(rightPath.value) &&
+    XLSX_EXT.test(leftPath.value) &&
+    XLSX_EXT.test(rightPath.value),
 );
 const canImage = computed(
-  () => IMAGE_EXT.test(leftPath.value) && IMAGE_EXT.test(rightPath.value),
+  () =>
+    !isArchiveEntry(leftPath.value) &&
+    !isArchiveEntry(rightPath.value) &&
+    IMAGE_EXT.test(leftPath.value) &&
+    IMAGE_EXT.test(rightPath.value),
 );
+const readOnlyPair = computed(
+  () => isArchiveEntry(leftPath.value) || isArchiveEntry(rightPath.value),
+);
+const leftArchive = computed(() => isArchiveEntry(leftPath.value));
+const rightArchive = computed(() => isArchiveEntry(rightPath.value));
 
 /** Difference-only by default would hide the "same" context people scan for. */
 const sheetVisible = computed(() => {
@@ -1125,6 +1155,10 @@ async function saveEdit() {
 
 function askFileCopy(dir: "l2r" | "r2l") {
   if (!summary.value || isDocxPair.value) return;
+  if ((dir === "l2r" && rightArchive.value) || (dir === "r2l" && leftArchive.value)) {
+    error.value = "归档是只读的；可以从归档复制到文件夹，但不能写入归档";
+    return;
+  }
   fileCopyConfirm.value = dir;
 }
 
@@ -1504,8 +1538,7 @@ async function jumpSibling(forward: boolean): Promise<boolean> {
   const index = nav.index + (forward ? 1 : -1);
   if (index < 0 || index >= nav.rels.length) return false;
   const rel = nav.rels[index];
-  const left = joinPath(nav.dirLeft, rel);
-  const right = joinPath(nav.dirRight, rel);
+  const [left, right] = navPairPath(nav, rel);
   pairNav.set(pairKey(left, right), { ...nav, index });
   // Continue in this tab: Ctrl+N across a folder should feel like one
   // continuous walk, not a pile of new tabs.
@@ -1757,15 +1790,14 @@ function joinPath(base: string, rel: string): string {
   return `${base.replace(/[\\/]+$/, "")}${sep}${rel.split("/").join(sep)}`;
 }
 
-/** Both sides must be plain folders before a row can be opened as a file pair. */
-const canOpenPairs = computed(
-  () => !TREE_ARCHIVE.test(leftPath.value) && !TREE_ARCHIVE.test(rightPath.value),
-);
-
 async function openPair(entry: DirEntry) {
-  if (!canOpenPairs.value || entry.is_dir) return;
-  const left = joinPath(leftPath.value, entry.rel);
-  const right = joinPath(rightPath.value, entry.rel);
+  if (entry.is_dir) return;
+  if (entry.status === "left_only" || entry.status === "right_only") {
+    error.value = "只有两侧都存在的文件才能做内容比较";
+    return;
+  }
+  const left = entryPath(leftPath.value, entry.rel);
+  const right = entryPath(rightPath.value, entry.rel);
   rememberPairNav(left, right, entry.rel);
   await openPairPaths(left, right, false);
 }
@@ -1791,6 +1823,11 @@ function rememberPairNav(left: string, right: string, rel: string) {
   });
 }
 
+/** Rebuild a sibling file path from the folder / archive pair it came from. */
+function navPairPath(nav: PairNav, rel: string): [string, string] {
+  return [entryPath(nav.dirLeft, rel), entryPath(nav.dirRight, rel)];
+}
+
 /**
  * Space or right-click marks a row as the left side; a second Space / right-click
  * on a row of the same kind completes the pair in a new tab. This is the
@@ -1799,10 +1836,6 @@ function rememberPairNav(left: string, right: string, rel: string) {
 function markForCompare(target?: DirEntry) {
   const entry = target ?? selectedEntry.value;
   if (!entry || entry.more) return;
-  if (!canOpenPairs.value) {
-    error.value = "归档内部的项不能单独打开，请直接比较两个归档";
-    return;
-  }
   if (entry.status === "left_only" || entry.status === "right_only") {
     error.value = "只有两侧都存在的项才能作为比较对象";
     return;
@@ -1823,8 +1856,8 @@ function markForCompare(target?: DirEntry) {
     error.value = "目录和文件不能配成一对";
     return;
   }
-  const left = joinPath(leftPath.value, anchor.rel);
-  const right = joinPath(rightPath.value, entry.rel);
+  const left = entryPath(leftPath.value, anchor.rel);
+  const right = entryPath(rightPath.value, entry.rel);
   dirAnchor.value = null;
   opNote.value = "";
   void openPairPaths(left, right, anchor.isDir);
@@ -2240,13 +2273,13 @@ onMounted(async () => {
         <button
           class="iconbtn wide"
           title="把左侧文件内容整体复制到右侧（会覆盖右侧）"
-          :disabled="!summary || isDocxPair"
+          :disabled="!summary || isDocxPair || rightArchive"
           @click="askFileCopy('l2r')"
         >复制 →</button>
         <button
           class="iconbtn wide"
           title="把右侧文件内容整体复制到左侧（会覆盖左侧）"
-          :disabled="!summary || isDocxPair"
+          :disabled="!summary || isDocxPair || leftArchive"
           @click="askFileCopy('r2l')"
         >← 复制</button>
         <button
@@ -2441,7 +2474,7 @@ onMounted(async () => {
           </span>
         </span>
         <button class="link" :class="{ on: showLineNumbers }" @click="showLineNumbers = !showLineNumbers">行号</button>
-        <button v-if="!isDocxPair" class="link" @click="toggleEdit">编辑</button>
+        <button v-if="!isDocxPair && !readOnlyPair" class="link" @click="toggleEdit">编辑</button>
       </section>
 
       <section v-if="summary && changeMarks.length" class="ovbar" title="整份文件的差异分布，点击任意位置跳过去" @click="onOverviewClick">

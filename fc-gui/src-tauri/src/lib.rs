@@ -143,13 +143,19 @@ fn compare_files(
     let opts = DiffOptions::default();
     // Big UTF-8 pairs stream; anything this module hands back (Binary /
     // Fallback) goes through the mapped pipeline exactly as before.
-    let streamed = match streamdiff::probe_pair(Path::new(&left), Path::new(&right), &opts) {
-        Ok(Pair::Ready(left_scan, right_scan))
-            if left_scan.size.max(right_scan.size) >= STREAM_THRESHOLD =>
-        {
-            Some((left_scan, right_scan))
+    let virtual_pair =
+        archive_path_parts(&left).is_some() || archive_path_parts(&right).is_some();
+    let streamed = if virtual_pair {
+        None
+    } else {
+        match streamdiff::probe_pair(Path::new(&left), Path::new(&right), &opts) {
+            Ok(Pair::Ready(left_scan, right_scan))
+                if left_scan.size.max(right_scan.size) >= STREAM_THRESHOLD =>
+            {
+                Some((left_scan, right_scan))
+            }
+            _ => None,
         }
-        _ => None,
     };
 
     match streamed {
@@ -157,8 +163,8 @@ fn compare_files(
             start_session(Doc::streamed(left_scan)?, Doc::streamed(right_scan)?, &state)
         }
         None => {
-            let left_file = TextFile::open(Path::new(&left)).map_err(|err| err.to_string())?;
-            let right_file = TextFile::open(Path::new(&right)).map_err(|err| err.to_string())?;
+            let left_file = open_text_file(&left)?;
+            let right_file = open_text_file(&right)?;
             start_session(Doc::Mapped(left_file), Doc::Mapped(right_file), &state)
         }
     }
@@ -285,6 +291,11 @@ fn hex_jump(left: String, right: String, from: usize, forward: bool) -> Result<O
 /// straight into the hex view instead of failing with an error.
 #[tauri::command]
 fn binary_pair(left: String, right: String) -> bool {
+    // Archive entries are read into memory; the text pipeline detects binary
+    // content itself and reports it, while the hex view needs real paths.
+    if archive_path_parts(&left).is_some() || archive_path_parts(&right).is_some() {
+        return false;
+    }
     matches!(
         streamdiff::probe_pair(
             Path::new(&left),
@@ -313,6 +324,9 @@ fn compare_merge(base: String, left: String, right: String) -> Result<fc_core::M
 /// Write the merged text wherever the user picked.
 #[tauri::command]
 fn save_text(path: String, text: String) -> Result<(), String> {
+    if archive_path_parts(&path).is_some() {
+        return Err("归档内的文件是只读的，不能直接保存".to_string());
+    }
     fc_core::textfile::rewrite_text(Path::new(&path), &text)
 }
 
@@ -320,6 +334,19 @@ fn save_text(path: String, text: String) -> Result<(), String> {
 /// the source encoding, BOM and line endings intact and has no edit-size cap.
 #[tauri::command]
 fn file_copy(from: String, to: String) -> Result<u64, String> {
+    if archive_path_parts(&to).is_some() {
+        return Err("归档是只读的，不能写入归档".to_string());
+    }
+    if let Some((base, rel)) = archive_path_parts(&from) {
+        if std::fs::canonicalize(Path::new(base)).ok()
+            == std::fs::canonicalize(Path::new(&to)).ok()
+        {
+            return Err("目标路径就是归档文件本身，不能覆盖".to_string());
+        }
+        let bytes = archive_entry_bytes(base, rel)?;
+        std::fs::write(Path::new(&to), &bytes).map_err(|err| format!("{to}: {err}"))?;
+        return Ok(bytes.len() as u64);
+    }
     if std::fs::canonicalize(Path::new(&from)).ok() == std::fs::canonicalize(Path::new(&to)).ok() {
         return Err("左右两侧指向同一个文件，无需复制".to_string());
     }
@@ -342,19 +369,32 @@ const EDIT_LIMIT: u64 = 32 * 1024 * 1024;
 
 #[tauri::command]
 fn load_text(path: String) -> Result<LoadedText, String> {
-    // Check the size before opening: opening would map the whole file just to
-    // reject it.
-    let size = std::fs::metadata(Path::new(&path))
-        .map_err(|err| err.to_string())?
-        .len();
-    if size > EDIT_LIMIT {
+    let file = if let Some((base, rel)) = archive_path_parts(&path) {
+        let bytes = archive_entry_bytes(base, rel)?;
+        TextFile::from_bytes(std::path::PathBuf::from(&path), bytes)
+            .map_err(|err| err.to_string())?
+    } else {
+        // Check the size before opening: opening would map the whole file just
+        // to reject it.
+        let size = std::fs::metadata(Path::new(&path))
+            .map_err(|err| err.to_string())?
+            .len();
+        if size > EDIT_LIMIT {
+            return Err(format!(
+                "{} 有 {:.1} MiB，超过编辑上限 32 MiB",
+                path,
+                size as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        TextFile::open(Path::new(&path)).map_err(|err| err.to_string())?
+    };
+    if file.size > EDIT_LIMIT {
         return Err(format!(
             "{} 有 {:.1} MiB，超过编辑上限 32 MiB",
             path,
-            size as f64 / (1024.0 * 1024.0)
+            file.size as f64 / (1024.0 * 1024.0)
         ));
     }
-    let file = TextFile::open(Path::new(&path)).map_err(|err| err.to_string())?;
     let text = (0..file.line_count())
         .map(|idx| file.line(idx))
         .collect::<Vec<_>>()
@@ -376,9 +416,47 @@ struct FileStamp {
     mtime_ms: i64,
 }
 
+/// Paths inside an archive use `container.zip::dir/file.txt`. A colon cannot
+/// appear in a Windows file name, so the split is unambiguous.
+fn archive_path_parts(path: &str) -> Option<(&str, &str)> {
+    let (base, rel) = path.split_once("::")?;
+    if rel.is_empty() || !is_tree_archive(base) {
+        return None;
+    }
+    Some((base, rel))
+}
+
+fn archive_entry_bytes(base: &str, rel: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut source =
+        fc_core::dirdiff::open_source(Path::new(base)).map_err(|err| err.to_string())?;
+    let mut reader = source
+        .open(rel)
+        .map_err(|err| format!("{base}::{rel}: {err}"))?;
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("{base}::{rel}: {err}"))?;
+    Ok(bytes)
+}
+
+/// Open a text source that may live inside a zip / rar / 7z container.
+fn open_text_file(path: &str) -> Result<TextFile, String> {
+    if let Some((base, rel)) = archive_path_parts(path) {
+        let bytes = archive_entry_bytes(base, rel)?;
+        TextFile::from_bytes(std::path::PathBuf::from(path), bytes)
+            .map_err(|err| err.to_string())
+    } else {
+        TextFile::open(Path::new(path)).map_err(|err| err.to_string())
+    }
+}
+
 #[tauri::command]
 fn file_stamp(path: String) -> Option<FileStamp> {
-    let meta = std::fs::metadata(&path).ok()?;
+    let meta_path = archive_path_parts(&path)
+        .map(|(base, _)| base.to_string())
+        .unwrap_or_else(|| path.clone());
+    let meta = std::fs::metadata(&meta_path).ok()?;
     let mtime = meta.modified().ok()?;
     let mtime_ms = mtime
         .duration_since(std::time::UNIX_EPOCH)
@@ -1057,6 +1135,9 @@ fn clear_queue(state: State<'_, AppState>) {
 /// it runs instead of failing deep inside the engine.
 #[tauri::command]
 fn path_kind(path: String) -> &'static str {
+    if archive_path_parts(&path).is_some() {
+        return "file";
+    }
     if is_tree_archive(&path) {
         return "dir";
     }
@@ -1387,6 +1468,15 @@ mod queue_tests {
         apply_launch(&mut queue, "left\tC:\\tmp\\a");
         apply_launch(&mut queue, "with\tC:\\tmp\\b");
         assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn archive_virtual_paths_split_on_the_double_colon() {
+        let parts = archive_path_parts(r"C:\tmp\pack.zip::src/main.rs").unwrap();
+        assert_eq!(parts.0, r"C:\tmp\pack.zip");
+        assert_eq!(parts.1, "src/main.rs");
+        assert!(archive_path_parts(r"C:\tmp\plain.txt").is_none());
+        assert!(archive_path_parts(r"C:\tmp\report.docx::word/document.xml").is_none());
     }
 
     #[test]
