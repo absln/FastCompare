@@ -28,6 +28,14 @@ interface Stats {
   hunks: number;
 }
 
+interface HistoryState {
+  canUndo: boolean;
+  canRedo: boolean;
+  undoLabel: string | null;
+  redoLabel: string | null;
+  path: string | null;
+}
+
 interface Summary {
   left: FileInfo;
   right: FileInfo;
@@ -281,7 +289,16 @@ const mode = ref<Mode>("file");
 const modePinned = ref(false);
 const leftPath = ref("");
 const rightPath = ref("");
+/** Which pane was clicked last; decides the direction shown for copy. */
+const viewSide = ref<"left" | "right">("left");
 const summary = ref<Summary | null>(null);
+const history = ref<HistoryState>({
+  canUndo: false,
+  canRedo: false,
+  undoLabel: null,
+  redoLabel: null,
+  path: null,
+});
 const rows = ref<Row[]>([]);
 const error = ref("");
 const busy = ref(false);
@@ -1153,6 +1170,59 @@ async function saveEdit() {
   }
 }
 
+async function refreshHistory() {
+  if (mode.value !== "file" || !leftPath.value || !rightPath.value) {
+    history.value = {
+      canUndo: false,
+      canRedo: false,
+      undoLabel: null,
+      redoLabel: null,
+      path: null,
+    };
+    return;
+  }
+  try {
+    history.value = await invoke<HistoryState>("history_state", {
+      left: leftPath.value,
+      right: rightPath.value,
+    });
+  } catch {
+    // History is a safety net, not a reason to keep the tab from opening.
+  }
+}
+
+async function undoContent() {
+  if (!history.value.canUndo || busy.value) return;
+  try {
+    history.value = await invoke<HistoryState>("history_undo", {
+      left: leftPath.value,
+      right: rightPath.value,
+    });
+    editing.value = false;
+    editDirty.value = { left: false, right: false };
+    await compare();
+    refreshNotice.value = "已撤销上一次写入";
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+async function redoContent() {
+  if (!history.value.canRedo || busy.value) return;
+  try {
+    history.value = await invoke<HistoryState>("history_redo", {
+      left: leftPath.value,
+      right: rightPath.value,
+    });
+    editing.value = false;
+    editDirty.value = { left: false, right: false };
+    await compare();
+    refreshNotice.value = "已重做上一次写入";
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
 function askFileCopy(dir: "l2r" | "r2l") {
   if (!summary.value || isDocxPair.value) return;
   if ((dir === "l2r" && rightArchive.value) || (dir === "r2l" && leftArchive.value)) {
@@ -1386,6 +1456,7 @@ async function compare() {
     }
     await fetchWindow(true);
     await rememberStamps();
+    await refreshHistory();
   } catch (err) {
     summary.value = null;
     rows.value = [];
@@ -1431,6 +1502,18 @@ async function pickTextView(event: Event) {
   await nextTick();
   if (scrollEl.value) scrollEl.value.scrollTop = 0;
   await fetchWindow(true);
+}
+
+function pickDirView(event: Event) {
+  view.value = (event.target as HTMLSelectElement).value as ViewKey;
+  selected.value = null;
+  dirScrollTop.value = 0;
+  void nextTick(() => {
+    if (dirScrollEl.value) dirScrollEl.value.scrollTop = 0;
+    const first = dirVisible.value.find((entry) => !entry.more) ?? null;
+    if (first) selected.value = first.rel;
+    void loadPreview();
+  });
 }
 
 function onScroll(event: Event) {  const el = event.target as HTMLElement;
@@ -1741,6 +1824,12 @@ function onKey(event: KeyboardEvent) {
     return;
   }
   if (mode.value === "file" && summary.value && !editing.value) {
+    if (event.ctrlKey && event.key.toLowerCase() === "z") {
+      event.preventDefault();
+      if (event.shiftKey) void redoContent();
+      else void undoContent();
+      return;
+    }
     if (event.ctrlKey && !event.shiftKey && event.key.toLowerCase() === "n") {
       event.preventDefault();
       void jumpChange(true);
@@ -2253,6 +2342,19 @@ onMounted(async () => {
           <option v-for="item in COMPARATOR_MENU" :key="item.key" :value="item.key">{{ item.label }}</option>
         </select>
       </label>
+      <label v-if="mode === 'dir'" class="cmpbox" title="目录显示范围">
+        <span class="cmpk">范围</span>
+        <select :value="view" @change="pickDirView">
+          <option value="all">显示所有</option>
+          <option value="diff">仅差异</option>
+          <option value="orphan">仅独有</option>
+          <option value="left_orphan">仅左边独有</option>
+          <option value="right_orphan">仅右边独有</option>
+          <option value="left_newer">左边最新</option>
+          <option value="right_newer">右边最新</option>
+          <option value="same">仅相同</option>
+        </select>
+      </label>
       <label v-if="mode === 'file'" class="cmpbox" title="显示范围">
         <span class="cmpk">范围</span>
         <select :value="view" @change="pickTextView">
@@ -2271,17 +2373,31 @@ onMounted(async () => {
 
       <template v-if="mode === 'file'">
         <button
+          v-if="viewSide === 'left'"
           class="iconbtn wide"
           title="把左侧文件内容整体复制到右侧（会覆盖右侧）"
           :disabled="!summary || isDocxPair || rightArchive"
           @click="askFileCopy('l2r')"
         >复制 →</button>
         <button
+          v-else
           class="iconbtn wide"
           title="把右侧文件内容整体复制到左侧（会覆盖左侧）"
           :disabled="!summary || isDocxPair || leftArchive"
           @click="askFileCopy('r2l')"
         >← 复制</button>
+        <button
+          class="iconbtn wide"
+          :title="history.undoLabel ? `撤销：${history.undoLabel}（Ctrl+Z）` : '没有可撤销的写入'"
+          :disabled="!history.canUndo"
+          @click="undoContent"
+        >↶ 撤销</button>
+        <button
+          class="iconbtn wide"
+          :title="history.redoLabel ? `重做：${history.redoLabel}（Ctrl+Shift+Z）` : '没有可重做的写入'"
+          :disabled="!history.canRedo"
+          @click="redoContent"
+        >↷ 重做</button>
         <button
           class="iconbtn"
           title="上一差异（Ctrl+P）；已到开头则打开上一对文件"
@@ -2303,7 +2419,7 @@ onMounted(async () => {
         @click="expandAll"
       >
         <svg class="ic" viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M6 6L2 2M2 5V2h3M10 10l4 4M14 11v3h-3" />
+          <path d="M2 3h6M2 8h6M2 13h6M9 7l3 3 3-3" />
         </svg>
       </button>
       <button
@@ -2313,7 +2429,7 @@ onMounted(async () => {
         @click="collapseAll"
       >
         <svg class="ic" viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M2 2l4 4M6 3v3H3M14 14l-4-4M10 13v-3h3" />
+          <path d="M2 3h6M2 8h6M2 13h6M9 10l3-3 3 3" />
         </svg>
       </button>
       <button class="iconbtn" title="重新比较" :disabled="!canCompare || busy" @click="compare">⟳</button>
@@ -2540,7 +2656,7 @@ onMounted(async () => {
               class="pane-row"
               :class="[row.tag, { hunkstart: isHunkStart(index) }]"
             >
-              <div class="cell" :class="{ empty: row.ln === null, changed: row.tag === 'delete' || row.tag === 'replace' }">
+              <div class="cell" :class="{ empty: row.ln === null, changed: row.tag === 'delete' || row.tag === 'replace' }" @mousedown.left="viewSide = 'left'">
                 <span class="ln">{{ row.ln ?? "" }}</span>
                 <span class="mark">{{ row.tag === "delete" || row.tag === "replace" ? "-" : " " }}</span>
                 <span class="text syntax"><template v-if="row.lsl?.length"><span
@@ -2557,7 +2673,7 @@ onMounted(async () => {
                   :class="tok.cls ? 'tok-' + tok.cls : ''"
                 >{{ tok.text }}</span></template></span>
               </div>
-              <div class="cell" :class="{ empty: row.rn === null, changed: row.tag === 'insert' || row.tag === 'replace' }">
+              <div class="cell" :class="{ empty: row.rn === null, changed: row.tag === 'insert' || row.tag === 'replace' }" @mousedown.left="viewSide = 'right'">
                 <span class="ln">{{ row.rn ?? "" }}</span>
                 <span class="mark">{{ row.tag === "insert" || row.tag === "replace" ? "+" : " " }}</span>
                 <span class="text syntax"><template v-if="row.rsl?.length"><span

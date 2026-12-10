@@ -9,6 +9,7 @@ use fc_core::{
 };
 use serde::Serialize;
 mod sessions;
+mod undo;
 
 use tauri::{Emitter, Manager, State};
 
@@ -323,17 +324,32 @@ fn compare_merge(base: String, left: String, right: String) -> Result<fc_core::M
 
 /// Write the merged text wherever the user picked.
 #[tauri::command]
-fn save_text(path: String, text: String) -> Result<(), String> {
+fn save_text(
+    state: State<'_, undo::HistoryStore>,
+    path: String,
+    text: String,
+) -> Result<(), String> {
     if archive_path_parts(&path).is_some() {
         return Err("归档内的文件是只读的，不能直接保存".to_string());
     }
-    fc_core::textfile::rewrite_text(Path::new(&path), &text)
+    let snapshot = state.snapshot(Path::new(&path), "保存编辑")?;
+    match fc_core::textfile::rewrite_text(Path::new(&path), &text) {
+        Ok(()) => state.commit(snapshot),
+        Err(err) => {
+            state.abort(snapshot);
+            Err(err)
+        }
+    }
 }
 
 /// Replace one side of a file pair with the other side, byte for byte. Keeps
 /// the source encoding, BOM and line endings intact and has no edit-size cap.
 #[tauri::command]
-fn file_copy(from: String, to: String) -> Result<u64, String> {
+fn file_copy(
+    state: State<'_, undo::HistoryStore>,
+    from: String,
+    to: String,
+) -> Result<u64, String> {
     if archive_path_parts(&to).is_some() {
         return Err("归档是只读的，不能写入归档".to_string());
     }
@@ -343,14 +359,35 @@ fn file_copy(from: String, to: String) -> Result<u64, String> {
         {
             return Err("目标路径就是归档文件本身，不能覆盖".to_string());
         }
-        let bytes = archive_entry_bytes(base, rel)?;
-        std::fs::write(Path::new(&to), &bytes).map_err(|err| format!("{to}: {err}"))?;
+        let snapshot = state.snapshot(Path::new(&to), "从归档复制")?;
+        let bytes = match archive_entry_bytes(base, rel) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                state.abort(snapshot);
+                return Err(err);
+            }
+        };
+        if let Err(err) = std::fs::write(Path::new(&to), &bytes) {
+            state.abort(snapshot);
+            return Err(format!("{to}: {err}"));
+        }
+        state.commit(snapshot)?;
         return Ok(bytes.len() as u64);
     }
     if std::fs::canonicalize(Path::new(&from)).ok() == std::fs::canonicalize(Path::new(&to)).ok() {
         return Err("左右两侧指向同一个文件，无需复制".to_string());
     }
-    std::fs::copy(Path::new(&from), Path::new(&to)).map_err(|err| format!("{to}: {err}"))
+    let snapshot = state.snapshot(Path::new(&to), "复制文件内容")?;
+    match std::fs::copy(Path::new(&from), Path::new(&to)) {
+        Ok(size) => {
+            state.commit(snapshot)?;
+            Ok(size)
+        }
+        Err(err) => {
+            state.abort(snapshot);
+            Err(format!("{to}: {err}"))
+        }
+    }
 }
 
 /// Whole file as UTF-8 text, for the editable panes.
@@ -407,6 +444,33 @@ fn load_text(path: String) -> Result<LoadedText, String> {
         eol: file.eol.label().to_string(),
         text,
     })
+}
+
+#[tauri::command]
+fn history_state(
+    state: State<'_, undo::HistoryStore>,
+    left: String,
+    right: String,
+) -> undo::HistoryView {
+    state.view(&left, &right)
+}
+
+#[tauri::command]
+fn history_undo(
+    state: State<'_, undo::HistoryStore>,
+    left: String,
+    right: String,
+) -> Result<undo::HistoryView, String> {
+    state.undo(&left, &right)
+}
+
+#[tauri::command]
+fn history_redo(
+    state: State<'_, undo::HistoryStore>,
+    left: String,
+    right: String,
+) -> Result<undo::HistoryView, String> {
+    state.redo(&left, &right)
 }
 
 /// Size + modification time, used to notice edits made outside the app.
@@ -1278,6 +1342,13 @@ pub fn run() {
                 .join("sessions.json");
             app.manage(sessions::SessionStore::load(sessions_path));
 
+            let history_path = app
+                .path()
+                .app_config_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                .join("undo");
+            app.manage(undo::HistoryStore::load(history_path));
+
             // Fit the window to the actual monitor: a fixed logical size is
             // meaningless on a 200% display where the desktop is only ~960px
             // wide, and the panes would be clipped off-screen.
@@ -1303,6 +1374,9 @@ pub fn run() {
             compare_merge,
             save_text,
             file_copy,
+            history_state,
+            history_undo,
+            history_redo,
             load_text,
             file_stamp,
             image_pair,
