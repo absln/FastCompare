@@ -640,9 +640,22 @@ const showLineNumbers = ref(true);
 const fileCopyConfirm = ref<"l2r" | "r2l" | null>(null);
 const filterText = ref("");
 const selected = ref<string | null>(null);
-/** Shift / Ctrl multi-selection; `selected` stays the focused row. */
-const pickedRels = ref<Set<string>>(new Set());
-const pickAnchor = ref<string | null>(null);
+/** The pane last clicked; a row can be selected on one side or the other. */
+const focusedSide = ref<"left" | "right">("left");
+/** Selection is per side: `left\0rel`, so a paired row can mean either object. */
+const pickedKeys = ref<Set<string>>(new Set());
+const pickAnchor = ref<{ rel: string; side: "left" | "right" } | null>(null);
+
+function pickKey(side: "left" | "right", rel: string): string {
+  return `${side}\u0000${rel}`;
+}
+
+function hasPick(entry: DirEntry, side: "left" | "right"): boolean {
+  if (entry.more) return false;
+  if (side === "left" && entry.status === "right_only") return false;
+  if (side === "right" && entry.status === "left_only") return false;
+  return pickedKeys.value.has(pickKey(side, entry.rel));
+}
 const light = ref(false);
 
 const peekOn = ref(false);
@@ -911,35 +924,41 @@ const selectedEntry = computed(
   () => dirRawRows.value.find((entry) => entry.rel === selected.value) ?? null,
 );
 
-const selectionEntries = computed(() =>
-  dirRawRows.value.filter(
-    (entry) => !entry.more && pickedRels.value.has(entry.rel),
-  ),
-);
-
-/**
- * Which operation the selection can mean: `l2r` all items exist only on the
- * left, `r2l` only on the right, `both` every row exists on both sides, and
- * `mixed` means the user picked rows in opposite directions, so a copy or move
- * direction cannot be guessed.
- */
-const selectionSide = computed<"none" | "l2r" | "r2l" | "both" | "mixed">(() => {
-  const list = selectionEntries.value;
-  if (!list.length) return "none";
-  if (list.every((entry) => entry.status === "left_only")) return "l2r";
-  if (list.every((entry) => entry.status === "right_only")) return "r2l";
-  if (list.every((entry) => entry.status !== "left_only" && entry.status !== "right_only")) {
-    return "both";
+/** Selected objects, one per side actually picked. */
+const selectionPicks = computed(() => {
+  const picks: { rel: string; side: "left" | "right"; entry: DirEntry }[] = [];
+  for (const entry of dirRawRows.value) {
+    if (entry.more) continue;
+    if (hasPick(entry, "left")) picks.push({ rel: entry.rel, side: "left", entry });
+    if (hasPick(entry, "right")) picks.push({ rel: entry.rel, side: "right", entry });
   }
-  return "mixed";
+  return picks;
 });
 
-const selectionCount = computed(() => selectionEntries.value.length);
+/**
+ * Which operation the selection can mean: all selected objects live on one
+ * side (`l2r` / `r2l`), or both panes are selected (`both`) and no direction
+ * can be inferred.
+ */
+const selectionSide = computed<"none" | "l2r" | "r2l" | "both">(() => {
+  const list = selectionPicks.value;
+  if (!list.length) return "none";
+  if (list.every((pick) => pick.side === "left")) return "l2r";
+  if (list.every((pick) => pick.side === "right")) return "r2l";
+  return "both";
+});
 
-function selectOnly(rel: string | null) {
+const selectionCount = computed(() => selectionPicks.value.length);
+
+function selectionRels(side: "left" | "right"): string[] {
+  return selectionPicks.value.filter((pick) => pick.side === side).map((pick) => pick.rel);
+}
+
+function selectOnly(rel: string | null, side: "left" | "right" = "left") {
   selected.value = rel;
-  pickAnchor.value = rel;
-  pickedRels.value = rel === null ? new Set() : new Set([rel]);
+  focusedSide.value = side;
+  pickAnchor.value = rel === null ? null : { rel, side };
+  pickedKeys.value = rel === null ? new Set() : new Set([pickKey(side, rel)]);
 }
 
 /** The row picked with Space as the left side of a Compare to pair. */
@@ -956,7 +975,8 @@ function resetDirTree() {
   dirExpanded.value = new Set();
   dirLoading.value = new Set();
   selected.value = null;
-  pickedRels.value = new Set();
+  pickedKeys.value = new Set();
+  focusedSide.value = "left";
   pickAnchor.value = null;
   dirAnchor.value = null;
   dirReadyPending.value = null;
@@ -1018,46 +1038,57 @@ const DOCX_EXT = /\.docx$/i;
 const XLSX_EXT = /\.xlsx$/i;
 const IMAGE_EXT = /\.(png|jpe?g|gif|bmp|webp|ico|tiff?)$/i;
 
+/** The path inside an archive, used for extension-based view decisions. */
+function logicalPath(path: string): string {
+  const at = path.indexOf("::");
+  return at > 0 ? path.slice(at + 2) : path;
+}
+
+/** Archive members can be written back only inside a zip container. */
+function writableArchiveEntry(path: string): boolean {
+  return isArchiveEntry(path) && /\.zip$/i.test(path.slice(0, path.indexOf("::")));
+}
+
 /** Office and picture pairs get their own view without the user choosing. */
 function inferMode(left: string, right: string): Mode {
-  // Archive entries are opened as plain text; container-level pairs stay trees.
-  if (isArchiveEntry(left) || isArchiveEntry(right)) return "file";
-  // An archive is compared as a tree, so it pairs with folders and with other
-  // archives exactly like a directory does.
+  const l = logicalPath(left);
+  const r = logicalPath(right);
+  // A whole archive pairs with a folder/archive as a tree; its members are
+  // ordinary files from here on, including Office and pictures.
   if (TREE_ARCHIVE.test(left) || TREE_ARCHIVE.test(right)) return "dir";
-  if (XLSX_EXT.test(left) && XLSX_EXT.test(right)) return "sheet";
-  if (IMAGE_EXT.test(left) && IMAGE_EXT.test(right)) return "image";
+  if (XLSX_EXT.test(l) && XLSX_EXT.test(r)) return "sheet";
+  if (IMAGE_EXT.test(l) && IMAGE_EXT.test(r)) return "image";
   return "file";
 }
 
 /** Word documents keep the text view but are compared paragraph by paragraph. */
 const isDocxPair = computed(
   () =>
-    !isArchiveEntry(leftPath.value) &&
-    !isArchiveEntry(rightPath.value) &&
-    DOCX_EXT.test(leftPath.value) &&
-    DOCX_EXT.test(rightPath.value),
+    DOCX_EXT.test(logicalPath(leftPath.value)) &&
+    DOCX_EXT.test(logicalPath(rightPath.value)),
 );
 
 const canSheet = computed(
   () =>
-    !isArchiveEntry(leftPath.value) &&
-    !isArchiveEntry(rightPath.value) &&
-    XLSX_EXT.test(leftPath.value) &&
-    XLSX_EXT.test(rightPath.value),
+    XLSX_EXT.test(logicalPath(leftPath.value)) &&
+    XLSX_EXT.test(logicalPath(rightPath.value)),
 );
 const canImage = computed(
   () =>
-    !isArchiveEntry(leftPath.value) &&
-    !isArchiveEntry(rightPath.value) &&
-    IMAGE_EXT.test(leftPath.value) &&
-    IMAGE_EXT.test(rightPath.value),
+    IMAGE_EXT.test(logicalPath(leftPath.value)) &&
+    IMAGE_EXT.test(logicalPath(rightPath.value)),
 );
 const readOnlyPair = computed(
-  () => isArchiveEntry(leftPath.value) || isArchiveEntry(rightPath.value),
+  () =>
+    (isArchiveEntry(leftPath.value) && !writableArchiveEntry(leftPath.value)) ||
+    (isArchiveEntry(rightPath.value) && !writableArchiveEntry(rightPath.value)),
 );
-const leftArchive = computed(() => isArchiveEntry(leftPath.value));
-const rightArchive = computed(() => isArchiveEntry(rightPath.value));
+const leftArchive = computed(
+  () => isArchiveEntry(leftPath.value) && !writableArchiveEntry(leftPath.value),
+);
+const rightArchive = computed(
+  () => isArchiveEntry(rightPath.value) && !writableArchiveEntry(rightPath.value),
+);
 
 /** Difference-only by default would hide the "same" context people scan for. */
 const sheetVisible = computed(() => {
@@ -1261,7 +1292,7 @@ async function redoContent() {
 function askFileCopy(dir: "l2r" | "r2l") {
   if (!summary.value || isDocxPair.value) return;
   if ((dir === "l2r" && rightArchive.value) || (dir === "r2l" && leftArchive.value)) {
-    error.value = "归档是只读的；可以从归档复制到文件夹，但不能写入归档";
+    error.value = "rar / 7z 归档仍是只读；zip 内的文件可以写回";
     return;
   }
   fileCopyConfirm.value = dir;
@@ -1427,7 +1458,7 @@ async function compare() {
         dirVisible.value[0] ??
         null;
       if (first && !first.more) {
-        selectOnly(first.rel);
+        selectOnly(first.rel, first.status === "right_only" ? "right" : "left");
         scrollToRow(dirVisible.value.indexOf(first));
       }
       void loadPreview();
@@ -1546,7 +1577,7 @@ function pickDirView(event: Event) {
   void nextTick(() => {
     if (dirScrollEl.value) dirScrollEl.value.scrollTop = 0;
     const first = dirVisible.value.find((entry) => !entry.more) ?? null;
-    if (first) selectOnly(first.rel);
+    if (first) selectOnly(first.rel, first.status === "right_only" ? "right" : "left");
     void loadPreview();
   });
 }
@@ -1833,7 +1864,14 @@ function moveSelection(delta: number) {
   if (!list.length) return;
   const current = list.findIndex((entry) => entry.rel === selected.value);
   const next = Math.min(list.length - 1, Math.max(0, current < 0 ? 0 : current + delta));
-  selectOnly(list[next].rel);
+  const target = list[next];
+  const side =
+    focusedSide.value === "right" && target.status !== "left_only"
+      ? "right"
+      : target.status !== "right_only"
+        ? "left"
+        : "right";
+  selectOnly(target.rel, side);
   scrollToRow(next);
 }
 
@@ -1891,10 +1929,15 @@ function onKey(event: KeyboardEvent) {
     askDelete();
   } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
     event.preventDefault();
-    const list = dirVisible.value.filter((entry) => !entry.more);
-    pickedRels.value = new Set(list.map((entry) => entry.rel));
-    pickAnchor.value = list[0]?.rel ?? null;
-    if (!selected.value || !pickedRels.value.has(selected.value)) {
+    const side = focusedSide.value;
+    const list = dirVisible.value.filter(
+      (entry) =>
+        !entry.more &&
+        (side === "left" ? entry.status !== "right_only" : entry.status !== "left_only"),
+    );
+    pickedKeys.value = new Set(list.map((entry) => pickKey(side, entry.rel)));
+    pickAnchor.value = list[0] ? { rel: list[0].rel, side } : null;
+    if (!selected.value || !pickedKeys.value.has(pickKey(side, selected.value))) {
       selected.value = list[0]?.rel ?? null;
     }
   } else if (event.key === "Enter") {
@@ -1912,7 +1955,7 @@ function onKey(event: KeyboardEvent) {
   } else if (event.key === "Escape") {
     dirAnchor.value = null;
     opNote.value = "";
-    if (selectionCount.value > 1) selectOnly(selected.value);
+    if (selectionCount.value > 1) selectOnly(selected.value, focusedSide.value);
   }
 }
 
@@ -2030,38 +2073,53 @@ async function openPairPaths(left: string, right: string, dirMode: boolean) {
 
 function onRowClick(entry: DirEntry, event: MouseEvent) {
   if (entry.more) {
+    event.preventDefault();
     void loadDirChildren(entry.rel);
-    return;
   }
+}
+
+/** A click lands on one pane, and that pane is what the operation acts on. */
+function onSideClick(entry: DirEntry, side: "left" | "right", event: MouseEvent) {
+  if (entry.more) return;
+  if (side === "left" && entry.status === "right_only") return;
+  if (side === "right" && entry.status === "left_only") return;
+
   if (event.shiftKey && pickAnchor.value) {
-    const list = dirVisible.value.filter((row) => !row.more);
-    const from = list.findIndex((row) => row.rel === pickAnchor.value);
+    const list = dirVisible.value.filter(
+      (row) =>
+        !row.more &&
+        (side === "left" ? row.status !== "right_only" : row.status !== "left_only"),
+    );
+    const from = list.findIndex((row) => row.rel === pickAnchor.value?.rel);
     const to = list.findIndex((row) => row.rel === entry.rel);
     if (from >= 0 && to >= 0) {
       const [start, end] = from <= to ? [from, to] : [to, from];
-      const next = new Set(pickedRels.value);
-      for (let i = start; i <= end; i++) next.add(list[i].rel);
-      pickedRels.value = next;
+      const next = event.ctrlKey || event.metaKey ? new Set(pickedKeys.value) : new Set<string>();
+      for (let i = start; i <= end; i++) next.add(pickKey(side, list[i].rel));
+      pickedKeys.value = next;
       selected.value = entry.rel;
+      focusedSide.value = side;
       return;
     }
   }
+
   if (event.ctrlKey || event.metaKey) {
-    const next = new Set(pickedRels.value);
-    if (next.has(entry.rel)) {
-      next.delete(entry.rel);
-      if (selected.value === entry.rel) {
-        selected.value = next.size ? [...next][next.size - 1] : null;
-      }
+    const key = pickKey(side, entry.rel);
+    const next = new Set(pickedKeys.value);
+    if (next.has(key)) {
+      next.delete(key);
+      if (selected.value === entry.rel && !next.size) selected.value = null;
     } else {
-      next.add(entry.rel);
+      next.add(key);
       selected.value = entry.rel;
-      pickAnchor.value = entry.rel;
+      focusedSide.value = side;
+      pickAnchor.value = { rel: entry.rel, side };
     }
-    pickedRels.value = next;
+    pickedKeys.value = next;
     return;
   }
-  selectOnly(entry.rel);
+
+  selectOnly(entry.rel, side);
 }
 
 function onRowDouble(entry: DirEntry) {
@@ -2146,7 +2204,10 @@ function reportOp(label: string, result: OpResult) {
 async function afterMutation(keepRel: string | null) {
   await compare();
   if (keepRel && dirRawRows.value.some((entry) => entry.rel === keepRel)) {
-    selectOnly(keepRel);
+    const kept = dirRawRows.value.find((entry) => entry.rel === keepRel);
+    const side =
+      kept?.status === "right_only" || focusedSide.value === "right" ? "right" : "left";
+    selectOnly(keepRel, side);
   }
   await loadPreview();
 }
@@ -2187,15 +2248,19 @@ async function runSync() {
 }
 
 function askDelete() {
-  const entries = selectionEntries.value;
-  if (!entries.length || confirmBox.value) return;
-  const targets = entries.map((entry) => {
-    const sides: ("left" | "right")[] = [];
-    if (sideHas(entry, "left")) sides.push("left");
-    if (sideHas(entry, "right")) sides.push("right");
-    return { rel: entry.rel, sides };
-  });
-  confirmBox.value = { kind: "delete", dir: "l2r", targets };
+  const picks = selectionPicks.value;
+  if (!picks.length || confirmBox.value) return;
+  const grouped = new Map<string, ("left" | "right")[]>();
+  for (const pick of picks) {
+    const sides = grouped.get(pick.rel) ?? [];
+    if (!sides.includes(pick.side)) sides.push(pick.side);
+    grouped.set(pick.rel, sides);
+  }
+  confirmBox.value = {
+    kind: "delete",
+    dir: "l2r",
+    targets: [...grouped].map(([rel, sides]) => ({ rel, sides })),
+  };
 }
 
 async function runDelete() {
@@ -2207,9 +2272,11 @@ async function runDelete() {
     let files = 0;
     let dirs = 0;
     let bytes = 0;
+    let count = 0;
     const errors: string[] = [];
     for (const target of box.targets) {
       for (const side of target.sides) {
+        count += 1;
         const base = side === "left" ? leftPath.value : rightPath.value;
         const result = await invoke<OpResult>("row_delete", { base, rel: target.rel });
         files += result.copied_files;
@@ -2218,7 +2285,7 @@ async function runDelete() {
         errors.push(...result.errors);
       }
     }
-    opNote.value = `已删除 ${box.targets.length} 项：${files} 个文件 / ${dirs} 个目录，${fmtSize(bytes)}${
+    opNote.value = `已删除 ${count} 项：${files} 个文件 / ${dirs} 个目录，${fmtSize(bytes)}${
       errors.length ? `，${errors.length} 处失败` : ""
     }`;
     if (errors.length) error.value = errors.join("；");
@@ -2229,8 +2296,8 @@ async function runDelete() {
 }
 
 async function doCopy(dir: "l2r" | "r2l") {
-  const entries = selectionEntries.value;
-  if (!entries.length) return;
+  const rels = selectionRels(dir === "l2r" ? "left" : "right");
+  if (!rels.length) return;
   error.value = "";
   const from = dir === "l2r" ? leftPath.value : rightPath.value;
   const to = dir === "l2r" ? rightPath.value : leftPath.value;
@@ -2239,30 +2306,30 @@ async function doCopy(dir: "l2r" | "r2l") {
     let dirs = 0;
     let bytes = 0;
     const errors: string[] = [];
-    for (const entry of entries) {
-      const result = await invoke<OpResult>("row_copy", { from, to, rel: entry.rel });
+    for (const rel of rels) {
+      const result = await invoke<OpResult>("row_copy", { from, to, rel });
       files += result.copied_files;
       dirs += result.created_dirs;
       bytes += result.bytes;
       errors.push(...result.errors);
     }
-    opNote.value = `已复制 ${entries.length} 项到${dir === "l2r" ? "右" : "左"}侧：${files} 个文件 / ${dirs} 个目录，${fmtSize(
+    opNote.value = `已复制 ${rels.length} 项到${dir === "l2r" ? "右" : "左"}侧：${files} 个文件 / ${dirs} 个目录，${fmtSize(
       bytes,
     )}${errors.length ? `，${errors.length} 处失败` : ""}`;
     if (errors.length) error.value = errors.join("；");
-    await afterMutation(entries[0].rel);
+    await afterMutation(rels[0]);
   } catch (err) {
     error.value = String(err);
   }
 }
 
 function askMove(dir: "l2r" | "r2l") {
-  const entries = selectionEntries.value;
-  if (!entries.length) return;
+  const rels = selectionRels(dir === "l2r" ? "left" : "right");
+  if (!rels.length) return;
   confirmBox.value = {
     kind: "move",
     dir,
-    targets: entries.map((entry) => ({ rel: entry.rel, sides: [] })),
+    targets: rels.map((rel) => ({ rel, sides: [] })),
   };
 }
 
@@ -2669,26 +2736,26 @@ onMounted(async () => {
     <div v-if="mode === 'dir' && selectionCount" class="actionbar">
       <span
         class="sel"
-        :title="selectionCount === 1 ? selectionEntries[0].rel : `已选 ${selectionCount} 项`"
+        :title="selectionCount === 1 ? selectionPicks[0].rel : `已选 ${selectionCount} 项`"
       >
         选中
-        <b>{{ selectionCount === 1 ? selectionEntries[0].rel : `${selectionCount} 项` }}</b>
+        <b v-if="selectionCount === 1">
+          {{ selectionPicks[0].side === "left" ? "左" : "右" }} · {{ selectionPicks[0].rel }}
+        </b>
+        <b v-else>{{ selectionCount }} 项</b>
       </span>
       <template v-if="selectionSide === 'l2r'">
-        <button title="把左侧选中的项补到右边" @click="doCopy('l2r')">复制 →</button>
+        <button title="把左侧选中的项复制到右边" @click="doCopy('l2r')">复制 →</button>
         <button title="复制到右边后删掉左侧原件" @click="askMove('l2r')">移动 →</button>
       </template>
       <template v-else-if="selectionSide === 'r2l'">
-        <button title="把右侧选中的项补到左边" @click="doCopy('r2l')">← 复制</button>
+        <button title="把右侧选中的项复制到左边" @click="doCopy('r2l')">← 复制</button>
         <button title="复制到左边后删掉右侧原件" @click="askMove('r2l')">← 移动</button>
       </template>
-      <template v-else-if="selectionSide === 'both'">
-        <span class="dim">两侧都有，方向不明确：请用「同步」或在单侧创建差异后再复制。</span>
-      </template>
       <template v-else>
-        <span class="dim">选中项分属左右两侧，无法判断复制/移动方向；请只选同一侧的对象。</span>
+        <span class="dim">左右两侧同时有选中项，无法判断方向；请只选一侧，另一侧用 Ctrl 单击取消。</span>
       </template>
-      <button class="danger" title="删除选中的两侧副本（目录连子树）" @click="askDelete">
+      <button class="danger" title="删除选中项在对应侧的副本（目录连子树）" @click="askDelete">
         删除{{ selectionCount > 1 ? ` ${selectionCount} 项` : "" }} Del
       </button>
       <span class="grow"></span>
@@ -3085,7 +3152,6 @@ onMounted(async () => {
                 entry.status,
                 {
                   minor: entry.minor,
-                  sel: pickedRels.has(entry.rel),
                   focus: selected === entry.rel,
                   more: !!entry.more,
                   anchor: dirAnchor !== null && dirAnchor.rel === entry.rel,
@@ -3098,7 +3164,12 @@ onMounted(async () => {
               <div v-if="entry.more" class="moreline" :style="{ paddingLeft: `${entry.depth * 12}px` }">
                 {{ entry.name }}
               </div>
-              <div v-else class="side">
+              <div
+                v-else
+                class="side"
+                :class="{ sel: hasPick(entry, 'left'), empty: entry.status === 'right_only' }"
+                @click.stop="onSideClick(entry, 'left', $event)"
+              >
                 <span class="tw">{{ entry.is_dir && expandable.has(entry.rel) ? (dirExpanded.has(entry.rel) ? "▾" : "▸") : "" }}</span>
                 <template v-if="entry.status !== 'right_only'">
                   <span class="nm" :style="{ paddingLeft: `${entry.depth * 12}px` }">
@@ -3110,7 +3181,12 @@ onMounted(async () => {
                   <span class="time" :title="fmtFullTime(entry.left_mtime)">{{ fmtTime(entry.left_mtime) }}</span>
                 </template>
               </div>
-              <div v-if="!entry.more" class="side">
+              <div
+                v-if="!entry.more"
+                class="side"
+                :class="{ sel: hasPick(entry, 'right'), empty: entry.status === 'left_only' }"
+                @click.stop="onSideClick(entry, 'right', $event)"
+              >
                 <span class="tw"></span>
                 <template v-if="entry.status !== 'left_only'">
                   <span class="nm" :style="{ paddingLeft: `${entry.depth * 12}px` }">

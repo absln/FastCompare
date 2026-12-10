@@ -1,5 +1,8 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
+
 
 use fc_core::diff::{diff_files, DiffOptions, Hunk, Tag};
 use fc_core::streamdiff::{self, LineReader, Pair, Scan};
@@ -74,6 +77,17 @@ struct AppState {
     /// The folder session behind the open directory tab. Scanning happens once;
     /// every later request is a page of an already-built index.
     dir: Mutex<Option<DirState>>,
+    /// Archive members unpacked into a temp file for views that need a real
+    /// path (Office, pictures, hex) and for later windowed hex reads.
+    archive_cache: Mutex<HashMap<String, CachedEntry>>,
+}
+
+struct CachedEntry {
+    /// Kept alive so the temp file exists for as long as the cache entry does.
+    _temp: tempfile::TempDir,
+    path: PathBuf,
+    base_len: u64,
+    base_mtime: Option<SystemTime>,
 }
 
 /// A folder tab: the scanner index plus the flag the cancel button flips.
@@ -179,13 +193,14 @@ fn compare_docx(
     right: String,
     state: State<'_, AppState>,
 ) -> Result<Summary, String> {
-    let left_file = docx_text_file(&left)?;
-    let right_file = docx_text_file(&right)?;
+    let left_file = docx_text_file(&left, &state)?;
+    let right_file = docx_text_file(&right, &state)?;
     start_session(Doc::Mapped(left_file), Doc::Mapped(right_file), &state)
 }
 
-fn docx_text_file(path: &str) -> Result<TextFile, String> {
-    let lines = fc_core::docx_lines(Path::new(path)).map_err(|err| err.to_string())?;
+fn docx_text_file(path: &str, state: &AppState) -> Result<TextFile, String> {
+    let real = materialize(path, state)?;
+    let lines = fc_core::docx_lines(&real).map_err(|err| format!("{path}: {err}"))?;
     let mut text = lines.join("\n");
     if !text.is_empty() {
         text.push('\n');
@@ -265,8 +280,14 @@ fn start_session(
 
 /// Byte-level summary for the hex view (sizes, first difference, differing rows).
 #[tauri::command]
-fn compare_hex(left: String, right: String) -> Result<fc_core::HexSummary, String> {
-    fc_core::hexdiff::summary(Path::new(&left), Path::new(&right)).map_err(|err| err.to_string())
+fn compare_hex(
+    left: String,
+    right: String,
+    state: State<'_, AppState>,
+) -> Result<fc_core::HexSummary, String> {
+    let left_real = materialize(&left, &state)?;
+    let right_real = materialize(&right, &state)?;
+    fc_core::hexdiff::summary(&left_real, &right_real).map_err(|err| err.to_string())
 }
 
 /// One screen of 16-byte rows, read by offset so a 1 GB pair never loads whole.
@@ -276,49 +297,69 @@ fn hex_rows(
     right: String,
     start: usize,
     count: usize,
+    state: State<'_, AppState>,
 ) -> Result<Vec<fc_core::HexRow>, String> {
-    fc_core::hexdiff::rows(Path::new(&left), Path::new(&right), start, count)
+    let left_real = materialize(&left, &state)?;
+    let right_real = materialize(&right, &state)?;
+    fc_core::hexdiff::rows(&left_real, &right_real, start, count)
         .map_err(|err| err.to_string())
 }
 
 /// Next / previous differing row, scanning outward from the current window.
 #[tauri::command]
-fn hex_jump(left: String, right: String, from: usize, forward: bool) -> Result<Option<usize>, String> {
-    fc_core::hexdiff::jump(Path::new(&left), Path::new(&right), from, forward)
+fn hex_jump(
+    left: String,
+    right: String,
+    from: usize,
+    forward: bool,
+    state: State<'_, AppState>,
+) -> Result<Option<usize>, String> {
+    let left_real = materialize(&left, &state)?;
+    let right_real = materialize(&right, &state)?;
+    fc_core::hexdiff::jump(&left_real, &right_real, from, forward)
         .map_err(|err| err.to_string())
 }
 
 /// True when at least one side cannot be read as text: the GUI opens the pair
 /// straight into the hex view instead of failing with an error.
 #[tauri::command]
-fn binary_pair(left: String, right: String) -> bool {
-    // Archive entries are read into memory; the text pipeline detects binary
-    // content itself and reports it, while the hex view needs real paths.
-    if archive_path_parts(&left).is_some() || archive_path_parts(&right).is_some() {
+fn binary_pair(left: String, right: String, state: State<'_, AppState>) -> bool {
+    let (Ok(left_real), Ok(right_real)) = (materialize(&left, &state), materialize(&right, &state))
+    else {
         return false;
-    }
+    };
     matches!(
-        streamdiff::probe_pair(
-            Path::new(&left),
-            Path::new(&right),
-            &DiffOptions::default()
-        ),
+        streamdiff::probe_pair(&left_real, &right_real, &DiffOptions::default()),
         Ok(Pair::Binary)
     )
 }
 
 /// Workbook cells, compared one cell at a time.
 #[tauri::command]
-fn compare_xlsx(left: String, right: String) -> Result<fc_core::SheetDiff, String> {
-    fc_core::xlsx_diff(Path::new(&left), Path::new(&right)).map_err(|err| err.to_string())
+fn compare_xlsx(
+    left: String,
+    right: String,
+    state: State<'_, AppState>,
+) -> Result<fc_core::SheetDiff, String> {
+    let left_real = materialize(&left, &state)?;
+    let right_real = materialize(&right, &state)?;
+    fc_core::xlsx_diff(&left_real, &right_real).map_err(|err| err.to_string())
 }
 
 /// Three versions of one file: the common ancestor plus the two sides.
 #[tauri::command]
-fn compare_merge(base: String, left: String, right: String) -> Result<fc_core::MergeResult, String> {
-    let base_file = fc_core::TextFile::open(Path::new(&base)).map_err(|err| err.to_string())?;
-    let left_file = fc_core::TextFile::open(Path::new(&left)).map_err(|err| err.to_string())?;
-    let right_file = fc_core::TextFile::open(Path::new(&right)).map_err(|err| err.to_string())?;
+fn compare_merge(
+    base: String,
+    left: String,
+    right: String,
+    state: State<'_, AppState>,
+) -> Result<fc_core::MergeResult, String> {
+    let base_real = materialize(&base, &state)?;
+    let left_real = materialize(&left, &state)?;
+    let right_real = materialize(&right, &state)?;
+    let base_file = fc_core::TextFile::open(&base_real).map_err(|err| err.to_string())?;
+    let left_file = fc_core::TextFile::open(&left_real).map_err(|err| err.to_string())?;
+    let right_file = fc_core::TextFile::open(&right_real).map_err(|err| err.to_string())?;
     Ok(fc_core::merge::merge(&base_file, &left_file, &right_file))
 }
 
@@ -326,18 +367,33 @@ fn compare_merge(base: String, left: String, right: String) -> Result<fc_core::M
 #[tauri::command]
 fn save_text(
     state: State<'_, undo::HistoryStore>,
+    app: State<'_, AppState>,
     path: String,
     text: String,
 ) -> Result<(), String> {
-    if archive_path_parts(&path).is_some() {
-        return Err("归档内的文件是只读的，不能直接保存".to_string());
-    }
-    let snapshot = state.snapshot(Path::new(&path), "保存编辑")?;
-    match fc_core::textfile::rewrite_text(Path::new(&path), &text) {
-        Ok(()) => state.commit(snapshot),
-        Err(err) => {
-            state.abort(snapshot);
-            Err(err)
+    if let Some((base, rel)) = archive_path_parts(&path) {
+        if !base.to_ascii_lowercase().ends_with(".zip") {
+            return Err("目前只支持写回 zip 容器；rar / 7z 仍为只读".to_string());
+        }
+        let snapshot = state.snapshot(Path::new(base), "保存归档内文件")?;
+        match fc_core::archive::update_zip_entry(Path::new(base), rel, Some(text.as_bytes())) {
+            Ok(()) => {
+                drop_archive_cache(&app);
+                state.commit(snapshot)
+            }
+            Err(err) => {
+                state.abort(snapshot);
+                Err(format!("{path}: {err}"))
+            }
+        }
+    } else {
+        let snapshot = state.snapshot(Path::new(&path), "保存编辑")?;
+        match fc_core::textfile::rewrite_text(Path::new(&path), &text) {
+            Ok(()) => state.commit(snapshot),
+            Err(err) => {
+                state.abort(snapshot);
+                Err(err)
+            }
         }
     }
 }
@@ -347,11 +403,36 @@ fn save_text(
 #[tauri::command]
 fn file_copy(
     state: State<'_, undo::HistoryStore>,
+    app: State<'_, AppState>,
     from: String,
     to: String,
 ) -> Result<u64, String> {
-    if archive_path_parts(&to).is_some() {
-        return Err("归档是只读的，不能写入归档".to_string());
+    if let Some((to_base, to_rel)) = archive_path_parts(&to) {
+        if !to_base.to_ascii_lowercase().ends_with(".zip") {
+            return Err("目前只支持写回 zip 容器；rar / 7z 仍为只读".to_string());
+        }
+        if let Some((from_base, from_rel)) = archive_path_parts(&from) {
+            if from_base == to_base && from_rel == to_rel {
+                return Err("左右两侧指向同一归档成员，无需复制".to_string());
+            }
+        }
+        let bytes = if let Some((base, rel)) = archive_path_parts(&from) {
+            archive_entry_bytes(base, rel)?
+        } else {
+            std::fs::read(Path::new(&from)).map_err(|err| format!("{from}: {err}"))?
+        };
+        let snapshot = state.snapshot(Path::new(to_base), "写入归档成员")?;
+        match fc_core::archive::update_zip_entry(Path::new(to_base), to_rel, Some(&bytes)) {
+            Ok(()) => {
+                drop_archive_cache(&app);
+                state.commit(snapshot)?;
+                return Ok(bytes.len() as u64);
+            }
+            Err(err) => {
+                state.abort(snapshot);
+                return Err(format!("{to}: {err}"));
+            }
+        }
     }
     if let Some((base, rel)) = archive_path_parts(&from) {
         if std::fs::canonicalize(Path::new(base)).ok()
@@ -446,31 +527,45 @@ fn load_text(path: String) -> Result<LoadedText, String> {
     })
 }
 
+/// Undo lives at the container level for archive members, because a member
+/// write rewrites the whole zip.
+fn history_path(path: &str) -> String {
+    archive_path_parts(path)
+        .map(|(base, _)| base.to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
 #[tauri::command]
 fn history_state(
     state: State<'_, undo::HistoryStore>,
     left: String,
     right: String,
 ) -> undo::HistoryView {
-    state.view(&left, &right)
+    state.view(&history_path(&left), &history_path(&right))
 }
 
 #[tauri::command]
 fn history_undo(
     state: State<'_, undo::HistoryStore>,
+    app: State<'_, AppState>,
     left: String,
     right: String,
 ) -> Result<undo::HistoryView, String> {
-    state.undo(&left, &right)
+    let view = state.undo(&history_path(&left), &history_path(&right))?;
+    drop_archive_cache(&app);
+    Ok(view)
 }
 
 #[tauri::command]
 fn history_redo(
     state: State<'_, undo::HistoryStore>,
+    app: State<'_, AppState>,
     left: String,
     right: String,
 ) -> Result<undo::HistoryView, String> {
-    state.redo(&left, &right)
+    let view = state.redo(&history_path(&left), &history_path(&right))?;
+    drop_archive_cache(&app);
+    Ok(view)
 }
 
 /// Size + modification time, used to notice edits made outside the app.
@@ -504,7 +599,70 @@ fn archive_entry_bytes(base: &str, rel: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Open a text source that may live inside a zip / rar / 7z container.
+/// Give an archive member a real path for views that only speak paths. The
+/// extracted copy is cached and invalidated when the container changes.
+fn materialize(path: &str, state: &AppState) -> Result<PathBuf, String> {
+    let Some((base, rel)) = archive_path_parts(path) else {
+        return Ok(PathBuf::from(path));
+    };
+    let meta = std::fs::metadata(base).map_err(|err| format!("{base}: {err}"))?;
+    let stamp = (meta.len(), meta.modified().ok());
+    {
+        let cache = state
+            .archive_cache
+            .lock()
+            .map_err(|_| "archive cache poisoned".to_string())?;
+        if let Some(entry) = cache.get(path) {
+            if entry.base_len == stamp.0 && entry.base_mtime == stamp.1 {
+                return Ok(entry.path.clone());
+            }
+        }
+    }
+
+    let bytes = archive_entry_bytes(base, rel)?;
+    let temp = tempfile::Builder::new()
+        .prefix("fcmp-entry-")
+        .tempdir()
+        .map_err(|err| err.to_string())?;
+    let name = archive_member_name(rel);
+    let file = temp.path().join(name);
+    std::fs::write(&file, &bytes).map_err(|err| err.to_string())?;
+    let mut cache = state
+        .archive_cache
+        .lock()
+        .map_err(|_| "archive cache poisoned".to_string())?;
+    cache.insert(
+        path.to_string(),
+        CachedEntry {
+            _temp: temp,
+            path: file.clone(),
+            base_len: stamp.0,
+            base_mtime: stamp.1,
+        },
+    );
+    Ok(file)
+}
+
+/// Keep the extension: Office and picture readers rely on it, while the stem
+/// only has to be a safe single path segment.
+fn archive_member_name(rel: &str) -> String {
+    let base = rel.rsplit('/').next().unwrap_or("entry");
+    let clean: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "entry.bin".to_string()
+    } else {
+        clean
+    }
+}
+
+fn drop_archive_cache(state: &AppState) {
+    if let Ok(mut cache) = state.archive_cache.lock() {
+        cache.clear();
+    }
+}/// Open a text source that may live inside a zip / rar / 7z container.
 fn open_text_file(path: &str) -> Result<TextFile, String> {
     if let Some((base, rel)) = archive_path_parts(path) {
         let bytes = archive_entry_bytes(base, rel)?;
@@ -958,18 +1116,277 @@ fn sync_apply(
 
 /// One row, one path: used by the Del key and the copy / move buttons.
 #[tauri::command]
-fn row_delete(base: String, rel: String) -> Result<fc_core::SyncResult, String> {
+fn row_delete(
+    state: State<'_, undo::HistoryStore>,
+    app: State<'_, AppState>,
+    base: String,
+    rel: String,
+) -> Result<fc_core::SyncResult, String> {
+    if is_tree_archive(&base) {
+        if !is_zip_container(&base) {
+            return Err("目前只支持删除 zip 内成员；rar / 7z 仍为只读".to_string());
+        }
+        let (count, dirs, bytes) = measure_tree(&base, &rel)?;
+        let snapshot = state.snapshot(Path::new(&base), "删除归档成员")?;
+        match fc_core::archive::update_zip_entries(
+            Path::new(&base),
+            &[],
+            std::slice::from_ref(&rel),
+        ) {
+            Ok(()) => {
+                drop_archive_cache(&app);
+                state.commit(snapshot)?;
+                return Ok(fc_core::SyncResult {
+                    copied_files: count,
+                    created_dirs: dirs,
+                    bytes,
+                    errors: Vec::new(),
+                });
+            }
+            Err(err) => {
+                state.abort(snapshot);
+                return Err(format!("{base}::{rel}: {err}"));
+            }
+        }
+    }
     fc_core::ops::delete(Path::new(&base), &rel).map_err(|err| err.to_string())
 }
 
 #[tauri::command]
-fn row_copy(from: String, to: String, rel: String) -> Result<fc_core::SyncResult, String> {
+fn row_copy(
+    state: State<'_, undo::HistoryStore>,
+    app: State<'_, AppState>,
+    from: String,
+    to: String,
+    rel: String,
+) -> Result<fc_core::SyncResult, String> {
+    if is_tree_archive(&to) {
+        if !is_zip_container(&to) {
+            return Err("目前只支持写入 zip 容器；rar / 7z 仍为只读".to_string());
+        }
+        return copy_into_zip(&state, &app, &from, &to, &rel, false);
+    }
+    if is_tree_archive(&from) {
+        return copy_out_of_archive(&state, &from, &to, &rel);
+    }
     fc_core::ops::copy(Path::new(&from), Path::new(&to), &rel).map_err(|err| err.to_string())
 }
 
 #[tauri::command]
-fn row_move(from: String, to: String, rel: String) -> Result<fc_core::SyncResult, String> {
-    fc_core::ops::move_entry(Path::new(&from), Path::new(&to), &rel).map_err(|err| err.to_string())
+fn row_move(
+    state: State<'_, undo::HistoryStore>,
+    app: State<'_, AppState>,
+    from: String,
+    to: String,
+    rel: String,
+) -> Result<fc_core::SyncResult, String> {
+    if is_tree_archive(&to) {
+        if !is_zip_container(&to) {
+            return Err("目前只支持写入 zip 容器；rar / 7z 仍为只读".to_string());
+        }
+        return copy_into_zip(&state, &app, &from, &to, &rel, true);
+    }
+    if is_tree_archive(&from) {
+        if !is_zip_container(&from) {
+            return Err("目前只支持移出 zip 成员；rar / 7z 仍为只读".to_string());
+        }
+        let result = copy_out_of_archive(&state, &from, &to, &rel)?;
+        let snapshot = state.snapshot(Path::new(&from), "移出归档成员")?;
+        match fc_core::archive::update_zip_entries(
+            Path::new(&from),
+            &[],
+            std::slice::from_ref(&rel),
+        ) {
+            Ok(()) => {
+                drop_archive_cache(&app);
+                state.commit(snapshot)?;
+                Ok(result)
+            }
+            Err(err) => {
+                state.abort(snapshot);
+                Err(format!("{from}::{rel}: {err}"))
+            }
+        }
+    } else {
+        fc_core::ops::move_entry(Path::new(&from), Path::new(&to), &rel)
+            .map_err(|err| err.to_string())
+    }
+}
+
+fn is_zip_container(base: &str) -> bool {
+    base.to_ascii_lowercase().ends_with(".zip")
+}
+
+fn safe_rel(rel: &str) -> Result<(), String> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel
+            .split(['/', '\\'])
+            .any(|part| part == ".." || part.is_empty())
+    {
+        return Err(format!("不安全的相对路径：{rel}"));
+    }
+    Ok(())
+}
+
+/// File bytes and directory counts for one row (a file or a whole subtree),
+/// read through the same source abstraction folders and archives share.
+struct TreeContent {
+    files: Vec<(String, Vec<u8>)>,
+    dirs: usize,
+    bytes: u64,
+}
+
+fn read_tree(base: &str, rel: &str) -> Result<TreeContent, String> {
+    safe_rel(rel)?;
+    let mut source =
+        fc_core::dirdiff::open_source(Path::new(base)).map_err(|err| err.to_string())?;
+    let manifest = source.scan().map_err(|err| err.to_string())?;
+    let prefix = format!("{}/", rel.trim_end_matches('/'));
+    let mut content = TreeContent {
+        files: Vec::new(),
+        dirs: 0,
+        bytes: 0,
+    };
+    let mut found = false;
+    for entry in manifest {
+        let in_row = entry.rel == rel || entry.rel.starts_with(&prefix);
+        if !in_row {
+            continue;
+        }
+        found = true;
+        if entry.is_dir {
+            content.dirs += 1;
+            continue;
+        }
+        use std::io::Read;
+        let mut reader = source
+            .open(&entry.rel)
+            .map_err(|err| format!("{base}::{}: {err}", entry.rel))?;
+        let mut bytes = Vec::new();
+        reader
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("{base}::{}: {err}", entry.rel))?;
+        content.bytes += bytes.len() as u64;
+        content.files.push((entry.rel, bytes));
+    }
+    if !found {
+        return Err(format!("{base} 中找不到 {rel}"));
+    }
+    Ok(content)
+}
+
+/// Count and measure one row without reading any file bytes.
+fn measure_tree(base: &str, rel: &str) -> Result<(usize, usize, u64), String> {
+    safe_rel(rel)?;
+    let mut source =
+        fc_core::dirdiff::open_source(Path::new(base)).map_err(|err| err.to_string())?;
+    let manifest = source.scan().map_err(|err| err.to_string())?;
+    let prefix = format!("{}/", rel.trim_end_matches('/'));
+    let mut files = 0;
+    let mut dirs = 0;
+    let mut bytes = 0u64;
+    let mut found = false;
+    for entry in manifest {
+        if entry.rel == rel || entry.rel.starts_with(&prefix) {
+            found = true;
+            if entry.is_dir {
+                dirs += 1;
+            } else {
+                files += 1;
+                bytes += entry.size;
+            }
+        }
+    }
+    if !found {
+        return Err(format!("{base} 中找不到 {rel}"));
+    }
+    Ok((files, dirs, bytes))
+}
+
+fn copy_into_zip(
+    state: &undo::HistoryStore,
+    app: &AppState,
+    from: &str,
+    to: &str,
+    rel: &str,
+    remove_source: bool,
+) -> Result<fc_core::SyncResult, String> {
+    if from == to && remove_source && rel.is_empty() {
+        return Err("源和目标相同".to_string());
+    }
+    let content = read_tree(from, rel)?;
+    let snapshot = state.snapshot(Path::new(to), "写入归档")?;
+    // Copy replaces the destination row: stale members below a copied
+    // directory must not survive as a merged tree.
+    let remove = vec![rel.to_string()];
+    match fc_core::archive::update_zip_entries(Path::new(to), &content.files, &remove) {
+        Ok(()) => {
+            drop_archive_cache(app);
+            state.commit(snapshot)?;
+            if from != to && remove_source {
+                // Across two containers the source goes only after the target
+                // has been committed.
+                if is_tree_archive(from) {
+                    if !is_zip_container(from) {
+                        return Err("源归档是 rar / 7z，无法移除成员".to_string());
+                    }
+                    let snap = state.snapshot(Path::new(from), "移动归档成员")?;
+                    if let Err(err) =
+                        fc_core::archive::update_zip_entries(Path::new(from), &[], &[rel.to_string()])
+                    {
+                        state.abort(snap);
+                        return Err(format!("{from}::{rel}: {err}"));
+                    }
+                    drop_archive_cache(app);
+                    state.commit(snap)?;
+                } else {
+                    fc_core::ops::delete(Path::new(from), rel).map_err(|err| err.to_string())?;
+                }
+            }
+            Ok(fc_core::SyncResult {
+                copied_files: content.files.len(),
+                created_dirs: content.dirs,
+                bytes: content.bytes,
+                errors: Vec::new(),
+            })
+        }
+        Err(err) => {
+            state.abort(snapshot);
+            Err(format!("{to}: {err}"))
+        }
+    }
+}
+
+fn copy_out_of_archive(
+    state: &undo::HistoryStore,
+    from: &str,
+    to: &str,
+    rel: &str,
+) -> Result<fc_core::SyncResult, String> {
+    let content = read_tree(from, rel)?;
+    let dest_root = Path::new(to);
+    for (file_rel, bytes) in &content.files {
+        safe_rel(file_rel)?;
+        let dest = dest_root.join(file_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("{}: {err}", parent.display()))?;
+        }
+        let snapshot = state.snapshot(&dest, "从归档复制")?;
+        if let Err(err) = std::fs::write(&dest, bytes) {
+            state.abort(snapshot);
+            return Err(format!("{}: {err}", dest.display()));
+        }
+        state.commit(snapshot)?;
+    }
+    Ok(fc_core::SyncResult {
+        copied_files: content.files.len(),
+        created_dirs: content.dirs,
+        bytes: content.bytes,
+        errors: Vec::new(),
+    })
 }
 
 #[derive(Serialize)]
@@ -997,9 +1414,13 @@ struct ImagePair {
 const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[tauri::command]
-fn image_pair(left: String, right: String) -> Result<ImagePair, String> {
-    let left_side = image_side(&left)?;
-    let right_side = image_side(&right)?;
+fn image_pair(
+    left: String,
+    right: String,
+    state: State<'_, AppState>,
+) -> Result<ImagePair, String> {
+    let left_side = image_side(&left, &state)?;
+    let right_side = image_side(&right, &state)?;
     let identical = left_side.identical && right_side.identical;
     let same_size = left_side.info.width == right_side.info.width
         && left_side.info.height == right_side.info.height
@@ -1012,8 +1433,9 @@ fn image_pair(left: String, right: String) -> Result<ImagePair, String> {
     })
 }
 
-fn image_side(path: &str) -> Result<ImageSide, String> {
-    let info = fc_core::image_info::info(Path::new(path)).map_err(|err| err.to_string())?;
+fn image_side(path: &str, state: &AppState) -> Result<ImageSide, String> {
+    let real = materialize(path, state)?;
+    let info = fc_core::image_info::info(&real).map_err(|err| format!("{path}: {err}"))?;
     if info.bytes > MAX_IMAGE_BYTES {
         return Ok(ImageSide {
             path: path.to_string(),
@@ -1023,7 +1445,7 @@ fn image_side(path: &str) -> Result<ImageSide, String> {
             error: Some("图片超过 64 MB，未载入预览".to_string()),
         });
     }
-    let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
+    let bytes = std::fs::read(&real).map_err(|err| err.to_string())?;
     let mime = match info.format_label {
         "PNG" => "image/png",
         "JPEG" => "image/jpeg",
@@ -1331,6 +1753,7 @@ pub fn run() {
             session: Mutex::default(),
             queue,
             dir: Mutex::new(None),
+            archive_cache: Mutex::default(),
         })
         .setup(|app| {
             // Recent sessions live beside the app config so a folder comparison
@@ -1551,6 +1974,92 @@ mod queue_tests {
         assert_eq!(parts.1, "src/main.rs");
         assert!(archive_path_parts(r"C:\tmp\plain.txt").is_none());
         assert!(archive_path_parts(r"C:\tmp\report.docx::word/document.xml").is_none());
+    }
+
+    fn zip_with(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        for (name, bytes) in entries {
+            writer
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn archive_member_is_materialized_with_its_own_extension() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let archive = dir.path().join("pack.zip");
+        zip_with(&archive, &[("docs/readme.md", b"hello\n")]);
+        let virtual_path = format!("{}::docs/readme.md", archive.display());
+        let app = AppState::default();
+
+        let real = materialize(&virtual_path, &app).unwrap();
+        assert_eq!(real.extension().and_then(|e| e.to_str()), Some("md"));
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "hello\n");
+
+        // A second call reuses the cached extraction, not a new temp file.
+        let again = materialize(&virtual_path, &app).unwrap();
+        assert_eq!(real, again);
+    }
+
+    #[test]
+    fn docx_inside_a_zip_reaches_the_word_reader() {
+        use std::io::Write;
+        // Inner docx as bytes.
+        let mut docx = zip::ZipWriter::new(std::io::Cursor::new(Vec::<u8>::new()));
+        docx.start_file(
+            "word/document.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        docx.write_all(
+            br#"<w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#,
+        )
+        .unwrap();
+        let docx_bytes = docx.finish().unwrap().into_inner();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let archive = dir.path().join("pack.zip");
+        zip_with(&archive, &[("docs/report.docx", docx_bytes.as_slice())]);
+        let virtual_path = format!("{}::docs/report.docx", archive.display());
+        let app = AppState::default();
+
+        let real = materialize(&virtual_path, &app).unwrap();
+        assert_eq!(real.extension().and_then(|e| e.to_str()), Some("docx"));
+        let lines = fc_core::docx_lines(&real).unwrap();
+        assert_eq!(lines, vec!["Hello".to_string()]);
+    }
+
+    #[test]
+    fn a_folder_file_can_be_copied_into_a_zip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let left = dir.path().join("left");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join("a.txt"), b"from folder\n").unwrap();
+        let archive = dir.path().join("pack.zip");
+        zip_with(&archive, &[]);
+
+        let store = undo::HistoryStore::load(dir.path().join("hist"));
+        let app = AppState::default();
+        let result = copy_into_zip(
+            &store,
+            &app,
+            &left.display().to_string(),
+            &archive.display().to_string(),
+            "a.txt",
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(result.copied_files, 1);
+        let mut reader = zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut reader.by_name("a.txt").unwrap(), &mut text).unwrap();
+        assert_eq!(text, "from folder\n");
     }
 
     #[test]

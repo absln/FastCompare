@@ -54,6 +54,59 @@ fn paths_cannot_escape_the_tree() {
 }
 
 #[test]
+fn zip_entry_can_be_replaced_without_losing_siblings() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let archive = dir.path().join("pack.zip");
+    let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    writer
+        .start_file("a.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    std::io::Write::write_all(&mut writer, b"old\n").unwrap();
+    writer
+        .start_file("keep.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    std::io::Write::write_all(&mut writer, b"keep\n").unwrap();
+    writer.finish().unwrap();
+
+    fc_core::archive::update_zip_entry(&archive, "a.txt", Some(b"new\n")).unwrap();
+
+    let mut reader = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+    let mut a = String::new();
+    std::io::Read::read_to_string(&mut reader.by_name("a.txt").unwrap(), &mut a).unwrap();
+    let mut keep = String::new();
+    std::io::Read::read_to_string(&mut reader.by_name("keep.txt").unwrap(), &mut keep).unwrap();
+    assert_eq!(a, "new\n");
+    assert_eq!(keep, "keep\n");
+}
+
+#[test]
+fn zip_subtree_can_be_replaced_in_one_pass() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let archive = dir.path().join("pack.zip");
+    let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    for (name, body) in [("pkg/a.txt", b"a".as_slice()), ("pkg/old.txt", b"old".as_slice())] {
+        writer
+            .start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut writer, body).unwrap();
+    }
+    writer.finish().unwrap();
+
+    fc_core::archive::update_zip_entries(
+        &archive,
+        &[("pkg/a.txt".to_string(), b"new".to_vec())],
+        &["pkg".to_string()],
+    )
+    .unwrap();
+
+    let mut reader = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
+    assert!(reader.by_name("pkg/old.txt").is_err(), "stale member removed");
+    let mut a = String::new();
+    std::io::Read::read_to_string(&mut reader.by_name("pkg/a.txt").unwrap(), &mut a).unwrap();
+    assert_eq!(a, "new");
+}
+
+#[test]
 fn archives_refuse_writes() {
     let dir = tempfile::TempDir::new().unwrap();
     let left = dir.path().join("left");

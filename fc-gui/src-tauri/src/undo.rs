@@ -259,11 +259,18 @@ fn same_path(left: &str, right: &str) -> bool {
     if left == right {
         return true;
     }
+    // A directory comparison writes files below the two roots; those writes
+    // must still show up as undo for the open pair.
+    if fs::metadata(left).map(|meta| meta.is_dir()).unwrap_or(false)
+        && Path::new(right).starts_with(left)
+    {
+        return true;
+    }
     match (
         fs::canonicalize(left).ok(),
         fs::canonicalize(right).ok(),
     ) {
-        (Some(a), Some(b)) => a == b,
+        (Some(a), Some(b)) => a == b || (a.is_dir() && b.starts_with(&a)),
         _ => false,
     }
 }
@@ -354,6 +361,29 @@ mod tests {
         fs::write(&file, b"three\n").unwrap();
         store.commit(snap).unwrap();
         assert!(!store.view(&file.to_string_lossy(), "").can_redo);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_below_a_compared_folder_shows_up_for_the_pair() {
+        let dir = temp_dir("folder-pair");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        let file = right.join("a.txt");
+        fs::write(&file, b"one\n").unwrap();
+        let store = HistoryStore::load(dir.join("hist"));
+        let snap = store.snapshot(&file, "从归档复制").unwrap();
+        fs::write(&file, b"two\n").unwrap();
+        store.commit(snap).unwrap();
+
+        let view = store.view(&left.to_string_lossy(), &right.to_string_lossy());
+        assert!(view.can_undo, "folder pair sees the child write");
+        store
+            .undo(&left.to_string_lossy(), &right.to_string_lossy())
+            .unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"one\n");
         let _ = fs::remove_dir_all(&dir);
     }
 }

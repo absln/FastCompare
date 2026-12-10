@@ -8,11 +8,11 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
 
-use tempfile::TempDir;
-use zip::ZipArchive;
+use tempfile::{NamedTempFile, TempDir};
+use zip::{ZipArchive, ZipWriter};
 
 use crate::dirdiff::{LocalSource, ManifestEntry, Source};
 
@@ -262,4 +262,121 @@ fn zip_mtime(stamp: zip::DateTime) -> Option<i64> {
 
 fn zip_err(err: zip::result::ZipError) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
+}
+
+fn zip_io(path: &Path, err: std::io::Error) -> std::io::Error {
+    std::io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+}
+
+/// Rewrite a zip container with one entry replaced (`bytes = Some`) or removed
+/// (`bytes = None`). Everything else is copied through, so a docx kept beside
+/// other members of the archive never loses its siblings.
+///
+/// A zip cannot be updated in place without truncating it first, so the new
+/// container is built in a sibling temp file and only then swapped in. Callers
+/// that need rollback should snapshot the archive file before calling.
+pub fn update_zip_entry(
+    path: &Path,
+    rel: &str,
+    bytes: Option<&[u8]>,
+) -> std::io::Result<()> {
+    match bytes {
+        Some(data) => update_zip_entries(
+            path,
+            &[(rel.to_string(), data.to_vec())],
+            &[rel.to_string()],
+        ),
+        None => update_zip_entries(path, &[], &[rel.to_string()]),
+    }
+}
+
+/// Rewrite a zip with a batch of members added/replaced and another set of
+/// members (or whole subtrees) removed, in one pass.
+pub fn update_zip_entries(
+    path: &Path,
+    writes: &[(String, Vec<u8>)],
+    remove: &[String],
+) -> std::io::Result<()> {
+    let file = File::open(path).map_err(|err| zip_io(path, err))?;
+    let mut archive = ZipArchive::new(BufReader::new(file)).map_err(zip_err)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut temp = NamedTempFile::new_in(parent).map_err(|err| zip_io(parent, err))?;
+
+    {
+        let mut writer = ZipWriter::new(temp.as_file_mut());
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).map_err(zip_err)?;
+            let name = entry.name().to_string();
+            let options = entry_options(&entry);
+            if is_removed(&name, remove) {
+                continue;
+            }
+            if writes.iter().any(|(rel, _)| normalized(rel) == normalized(&name)) {
+                // The new copy is appended after the loop.
+                continue;
+            }
+            if entry.is_dir() || name.ends_with('/') {
+                writer
+                    .add_directory(name.trim_end_matches('/'), options)
+                    .map_err(zip_err)?;
+            } else {
+                writer.start_file(name, options).map_err(zip_err)?;
+                std::io::copy(&mut entry, &mut writer).map_err(|err| zip_io(path, err))?;
+            }
+        }
+        for (rel, data) in writes {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file(rel, options).map_err(zip_err)?;
+            writer.write_all(data).map_err(|err| zip_io(path, err))?;
+        }
+        writer.finish().map_err(zip_err)?;
+    }
+    // Windows refuses to replace a file that is still open, and the reader
+    // above holds a handle on the original container.
+    drop(archive);
+
+    temp.as_file_mut()
+        .sync_all()
+        .map_err(|err| zip_io(path, err))?;
+    persist_over(temp, path)
+}
+
+fn is_removed(name: &str, remove: &[String]) -> bool {
+    remove.iter().any(|rel| {
+        let rel = normalized(rel);
+        normalized(name) == rel || normalized(name).starts_with(&format!("{rel}/"))
+    })
+}
+
+fn entry_options<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> zip::write::SimpleFileOptions {
+    // Re-deflate every member: compressed sizes and methods from the original
+    // container cannot be reused when the writer rebuilds the central directory.
+    let mut options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    if let Some(mode) = entry.unix_mode() {
+        options = options.unix_permissions(mode);
+    }
+    if let Some(stamp) = entry.last_modified() {
+        options = options.last_modified_time(stamp);
+    }
+    options
+}
+
+fn normalized(rel: &str) -> &str {
+    rel.trim_start_matches('/').trim_end_matches('/')
+}
+
+/// Replace `path` with `temp`, falling back to a content copy on platforms
+/// where rename refuses to overwrite an existing file.
+fn persist_over(temp: NamedTempFile, path: &Path) -> std::io::Result<()> {
+    match temp.persist(path) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let source = err.file.path().to_path_buf();
+            fs::copy(&source, path).map_err(|copy_err| zip_io(path, copy_err))?;
+            let _ = fs::remove_file(source);
+            Ok(())
+        }
+    }
 }
