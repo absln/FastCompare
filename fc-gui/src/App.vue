@@ -279,6 +279,258 @@ const summary = ref<Summary | null>(null);
 const rows = ref<Row[]>([]);
 const error = ref("");
 const busy = ref(false);
+/* ------------------------------------------------- tabs, sessions, home (M11) */
+
+interface SessionRecord {
+  id: string;
+  name?: string | null;
+  left: string;
+  right: string;
+  base?: string | null;
+  comparator: string;
+  view: string;
+  nameFilter: string;
+  pinned: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface TabState {
+  id: string;
+  session: SessionRecord;
+}
+
+const tabs = ref<TabState[]>([]);
+const activeId = ref<string>("home");
+const sessions = ref<SessionRecord[]>([]);
+const homeLeft = ref("");
+const homeRight = ref("");
+let tabSeq = 0;
+let persistTimer: ReturnType<typeof setTimeout> | undefined;
+
+const COMPARATOR_MENU: { key: string; label: string }[] = [
+  { key: "auto", label: "自动（按扩展名）" },
+  { key: "file", label: "文本 / Word" },
+  { key: "dir", label: "目录" },
+  { key: "sheet", label: "表格" },
+  { key: "image", label: "图片" },
+  { key: "hex", label: "十六进制" },
+  { key: "merge", label: "三方合并" },
+];
+
+const comparatorChoice = computed(() => (modePinned.value ? mode.value : "auto"));
+
+function comparatorLabel(key: string) {
+  return COMPARATOR_MENU.find((item) => item.key === key)?.label ?? key;
+}
+
+function newSessionId() {
+  tabSeq += 1;
+  return `s${Date.now().toString(36)}${tabSeq}`;
+}
+
+/** The record a tab would store if the window closed right now. */
+function currentRecord(id: string, pinned = false): SessionRecord {
+  return {
+    id,
+    left: leftPath.value,
+    right: rightPath.value,
+    base: basePath.value || null,
+    // "auto" means the extension decides; a comparator that was not inferred
+    // from the name (a directory, a forced hex view) is recorded as chosen.
+    comparator: modePinned.value ? mode.value : mode.value === "file" ? "auto" : mode.value,
+    view: view.value,
+    nameFilter: filterText.value,
+    pinned,
+    createdAt: 0,
+    updatedAt: 0,
+  };
+}
+
+function snapshot(tab: TabState) {
+  tab.session = currentRecord(tab.id, tab.session.pinned);
+}
+
+function applyRecord(record: SessionRecord) {
+  leftPath.value = record.left;
+  rightPath.value = record.right;
+  basePath.value = record.base ?? "";
+  filterText.value = record.nameFilter ?? "";
+  view.value = (record.view || "diff") as ViewKey;
+  modePinned.value = record.comparator !== "auto";
+  if (modePinned.value) {
+    switchMode(record.comparator as Mode);
+    modePinned.value = true;
+  } else {
+    switchMode(inferMode(record.left, record.right));
+    modePinned.value = false;
+  }
+}
+
+function ensureTab(): TabState {
+  const found = tabs.value.find((tab) => tab.id === activeId.value);
+  if (found) return found;
+  const session = currentRecord(newSessionId());
+  const tab: TabState = { id: session.id, session };
+  tabs.value.push(tab);
+  activeId.value = tab.id;
+  return tab;
+}
+
+async function loadSessions() {
+  try {
+    sessions.value = await invoke<SessionRecord[]>("session_list");
+  } catch {
+    sessions.value = [];
+  }
+}
+
+async function persistSession() {
+  if (activeId.value === "home") return;
+  const tab = tabs.value.find((item) => item.id === activeId.value);
+  if (!tab) return;
+  const record = currentRecord(tab.id, tab.session.pinned);
+  tab.session = record;
+  try {
+    await invoke("session_upsert", { record });
+    await loadSessions();
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+function queuePersist() {
+  if (persistTimer) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => void persistSession(), 600);
+}
+
+async function openRecord(record: SessionRecord) {
+  const existing = tabs.value.find((tab) => tab.id === record.id);
+  if (existing) {
+    await activateTab(existing.id);
+    return;
+  }
+  tabs.value.push({ id: record.id, session: { ...record } });
+  await activateTab(record.id);
+}
+
+async function activateTab(id: string) {
+  if (id === activeId.value) return;
+  const current = tabs.value.find((tab) => tab.id === activeId.value);
+  if (current) snapshot(current);
+  activeId.value = id;
+  const target = tabs.value.find((tab) => tab.id === id);
+  if (!target) return;
+  applyRecord(target.session);
+  await compare();
+}
+
+function activateHome() {
+  const current = tabs.value.find((tab) => tab.id === activeId.value);
+  if (current) snapshot(current);
+  activeId.value = "home";
+  error.value = "";
+  void loadSessions();
+}
+
+async function closeTab(id: string) {
+  const index = tabs.value.findIndex((tab) => tab.id === id);
+  if (index < 0) return;
+  if (activeId.value === id) {
+    snapshot(tabs.value[index]);
+    await persistSession();
+    const next = tabs.value[index + 1] ?? tabs.value[index - 1];
+    tabs.value.splice(index, 1);
+    if (next) await activateTab(next.id);
+    else activeId.value = "home";
+  } else {
+    tabs.value.splice(index, 1);
+  }
+}
+
+async function startHomeCompare() {
+  if (!homeLeft.value.trim() || !homeRight.value.trim()) return;
+  const id = newSessionId();
+  const record: SessionRecord = {
+    id,
+    left: homeLeft.value.trim(),
+    right: homeRight.value.trim(),
+    base: null,
+    comparator: "auto",
+    view: "diff",
+    nameFilter: "",
+    pinned: false,
+    createdAt: 0,
+    updatedAt: 0,
+  };
+  tabs.value.push({ id, session: record });
+  activeId.value = id;
+  applyRecord(record);
+  await compare();
+}
+
+async function pickHome(which: "left" | "right", kind: "file" | "dir") {
+  try {
+    const selected = await open({
+      multiple: false,
+      directory: kind === "dir",
+      title: kind === "dir" ? "选择目录" : "选择文件",
+    });
+    if (typeof selected === "string") {
+      if (which === "left") homeLeft.value = selected;
+      else homeRight.value = selected;
+    }
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+async function togglePin(record: SessionRecord) {
+  try {
+    await invoke("session_pin", { id: record.id, pinned: !record.pinned });
+    await loadSessions();
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+async function forgetSession(record: SessionRecord) {
+  try {
+    await invoke("session_delete", { id: record.id });
+    tabs.value = tabs.value.filter((tab) => tab.id !== record.id);
+    if (activeId.value === record.id) activeId.value = "home";
+    await loadSessions();
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+function tabTitle(record: SessionRecord) {
+  const short = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+  return `${short(record.left)} ↔ ${short(record.right)}`;
+}
+
+function tabIcon(record: SessionRecord) {
+  const key =
+    record.comparator === "auto"
+      ? inferMode(record.left, record.right)
+      : record.comparator;
+  const icons: Record<string, string> = { file: "≡", dir: "▤", sheet: "▦", image: "◫", hex: "0x", merge: "③" };
+  return icons[key] ?? "≡";
+}
+
+function handleComparator(event: Event) {
+  const value = (event.target as HTMLSelectElement).value;
+  if (value === "auto") {
+    modePinned.value = false;
+    void compare();
+    return;
+  }
+  modePinned.value = true;
+  switchMode(value as Mode);
+  void compare();
+}
+
 
 /** Hex view: 16 bytes per row, read by offset, never mapped whole. */
 const hexSummary = ref<HexSummary | null>(null);
@@ -782,6 +1034,22 @@ function swap() {
 
 async function compare() {
   if (!canCompare.value) return;
+  // A folder and a file are never a pair. Archives are the exception: they are
+  // opened as trees even though the filesystem calls them files.
+  if (!ARCHIVE_EXT.test(leftPath.value) && !ARCHIVE_EXT.test(rightPath.value)) {
+    const [leftKind, rightKind] = await Promise.all([
+      invoke<string>("path_kind", { path: leftPath.value }),
+      invoke<string>("path_kind", { path: rightPath.value }),
+    ]);
+    if (leftKind !== rightKind) {
+      error.value =
+        leftKind === "dir" || rightKind === "dir"
+          ? "文件和目录不能直接比较：两边都选目录，或两边都选文件。"
+          : "这两个位置类型不同，换一个同类型的再试。";
+      return;
+    }
+  }
+  ensureTab();
   busy.value = true;
   error.value = "";
   try {
@@ -896,6 +1164,7 @@ async function compare() {
     error.value = String(err);
   } finally {
     busy.value = false;
+    if (!error.value) void persistSession();
   }
 }
 
@@ -1104,7 +1373,27 @@ function moveSelection(delta: number) {
   scrollToRow(next);
 }
 
+function cycleTab(step: number) {
+  const order = ["home", ...tabs.value.map((tab) => tab.id)];
+  const index = order.indexOf(activeId.value);
+  if (index < 0) return;
+  const next = order[(index + step + order.length) % order.length];
+  if (next === "home") activateHome();
+  else void activateTab(next);
+}
+
 function onKey(event: KeyboardEvent) {
+  // Tab switching works from anywhere, the way Ctrl+Tab does in a browser.
+  if (event.ctrlKey && event.key === "Tab") {
+    event.preventDefault();
+    cycleTab(event.shiftKey ? -1 : 1);
+    return;
+  }
+  if (event.ctrlKey && event.key.toLowerCase() === "t") {
+    event.preventDefault();
+    activateHome();
+    return;
+  }
   if (mode.value !== "dir") return;
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault();
@@ -1446,11 +1735,17 @@ async function dismissQueue() {
   await invoke("clear_queue");
 }
 
+watch([filterText, view], () => queuePersist());
+
 onMounted(async () => {
   if (scrollEl.value) viewportH.value = scrollEl.value.clientHeight;
   if (dirScrollEl.value) dirViewportH.value = dirScrollEl.value.clientHeight;
   window.addEventListener("keydown", onKey);
   window.addEventListener("click", () => (menuOpen.value = false));
+
+  // The home page is the default landing view, so the recent list must be
+  // there before the first frame the user sees.
+  await loadSessions();
 
   // Paths passed on the command line open straight into a comparison; one path
   // waits in the queue for its partner from a second Explorer click.
@@ -1465,33 +1760,12 @@ onMounted(async () => {
     <header class="topbar">
       <span class="brand">fcmp</span>
 
-      <div class="seg">
-        <button :class="{ on: mode === 'file' }" @click="switchMode('file')">文件</button>
-        <button
-          :class="{ on: mode === 'hex' }"
-          title="任意二进制：16 字节一行，左右逐字节对齐"
-          @click="switchMode('hex')"
-        >十六进制</button>
-        <button :class="{ on: mode === 'dir' }" @click="switchMode('dir')">目录</button>
-        <button
-          :class="{ on: mode === 'sheet' }"
-          :disabled="!canSheet"
-          title="两个 .xlsx：按单元格比较"
-          @click="switchMode('sheet')"
-        >表格</button>
-        <button
-          :class="{ on: mode === 'image' }"
-          :disabled="!canImage"
-          title="两张图片：并排与像素差分"
-          @click="switchMode('image')"
-        >图片</button>
-        <button
-          :class="{ on: mode === 'merge' }"
-          title="三份文件：基准 + 左右两侧，三方合并"
-          @click="switchMode('merge')"
-        >合并</button>
-      </div>
-
+      <label v-if="activeId !== 'home'" class="cmpbox" title="比较器：默认按扩展名自动选择，可手动覆盖本标签">
+        <span class="cmpk">比较器</span>
+        <select :value="comparatorChoice" @change="handleComparator">
+          <option v-for="item in COMPARATOR_MENU" :key="item.key" :value="item.key">{{ item.label }}</option>
+        </select>
+      </label>
       <div v-if="mode === 'dir'" class="seg views">
         <button :class="{ on: view === 'all' }" @click="setView('all')">全部</button>
         <div class="split">
@@ -1558,6 +1832,81 @@ onMounted(async () => {
       </template>
       <button class="iconbtn" title="切换深浅色" @click="toggleTheme">{{ light ? "☾" : "☀" }}</button>
     </header>
+    <nav class="tabbar">
+      <button class="tab tabhome" :class="{ on: activeId === 'home' }" @click="activateHome">
+        主页
+      </button>
+      <button
+        v-for="tab in tabs"
+        :key="tab.id"
+        class="tab"
+        :class="{ on: activeId === tab.id }"
+        :title="tab.session.left + '  ↔  ' + tab.session.right"
+        @click="activateTab(tab.id)"
+      >
+        <span class="tabicon">{{ tabIcon(tab.session) }}</span>
+        <span class="tabname">{{ tabTitle(tab.session) }}</span>
+        <span class="tabclose" title="关闭标签" @click.stop="closeTab(tab.id)">×</span>
+      </button>
+      <button class="tab newtab" title="新建比较" @click="activateHome">＋</button>
+      <span class="grow"></span>
+      <span class="tabhint">{{ activeId === 'home' ? '每个标签是一次独立的比较' : comparatorLabel(comparatorChoice) }}</span>
+    </nav>
+
+    <div v-if="queueHint.length" class="queuebar">
+      <span class="qk">已收到</span>
+      <span class="qp" :title="queueHint[queueHint.length - 1]">{{ queueHint[queueHint.length - 1] }}</span>
+      <span class="qh">再「比较」右键另一个同类型项（文件对文件、目录对目录）；类型不同会替换这一个</span>
+      <span class="grow"></span>
+      <button @click="dismissQueue">清除</button>
+    </div>
+    <p v-if="error" class="error">{{ error }}</p>
+
+    <section v-if="activeId === 'home'" class="home">
+      <div class="home-new">
+        <h2>新建比较</h2>
+        <p class="home-lead">选两个位置：文件对文件、目录对目录，类型不一致会被拒绝。比较器由扩展名决定，打开后还能改。</p>
+        <div class="home-slot">
+          <span class="tag">左</span>
+          <input v-model="homeLeft" placeholder="左侧目录、归档或文件…" spellcheck="false" @keyup.enter="startHomeCompare" />
+          <button class="iconbtn" title="选择目录" @click="pickHome('left', 'dir')">📁</button>
+          <button class="iconbtn" title="选择文件" @click="pickHome('left', 'file')">📄</button>
+        </div>
+        <div class="home-slot">
+          <span class="tag">右</span>
+          <input v-model="homeRight" placeholder="右侧目录、归档或文件…" spellcheck="false" @keyup.enter="startHomeCompare" />
+          <button class="iconbtn" title="选择目录" @click="pickHome('right', 'dir')">📁</button>
+          <button class="iconbtn" title="选择文件" @click="pickHome('right', 'file')">📄</button>
+        </div>
+        <button class="home-go" :disabled="!homeLeft.trim() || !homeRight.trim()" @click="startHomeCompare">
+          开始比较
+        </button>
+        <p class="home-tip">资源管理器里先「选为左侧」，再右键另一项「与 … 比较」，也会落到这里。</p>
+      </div>
+
+      <div class="home-recent">
+        <h2>最近会话 <span class="count">{{ sessions.length }}</span></h2>
+        <p v-if="!sessions.length" class="home-empty">还没有会话。比较过一次之后，这里会留下左右路径、比较器与过滤器。</p>
+        <ul class="sesslist">
+          <li v-for="record in sessions" :key="record.id" :class="{ pinned: record.pinned }">
+            <button class="sessmain" :title="record.left + '  ↔  ' + record.right" @click="openRecord(record)">
+              <span class="sessicon">{{ tabIcon(record) }}</span>
+              <span class="sesspaths">
+                <b>{{ tabTitle(record) }}</b>
+                <small :title="record.left + '\n' + record.right">{{ record.left }} ↔ {{ record.right }}</small>
+                <small class="sessmeta">{{ comparatorLabel(record.comparator) }}<template v-if="record.nameFilter"> · 过滤器 {{ record.nameFilter }}</template></small>
+              </span>
+            </button>
+            <button class="sessact" :title="record.pinned ? '取消固定' : '固定，不被最近 50 条挤掉'" @click="togglePin(record)">
+              {{ record.pinned ? "★" : "☆" }}
+            </button>
+            <button class="sessact" title="从列表移除（不删文件）" @click="forgetSession(record)">✕</button>
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <div v-if="activeId !== 'home'" class="workspace">
 
     <div class="pathbar">
       <div class="side">
@@ -1582,13 +1931,6 @@ onMounted(async () => {
       </div>
     </div>
 
-    <div v-if="queueHint.length" class="queuebar">
-      <span class="qk">已收到</span>
-      <span class="qp" :title="queueHint[queueHint.length - 1]">{{ queueHint[queueHint.length - 1] }}</span>
-      <span class="qh">再「比较」右键另一个文件或目录即可配对</span>
-      <span class="grow"></span>
-      <button @click="dismissQueue">清除</button>
-    </div>
 
     <div v-if="mode === 'dir' && selectedEntry" class="actionbar">
       <span class="sel" :title="selectedEntry.rel">选中 <b>{{ selectedEntry.rel }}</b></span>
@@ -1600,8 +1942,6 @@ onMounted(async () => {
       <span class="grow"></span>
       <button :class="{ on: peekOn }" title="底部实时预览所选文件" @click="togglePeek">预览</button>
     </div>
-
-    <p v-if="error" class="error">{{ error }}</p>
 
     <template v-if="mode === 'file'">
       <section v-if="summary" class="meta">
@@ -2083,6 +2423,7 @@ onMounted(async () => {
           </button>
         </div>
       </div>
+    </div>
     </div>
   </div>
 </template>

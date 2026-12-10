@@ -8,6 +8,8 @@ use fc_core::{
     Stats, TextFile,
 };
 use serde::Serialize;
+mod sessions;
+
 use tauri::{Manager, State};
 
 /// Above this size one side, the session streams instead of mapping the pair.
@@ -463,6 +465,32 @@ fn peek(base: String, rel: String) -> Result<fc_core::Preview, String> {
     .map_err(|err| err.to_string())
 }
 
+#[tauri::command]
+fn session_list(store: State<'_, sessions::SessionStore>) -> Vec<sessions::SessionRecord> {
+    store.list()
+}
+
+#[tauri::command]
+fn session_upsert(
+    store: State<'_, sessions::SessionStore>,
+    record: sessions::SessionRecord,
+) -> Result<(), String> {
+    store.upsert(record)
+}
+
+#[tauri::command]
+fn session_delete(store: State<'_, sessions::SessionStore>, id: String) -> Result<(), String> {
+    store.delete(&id)
+}
+
+#[tauri::command]
+fn session_pin(
+    store: State<'_, sessions::SessionStore>,
+    id: String,
+    pinned: bool,
+) -> Result<(), String> {
+    store.pin(&id, pinned)
+}
 fn parse_direction(raw: &str) -> Result<fc_core::Direction, String> {
     fc_core::Direction::parse(raw).ok_or_else(|| "方向必须是 l2r 或 r2l".to_string())
 }
@@ -657,11 +685,40 @@ struct PendingPair {
     mode: &'static str,
 }
 
+/// A folder vs a file is never a valid pair, so the queue needs to know which
+/// side each waiting path belongs to. A path that no longer exists falls back
+/// to its trailing separator.
+fn path_is_dir(path: &str) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_dir())
+        .unwrap_or_else(|_| path.ends_with('\\') || path.ends_with('/'))
+}
+
+/// Explorer sends one path per invocation. Keep at most one waiting path: a
+/// path of the other kind replaces it, the way picking a new left side does.
+fn enqueue_path(queue: &mut Vec<String>, path: String) {
+    let same_kind = queue
+        .last()
+        .map(|waiting| path_is_dir(waiting) == path_is_dir(&path))
+        .unwrap_or(true);
+    if !same_kind || queue.len() >= 2 {
+        queue.clear();
+    }
+    queue.push(path);
+}
+
 #[tauri::command]
 fn take_pending_pair(state: State<'_, AppState>) -> Option<PendingPair> {
     // Two paths queued up (each right-click launches us once) become a pair.
     let mut queue = state.queue.lock().ok()?;
     if queue.len() < 2 {
+        return None;
+    }
+    if path_is_dir(&queue[0]) != path_is_dir(&queue[1]) {
+        // Never compare a folder against a file: the newer pick stays waiting.
+        let kept = queue.pop()?;
+        queue.clear();
+        queue.push(kept);
         return None;
     }
     let left = queue.remove(0);
@@ -696,6 +753,18 @@ fn pending_hint(state: State<'_, AppState>) -> Option<QueueHint> {
 fn clear_queue(state: State<'_, AppState>) {
     if let Ok(mut queue) = state.queue.lock() {
         queue.clear();
+    }
+}
+
+/// What a path is, so the window can refuse a file-vs-folder comparison before
+/// it runs instead of failing deep inside the engine.
+#[tauri::command]
+fn path_kind(path: String) -> &'static str {
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_dir() => "dir",
+        Ok(_) => "file",
+        Err(_) if path.ends_with('\\') || path.ends_with('/') => "dir",
+        Err(_) => "missing",
     }
 }
 
@@ -739,7 +808,7 @@ fn start_listener(queue: Queue) {
             let _ = std::io::Read::read_to_string(&mut stream, &mut payload);
             if let Ok(mut queue) = queue.lock() {
                 for line in payload.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                    queue.push(line.to_string());
+                    enqueue_path(&mut queue, line.to_string());
                 }
             }
         }
@@ -766,7 +835,9 @@ pub fn run() {
     // Both shapes go into the same queue: two paths are a ready pair, one path
     // waits for its partner.
     if let Ok(mut guard) = queue.lock() {
-        guard.extend(args.iter().take(2).cloned());
+        for arg in args.iter().take(2) {
+            enqueue_path(&mut guard, arg.clone());
+        }
     }
 
     tauri::Builder::default()
@@ -776,6 +847,15 @@ pub fn run() {
             queue,
         })
         .setup(|app| {
+            // Recent sessions live beside the app config so a folder comparison
+            // can be reopened next launch without picking both paths again.
+            let sessions_path = app
+                .path()
+                .app_config_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                .join("sessions.json");
+            app.manage(sessions::SessionStore::load(sessions_path));
+
             // Fit the window to the actual monitor: a fixed logical size is
             // meaningless on a 200% display where the desktop is only ~960px
             // wide, and the panes would be clipped off-screen.
@@ -811,13 +891,63 @@ pub fn run() {
             take_pending_pair,
             pending_hint,
             clear_queue,
+            path_kind,
             peek,
             sync_plan,
             sync_apply,
             row_delete,
             row_copy,
-            row_move
+            row_move,
+            session_list,
+            session_upsert,
+            session_delete,
+            session_pin
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn file(name: &str) -> String {
+        format!("C:\\tmp\\{name}.txt")
+    }
+
+    fn dir(name: &str) -> String {
+        format!("C:\\tmp\\{name}\\")
+    }
+
+    #[test]
+    fn two_files_pair_up() {
+        let mut queue = Vec::new();
+        enqueue_path(&mut queue, file("a"));
+        enqueue_path(&mut queue, file("b"));
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn a_folder_never_pairs_with_a_file() {
+        let mut queue = Vec::new();
+        enqueue_path(&mut queue, file("a"));
+        enqueue_path(&mut queue, dir("docs"));
+        assert_eq!(queue, vec![dir("docs")]);
+    }
+
+    #[test]
+    fn a_file_replaces_a_waiting_folder() {
+        let mut queue = Vec::new();
+        enqueue_path(&mut queue, dir("docs"));
+        enqueue_path(&mut queue, file("a"));
+        assert_eq!(queue, vec![file("a")]);
+    }
+
+    #[test]
+    fn a_third_pick_starts_a_new_pair() {
+        let mut queue = Vec::new();
+        enqueue_path(&mut queue, dir("a"));
+        enqueue_path(&mut queue, dir("b"));
+        enqueue_path(&mut queue, dir("c"));
+        assert_eq!(queue, vec![dir("c")]);
+    }
 }

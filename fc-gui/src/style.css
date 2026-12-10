@@ -1333,3 +1333,306 @@ body {
   background: rgba(224, 104, 111, 0.24);
   border-radius: 2px;
 }
+
+/* ------------------------------------------------- tabs + home (M11) */
+
+.workspace {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.tabbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 30px;
+  padding: 0 6px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--grid);
+  flex: none;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.tab {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  background: transparent;
+  color: var(--dim);
+  padding: 3px 8px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  border-radius: 4px 4px 0 0;
+  flex: none;
+  max-width: 250px;
+}
+
+.tab.on {
+  background: var(--bg);
+  color: var(--fg);
+  border-color: var(--grid);
+}
+
+.tab:hover:not(.on) {
+  color: var(--fg);
+}
+
+.tabicon {
+  font-family: "Cascadia Mono", Consolas, monospace;
+  color: var(--accent);
+  flex: none;
+}
+
+.tabname {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+
+.tabclose {
+  opacity: 0.45;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+
+.tabclose:hover {
+  opacity: 1;
+  color: #e5534b;
+}
+
+.newtab {
+  font-weight: 600;
+  padding: 3px 9px;
+}
+
+.tabhint {
+  color: var(--dim);
+  font-size: 11px;
+  padding-right: 4px;
+}
+
+.cmpbox {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.cmpk {
+  color: var(--dim);
+}
+
+.cmpbox select {
+  border: 1px solid var(--grid);
+  background: var(--bg);
+  color: var(--fg);
+  border-radius: 3px;
+  padding: 2px 4px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.home {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  grid-template-columns: minmax(320px, 0.9fr) minmax(380px, 1.1fr);
+  gap: 20px;
+  padding: 24px 28px;
+  align-content: start;
+}
+
+.home h2 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.home .count {
+  color: var(--dim);
+  font-weight: 400;
+  font-size: 12px;
+}
+
+.home-new,
+.home-recent {
+  background: var(--panel);
+  border: 1px solid var(--grid);
+  border-radius: 8px;
+  padding: 18px 18px 16px;
+}
+
+.home-lead {
+  margin: 0 0 14px;
+  color: var(--dim);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.home-slot {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 10px;
+}
+
+.home-slot .tag {
+  color: var(--dim);
+  flex: none;
+}
+
+.home-slot input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--grid);
+  background: var(--bg);
+  color: var(--fg);
+  border-radius: 4px;
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 12px;
+}
+
+.home-slot input:focus {
+  border-color: var(--accent);
+}
+
+.home-go {
+  width: 100%;
+  margin-top: 6px;
+  padding: 8px 12px;
+  border: 1px solid var(--accent);
+  border-radius: 5px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.home-go:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.home-tip {
+  margin: 12px 0 0;
+  color: var(--dim);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.home-empty {
+  color: var(--dim);
+  font-size: 12px;
+  line-height: 1.7;
+  margin: 0;
+}
+
+.sesslist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.sesslist li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-top: 1px solid var(--grid);
+}
+
+.sesslist li:first-child {
+  border-top: none;
+}
+
+.sesslist li.pinned {
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+
+.sessmain {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  padding: 9px 6px;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.sessmain:hover {
+  background: var(--hover);
+}
+
+.sessicon {
+  font-family: "Cascadia Mono", Consolas, monospace;
+  color: var(--accent);
+  flex: none;
+  width: 20px;
+  text-align: center;
+}
+
+.sesspaths {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sesspaths b {
+  font-weight: 500;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sesspaths small {
+  color: var(--dim);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sessact {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dim);
+  border-radius: 4px;
+  padding: 3px 6px;
+  font: inherit;
+  cursor: pointer;
+  flex: none;
+}
+
+.sessact:hover {
+  color: var(--fg);
+  border-color: var(--grid);
+}
+
+@media (max-width: 900px) {
+  .home {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 16px;
+  }
+}
