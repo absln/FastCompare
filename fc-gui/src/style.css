@@ -1636,3 +1636,25 @@ body {
     padding: 16px;
   }
 }
+/* ------------------------------------------------- load-more row (M13) */
+
+.drow.more {
+  color: var(--dim);
+  cursor: pointer;
+}
+
+.drow.more:hover {
+  background: var(--hover);
+}
+
+.moreline {
+  flex: 1;
+  align-self: center;
+  font-size: 12px;
+  color: var(--dim);
+  padding: 3px 4px;
+}
+
+.drow.more .moreline {
+  color: var(--accent);
+}

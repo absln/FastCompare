@@ -81,27 +81,31 @@ interface DirEntry {
   right_size: number | null;
   left_mtime: number | null;
   right_mtime: number | null;
+  children: number;
   collapsed: number;
   kind_mismatch: boolean;
   minor: boolean;
+  provisional: boolean;
+  /** Synthetic row: this many children of `rel` are still unloaded. */
+  more?: number;
 }
 
-interface DirStats {
-  same: number;
-  different: number;
-  left_only: number;
-  right_only: number;
-  minor: number;
-}
-
-interface DirReport {
-  entries: DirEntry[];
-  stats: DirStats;
-  elapsed_ms: number;
+/** What one folder scan reports, independent of how many rows are loaded. */
+interface DirOpen {
+  id: number;
+  left: string;
+  right: string;
+  left_total: number;
+  right_total: number;
   truncated: boolean;
-  errors: number;
-  left_label: string;
-  right_label: string;
+  elapsed_ms: number;
+}
+
+interface DirPage {
+  entries: DirEntry[];
+  offset: number;
+  total: number;
+  deferred: number;
 }
 
 interface Preview {
@@ -267,6 +271,7 @@ const VIEW_LABEL: Record<ViewKey, string> = {
 
 const ROW_H = 20;
 const DIR_ROW_H = 22;
+const DIR_PAGE = 500;
 const OVERSCAN = 8;
 const ARCHIVE_EXT = /\.(zip|jar|war|apk|docx|xlsx|pptx|rar|7z)$/i;
 
@@ -567,8 +572,16 @@ const scrollTop = ref(0);
 const viewportH = ref(600);
 const windowStart = ref(0);
 
-const dirReport = ref<DirReport | null>(null);
-const dirCollapsed = ref<Set<string>>(new Set());
+const dirInfo = ref<DirOpen | null>(null);
+/** Children per folder, key = rel ("" is the root). */
+const dirChildren = ref<Record<string, DirEntry[]>>({});
+/** How many rows that folder has in total, which drives "load more". */
+const dirTotals = ref<Record<string, number>>({});
+/** Folders the user opened. Everything else stays a single row. */
+const dirExpanded = ref<Set<string>>(new Set());
+const dirLoading = ref<Set<string>>(new Set());
+/** Bumped on every new scan so late page replies cannot land in a newer tree. */
+let dirToken = 0;
 const dirScrollEl = ref<HTMLElement | null>(null);
 const dirScrollTop = ref(0);
 const dirViewportH = ref(600);
@@ -623,12 +636,13 @@ const isDiffView = computed(
   () => view.value !== "all" && view.value !== "same" && view.value !== "structure" && view.value !== "minor",
 );
 
-/** Directories that still have visible children and can be collapsed. */
+/** Directories that can be opened: they have something below them. */
 const expandable = computed(() => {
   const set = new Set<string>();
-  const list = dirReport.value?.entries ?? [];
-  for (let i = 0; i + 1 < list.length; i++) {
-    if (list[i].is_dir && list[i + 1].depth > list[i].depth) set.add(list[i].rel);
+  for (const rows of Object.values(dirChildren.value)) {
+    for (const entry of rows) {
+      if (entry.is_dir && (entry.children > 0 || entry.collapsed > 0)) set.add(entry.rel);
+    }
   }
   return set;
 });
@@ -716,15 +730,56 @@ function matchesView(entry: DirEntry): boolean {
   }
 }
 
+/** A footer row that pulls the next page of one folder. */
+function makeMoreRow(rel: string, remaining: number, depth: number): DirEntry {
+  return {
+    rel,
+    name: `还有 ${remaining} 项，点这里继续加载`,
+    depth,
+    is_dir: false,
+    status: "same",
+    left_size: null,
+    right_size: null,
+    left_mtime: null,
+    right_mtime: null,
+    children: 0,
+    collapsed: 0,
+    kind_mismatch: false,
+    minor: false,
+    provisional: false,
+    more: remaining,
+  };
+}
+
+/** Depth-first view of what is loaded; collapsed folders stay a single row. */
+const dirRawRows = computed<DirEntry[]>(() => {
+  const out: DirEntry[] = [];
+  const walk = (rel: string) => {
+    const rows = dirChildren.value[rel] ?? [];
+    const parentDepth = rel === "" ? 0 : (rows[0]?.depth ?? 1);
+    for (const entry of rows) {
+      out.push(entry);
+      if (entry.is_dir && dirExpanded.value.has(entry.rel)) walk(entry.rel);
+    }
+    const total = dirTotals.value[rel] ?? 0;
+    if (total > rows.length) out.push(makeMoreRow(rel, total - rows.length, parentDepth + 1));
+  };
+  walk("");
+  return out;
+});
+
 /**
  * Rows to paint. A row survives when it matches the view and the name filter,
  * and every ancestor of a survivor stays as context so the tree keeps its shape.
  */
 const keepFlags = computed<boolean[]>(() => {
-  const list = dirReport.value?.entries ?? [];
+  const list = dirRawRows.value;
   const keep = new Array<boolean>(list.length).fill(false);
   if (!list.length) return keep;
-  const indexByRel = new Map(list.map((entry, index) => [entry.rel, index]));
+  const indexByRel = new Map<string, number>();
+  for (let i = 0; i < list.length; i++) {
+    if (!list[i].more) indexByRel.set(list[i].rel, i);
+  }
 
   let hiddenBelow = Number.POSITIVE_INFINITY;
   for (let i = 0; i < list.length; i++) {
@@ -732,6 +787,10 @@ const keepFlags = computed<boolean[]>(() => {
     // Leave any excluded subtree once we are back at its level or above.
     if (entry.depth < hiddenBelow) hiddenBelow = Number.POSITIVE_INFINITY;
     if (hiddenBelow !== Number.POSITIVE_INFINITY) continue;
+    if (entry.more) {
+      keep[i] = true;
+      continue;
+    }
     if (entry.is_dir && excluded(entry.name)) {
       hiddenBelow = entry.depth;
       continue;
@@ -742,7 +801,7 @@ const keepFlags = computed<boolean[]>(() => {
   }
 
   for (let i = 0; i < list.length; i++) {
-    if (!keep[i]) continue;
+    if (!keep[i] || list[i].more) continue;
     let rel = list[i].rel;
     let slash = rel.lastIndexOf("/");
     while (slash >= 0) {
@@ -756,26 +815,12 @@ const keepFlags = computed<boolean[]>(() => {
 });
 
 const dirVisible = computed(() => {
-  const list = dirReport.value?.entries ?? [];
+  const list = dirRawRows.value;
   const keep = keepFlags.value;
-  const out: DirEntry[] = [];
-  let skipDeeperThan = -1;
-  for (let i = 0; i < list.length; i++) {
-    const entry = list[i];
-    if (skipDeeperThan >= 0 && entry.depth > skipDeeperThan) continue;
-    skipDeeperThan = -1;
-    if (!keep[i]) continue;
-    out.push(entry);
-    if (entry.is_dir && expandable.value.has(entry.rel) && dirCollapsed.value.has(entry.rel)) {
-      skipDeeperThan = entry.depth;
-    }
-  }
-  return out;
+  return list.filter((_, index) => keep[index]);
 });
 
-const hiddenCount = computed(
-  () => (dirReport.value?.entries.length ?? 0) - dirVisible.value.length,
-);
+const hiddenCount = computed(() => dirRawRows.value.length - dirVisible.value.length);
 
 const dirSpacer = computed(() => `${dirVisible.value.length * DIR_ROW_H}px`);
 const dirWindowStart = computed(() =>
@@ -788,10 +833,53 @@ const dirWindow = computed(() => {
 });
 
 const selectedEntry = computed(
-  () => dirReport.value?.entries.find((entry) => entry.rel === selected.value) ?? null,
+  () => dirRawRows.value.find((entry) => entry.rel === selected.value) ?? null,
 );
 
 let ticking = false;
+
+/** Drop the loaded tree and any in-flight page replies. */
+function resetDirTree() {
+  dirInfo.value = null;
+  dirChildren.value = {};
+  dirTotals.value = {};
+  dirExpanded.value = new Set();
+  dirLoading.value = new Set();
+  selected.value = null;
+  dirToken += 1;
+}
+
+function markDirLoading(rel: string, on: boolean) {
+  const next = new Set(dirLoading.value);
+  if (on) next.add(rel);
+  else next.delete(rel);
+  dirLoading.value = next;
+}
+
+/** Ask the backend for the next page of one folder. */
+async function loadDirChildren(rel: string, reset = false): Promise<void> {
+  if (!dirInfo.value) return;
+  const have = dirChildren.value[rel] ?? [];
+  const offset = reset ? 0 : have.length;
+  if (!reset && offset >= (dirTotals.value[rel] ?? 0)) return;
+  const token = dirToken;
+  markDirLoading(rel, true);
+  try {
+    const page = await invoke<DirPage>("dir_children", {
+      rel,
+      offset,
+      limit: DIR_PAGE,
+    });
+    if (token !== dirToken) return;
+    const rows = reset ? page.entries : [...have, ...page.entries];
+    dirChildren.value = { ...dirChildren.value, [rel]: rows };
+    dirTotals.value = { ...dirTotals.value, [rel]: page.total };
+  } catch (err) {
+    if (token === dirToken) error.value = String(err);
+  } finally {
+    if (token === dirToken) markDirLoading(rel, false);
+  }
+}
 
 function switchMode(next: Mode) {
   if (mode.value === next) return;
@@ -800,15 +888,13 @@ function switchMode(next: Mode) {
   error.value = "";
   summary.value = null;
   rows.value = [];
-  dirReport.value = null;
+  resetDirTree();
   sheet.value = null;
   imagePair.value = null;
   mergeResult.value = null;
   hexSummary.value = null;
   hexRows.value = [];
   hexCursor.value = null;
-  dirCollapsed.value = new Set();
-  selected.value = null;
 }
 
 const DOCX_EXT = /\.docx$/i;
@@ -1025,8 +1111,7 @@ function swap() {
   rightPath.value = temp;
   summary.value = null;
   rows.value = [];
-  dirReport.value = null;
-  selected.value = null;
+  resetDirTree();
   hexSummary.value = null;
   hexRows.value = [];
   hexCursor.value = null;
@@ -1075,27 +1160,27 @@ async function compare() {
     }
 
     if (mode.value === "dir") {
-      const report = await invoke<DirReport>("compare_dirs", {
+      resetDirTree();
+      const info = await invoke<DirOpen>("dir_open", {
         left: leftPath.value,
         right: rightPath.value,
       });
-      dirReport.value = report;
-      dirCollapsed.value = new Set();
-      selected.value = null;
+      dirInfo.value = info;
+      await loadDirChildren("", true);
       await nextTick();
       if (dirScrollEl.value) {
         dirScrollEl.value.scrollTop = 0;
         dirScrollTop.value = 0;
         dirViewportH.value = dirScrollEl.value.clientHeight;
       }
-      // Land on the first row that actually differs (a file, so Peek has something
-      // to show), the way a person scans.
+      // Land on the first row that differs (a file, so Peek has something to
+      // show), the way a person scans. Only the loaded page can be searched.
       const first =
         dirVisible.value.find((entry) => entry.status !== "same" && !entry.is_dir) ??
         dirVisible.value.find((entry) => entry.status !== "same") ??
         dirVisible.value[0] ??
         null;
-      if (first) {
+      if (first && !first.more) {
         selected.value = first.rel;
         scrollToRow(dirVisible.value.indexOf(first));
       }
@@ -1160,8 +1245,10 @@ async function compare() {
   } catch (err) {
     summary.value = null;
     rows.value = [];
-    dirReport.value = null;
-    error.value = String(err);
+    resetDirTree();
+    const text = String(err);
+    // A scan the user cancelled is not a failure worth a red banner.
+    error.value = text.includes("已取消") ? "" : text;
   } finally {
     busy.value = false;
     if (!error.value) void persistSession();
@@ -1202,15 +1289,27 @@ function onDirScroll(event: Event) {
   dirScrollTop.value = (event.target as HTMLElement).scrollTop;
 }
 
-function toggleDir(rel: string) {
-  const next = new Set(dirCollapsed.value);
-  if (next.has(rel)) next.delete(rel);
-  else next.add(rel);
-  dirCollapsed.value = next;
+async function toggleDir(rel: string) {
+  const next = new Set(dirExpanded.value);
+  if (next.has(rel)) {
+    next.delete(rel);
+    dirExpanded.value = next;
+    return;
+  }
+  next.add(rel);
+  dirExpanded.value = next;
+  // Opening a folder is the first moment its rows are needed; ask for them now.
+  if (!dirChildren.value[rel]) await loadDirChildren(rel, true);
 }
 
-async function jumpToFirst() {
-  const current = summary.value;
+function cancelDirScan() {
+  // Flipping the flag is enough: the scan thread checks it every 1024 entries.
+  void invoke("dir_cancel");
+  busy.value = false;
+  error.value = "";
+}
+
+async function jumpToFirst() {  const current = summary.value;
   if (!current || current.first_diff_row === null) return;
   if (!scrollEl.value) return;
   scrollEl.value.scrollTop = Math.max(0, current.first_diff_row * ROW_H - 60);
@@ -1341,16 +1440,29 @@ function setView(next: ViewKey) {
   }
 }
 
-function expandAll() {
-  dirCollapsed.value = new Set();
+/** Expand every loaded folder, pulling one page per folder, up to a budget. */
+async function expandAll() {
+  let budget = 400;
+  const expanded = new Set(dirExpanded.value);
+  const visit = async (rel: string) => {
+    const rows = dirChildren.value[rel] ?? [];
+    for (const entry of rows) {
+      if (!entry.is_dir || !expandable.value.has(entry.rel)) continue;
+      if (budget <= 0) return;
+      expanded.add(entry.rel);
+      dirExpanded.value = new Set(expanded);
+      if (!dirChildren.value[entry.rel]) {
+        budget -= 1;
+        await loadDirChildren(entry.rel, true);
+      }
+      await visit(entry.rel);
+    }
+  };
+  await visit("");
 }
 
 function collapseAll() {
-  const next = new Set<string>();
-  for (const entry of dirReport.value?.entries ?? []) {
-    if (entry.is_dir && expandable.value.has(entry.rel)) next.add(entry.rel);
-  }
-  dirCollapsed.value = next;
+  dirExpanded.value = new Set();
 }
 
 function scrollToRow(index: number) {
@@ -1404,7 +1516,7 @@ function onKey(event: KeyboardEvent) {
     askDelete();
   } else if (event.key === "Enter") {
     const entry = selectedEntry.value;
-    if (entry?.is_dir && expandable.value.has(entry.rel)) toggleDir(entry.rel);
+    if (entry?.is_dir && expandable.value.has(entry.rel)) void toggleDir(entry.rel);
   }
 }
 
@@ -1427,8 +1539,12 @@ async function openPair(entry: DirEntry) {
 }
 
 function onRowClick(entry: DirEntry) {
+  if (entry.more) {
+    void loadDirChildren(entry.rel);
+    return;
+  }
   selected.value = entry.rel;
-  if (entry.is_dir && expandable.value.has(entry.rel)) toggleDir(entry.rel);
+  if (entry.is_dir && expandable.value.has(entry.rel)) void toggleDir(entry.rel);
 }
 
 function onRowDouble(entry: DirEntry) {
@@ -1492,7 +1608,7 @@ function togglePeek() {
 }
 
 let peekTimer: number | undefined;
-watch([selected, peekOn, dirReport], () => {
+watch([selected, peekOn, dirInfo, dirRawRows], () => {
   window.clearTimeout(peekTimer);
   peekTimer = window.setTimeout(() => void loadPreview(), 120);
 });
@@ -1509,7 +1625,7 @@ function reportOp(label: string, result: OpResult) {
 
 async function afterMutation(keepRel: string | null) {
   await compare();
-  if (keepRel && dirReport.value?.entries.some((entry) => entry.rel === keepRel)) {
+  if (keepRel && dirRawRows.value.some((entry) => entry.rel === keepRel)) {
     selected.value = keepRel;
   }
   await loadPreview();
@@ -1820,13 +1936,13 @@ onMounted(async () => {
         <button
           class="iconbtn wide"
           title="把左侧缺失与更新的内容补到右侧（不删除任何东西）"
-          :disabled="!dirReport || !bothPlainDirs"
+          :disabled="!dirInfo || !bothPlainDirs"
           @click="requestSync('l2r')"
         >→ 同步</button>
         <button
           class="iconbtn wide"
           title="把右侧缺失与更新的内容补到左侧（不删除任何东西）"
-          :disabled="!dirReport || !bothPlainDirs"
+          :disabled="!dirInfo || !bothPlainDirs"
           @click="requestSync('r2l')"
         >← 同步</button>
       </template>
@@ -2280,7 +2396,7 @@ onMounted(async () => {
       </div>
 
       <section ref="dirScrollEl" class="body" @scroll="onDirScroll">
-        <div v-if="!dirReport" class="placeholder">
+        <div v-if="!dirInfo" class="placeholder">
           选择两个目录（或一个目录 + 一个归档）后点击「比较」
         </div>
         <div v-else class="spacer" :style="{ height: dirSpacer }">
@@ -2289,12 +2405,15 @@ onMounted(async () => {
               v-for="(entry, index) in dirWindow"
               :key="dirWindowStart + index"
               class="drow"
-              :class="[entry.status, { minor: entry.minor, sel: selected === entry.rel }]"
+              :class="[entry.status, { minor: entry.minor, sel: selected === entry.rel, more: !!entry.more }]"
               @click="onRowClick(entry)"
               @dblclick="onRowDouble(entry)"
             >
-              <div class="side">
-                <span class="tw">{{ entry.is_dir && expandable.has(entry.rel) ? (dirCollapsed.has(entry.rel) ? "▸" : "▾") : "" }}</span>
+              <div v-if="entry.more" class="moreline" :style="{ paddingLeft: `${entry.depth * 12}px` }">
+                {{ entry.name }}
+              </div>
+              <div v-else class="side">
+                <span class="tw">{{ entry.is_dir && expandable.has(entry.rel) ? (dirExpanded.has(entry.rel) ? "▾" : "▸") : "" }}</span>
                 <template v-if="entry.status !== 'right_only'">
                   <span class="nm" :style="{ paddingLeft: `${entry.depth * 12}px` }">
                     <span class="dot" :class="{ dir: entry.is_dir }"></span>{{ entry.name }}
@@ -2305,7 +2424,7 @@ onMounted(async () => {
                   <span class="time" :title="fmtFullTime(entry.left_mtime)">{{ fmtTime(entry.left_mtime) }}</span>
                 </template>
               </div>
-              <div class="side">
+              <div v-if="!entry.more" class="side">
                 <span class="tw"></span>
                 <template v-if="entry.status !== 'left_only'">
                   <span class="nm" :style="{ paddingLeft: `${entry.depth * 12}px` }">
@@ -2351,20 +2470,20 @@ onMounted(async () => {
       <footer class="statusbar">
         <span class="grow">
           <template v-if="opNote">{{ opNote }}</template>
-          <template v-else-if="dirReport">
-            {{ dirReport.elapsed_ms }} ms · {{ VIEW_LABEL[view] }} · 显示 {{ dirVisible.length }} / {{ dirReport.entries.length }} 行
-            <template v-if="hiddenCount > 0">（{{ hiddenCount }} 行被隐藏）</template>
-            <template v-if="dirReport.truncated"> · 条目过多，已截断</template>
-            <template v-if="dirReport.errors"> · {{ dirReport.errors }} 个读取错误</template>
+          <template v-else-if="dirInfo">
+            {{ dirInfo.elapsed_ms }} ms · {{ VIEW_LABEL[view] }} · 已加载 {{ dirRawRows.length }} 行
+            <template v-if="hiddenCount > 0">（{{ hiddenCount }} 行被过滤）</template>
+            <template v-if="dirInfo.truncated"> · 条目过多，已截断</template>
           </template>
+          <template v-else-if="busy && mode === 'dir'">扫描目录…</template>
           <template v-else>就绪</template>
         </span>
-        <span v-if="dirReport" class="counts">
-          <b class="same">{{ dirReport.stats.same }} 一致</b>
-          <b class="mod">{{ dirReport.stats.different }} 不同</b>
-          <b class="del">{{ dirReport.stats.left_only }} 仅左</b>
-          <b class="add">{{ dirReport.stats.right_only }} 仅右</b>
-          <b v-if="dirReport.stats.minor" class="minor">{{ dirReport.stats.minor }} 次要</b>
+        <span v-if="busy && mode === 'dir'" class="counts">
+          <button class="link" @click="cancelDirScan">取消</button>
+        </span>
+        <span v-if="dirInfo" class="counts">
+          <b class="same">左 {{ dirInfo.left_total }} 项</b>
+          <b class="mod">右 {{ dirInfo.right_total }} 项</b>
         </span>
         <span v-if="selectedEntry" class="selinfo">{{ selectedEntry.rel }}</span>
       </footer>

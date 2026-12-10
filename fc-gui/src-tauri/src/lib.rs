@@ -70,6 +70,16 @@ struct AppState {
     /// Paths handed over by launches after the first one (one per Explorer
     /// "compare" click); two of them make a pair.
     queue: Queue,
+    /// The folder session behind the open directory tab. Scanning happens once;
+    /// every later request is a page of an already-built index.
+    dir: Mutex<Option<DirState>>,
+}
+
+/// A folder tab: the scanner index plus the flag the cancel button flips.
+struct DirState {
+    id: u64,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    session: Mutex<Option<std::sync::Arc<Mutex<fc_core::DirSession>>>>,
 }
 
 type Queue = std::sync::Arc<Mutex<Vec<String>>>;
@@ -444,8 +454,7 @@ fn get_rows(start: usize, count: usize, state: State<'_, AppState>) -> Result<Ve
 }
 
 #[tauri::command]
-fn compare_dirs(left: String, right: String) -> Result<DirReport, String> {
-    compare_dir_trees(
+fn compare_dirs(left: String, right: String) -> Result<DirReport, String> {    compare_dir_trees(
         Path::new(&left),
         Path::new(&right),
         &DirOptions::plain(),
@@ -453,6 +462,121 @@ fn compare_dirs(left: String, right: String) -> Result<DirReport, String> {
     .map_err(|err| err.to_string())
 }
 
+/// What the folder tab shows after the one scan behind it finished.
+#[derive(Serialize)]
+struct DirOpen {
+    id: u64,
+    left: String,
+    right: String,
+    left_total: usize,
+    right_total: usize,
+    truncated: bool,
+    elapsed_ms: u128,
+}
+
+/// Scan both trees once, off the UI thread, and keep the index for paging.
+#[tauri::command]
+async fn dir_open(
+    state: State<'_, AppState>,
+    left: String,
+    right: String,
+) -> Result<DirOpen, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    {
+        let mut slot = state.dir.lock().map_err(|_| "目录会话忙".to_string())?;
+        *slot = Some(DirState {
+            id,
+            cancel: cancel.clone(),
+            session: Mutex::new(None),
+        });
+    }
+
+    let l = left.clone();
+    let r = right.clone();
+    let c = cancel.clone();
+    let opened = tauri::async_runtime::spawn_blocking(move || {
+        fc_core::dircmp::open(
+            Path::new(&l),
+            Path::new(&r),
+            DirOptions::plain(),
+            fc_core::dircmp::DEFAULT_LIMIT,
+            c,
+            &mut |_| {},
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+
+    let session = match opened {
+        Ok(session) => session,
+        Err(err) => {
+            if let Ok(mut slot) = state.dir.lock() {
+                *slot = None;
+            }
+            return Err(err.to_string());
+        }
+    };
+    if cancel.load(Ordering::Relaxed) {
+        if let Ok(mut slot) = state.dir.lock() {
+            *slot = None;
+        }
+        return Err("已取消".to_string());
+    }
+
+    let info = DirOpen {
+        id,
+        left: session.left_label.clone(),
+        right: session.right_label.clone(),
+        left_total: session.left_total,
+        right_total: session.right_total,
+        truncated: session.truncated,
+        elapsed_ms: session.elapsed_ms,
+    };
+    let mut slot = state.dir.lock().map_err(|_| "目录会话忙".to_string())?;
+    if slot.as_ref().map(|dir| dir.id) == Some(id) {
+        *slot = Some(DirState {
+            id,
+            cancel,
+            session: Mutex::new(Some(std::sync::Arc::new(Mutex::new(session)))),
+        });
+    }
+    Ok(info)
+}
+
+/// One level of the open tree, at most `limit` rows.
+#[tauri::command]
+fn dir_children(
+    state: State<'_, AppState>,
+    rel: String,
+    offset: usize,
+    limit: usize,
+) -> Result<fc_core::DirPage, String> {
+    let slot = state.dir.lock().map_err(|_| "目录会话忙".to_string())?;
+    let dir = slot.as_ref().ok_or_else(|| "没有打开的目录".to_string())?;
+    let guard = dir.session.lock().map_err(|_| "目录会话忙".to_string())?;
+    let session = guard.as_ref().ok_or_else(|| "正在扫描".to_string())?;
+    let mut session = session.lock().map_err(|_| "目录会话忙".to_string())?;
+    session.children(&rel, offset, limit)
+}
+
+/// Stop the scan (or drop the index) when the user closes the tab.
+#[tauri::command]
+fn dir_cancel(state: State<'_, AppState>) {
+    use std::sync::atomic::Ordering;
+    if let Ok(mut slot) = state.dir.lock() {
+        if let Some(dir) = slot.as_ref() {
+            dir.cancel.store(true, Ordering::Relaxed);
+        }
+        *slot = None;
+    }
+}
 /// First screen of a single entry, read through the same source as the
 /// comparison so archives preview like folders.
 #[tauri::command]
@@ -845,6 +969,7 @@ pub fn run() {
         .manage(AppState {
             session: Mutex::default(),
             queue,
+            dir: Mutex::new(None),
         })
         .setup(|app| {
             // Recent sessions live beside the app config so a folder comparison
@@ -892,6 +1017,9 @@ pub fn run() {
             pending_hint,
             clear_queue,
             path_kind,
+            dir_open,
+            dir_children,
+            dir_cancel,
             peek,
             sync_plan,
             sync_apply,
