@@ -1589,7 +1589,13 @@ function onKey(event: KeyboardEvent) {
     askDelete();
   } else if (event.key === "Enter") {
     const entry = selectedEntry.value;
-    if (entry?.is_dir && expandable.value.has(entry.rel)) void toggleDir(entry.rel);
+    if (!entry) return;
+    if (entry.is_dir) {
+      if (expandable.value.has(entry.rel)) void toggleDir(entry.rel);
+    } else {
+      // Keyboard equivalent of the double-click: open the pair in a new tab.
+      void openPair(entry);
+    }
   }
 }
 
