@@ -1,0 +1,657 @@
+//! Lazily expanded folder sessions.
+//!
+//! `dirdiff` builds the whole tree up front: fine for the CLI and for small
+//! folders, but on a 100k-entry folder it means one giant JSON reply and a UI
+//! that blocks until every row is ready. This module splits that work:
+//!
+//! 1. **scan** – walk both sides once, keep only name / kind / size / mtime per
+//!    entry, and report progress. No file is read, no content is compared.
+//! 2. **children** – compare one directory at a time, only the slice the caller
+//!    asks for. Content is read only for files on that slice, and only when the
+//!    caller left `content_check` on.
+//!
+//! The window therefore holds one screen of rows, not one tree.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde::Serialize;
+
+use crate::dirdiff::{DirOptions, DirStats, Status};
+
+const CHUNK: usize = 64 * 1024;
+const MINOR_TOLERANCE_MS: i64 = 2_000;
+/// Content is read for at most this many files per page request. The rest keep
+/// their size/mtime verdict and are reported as deferred.
+const CONTENT_LIMIT_PER_PAGE: usize = 1_000;
+/// Progress is reported at most every this many entries.
+const PROGRESS_STEP: usize = 1_024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct DirProgress {
+    pub side: Side,
+    pub scanned: usize,
+}
+
+#[derive(Debug, Clone)]
+struct Child {
+    name: String,
+    is_dir: bool,
+    size: u64,
+    mtime: Option<i64>,
+}
+
+/// One row of the folder view.
+#[derive(Debug, Clone, Serialize)]
+pub struct DirNode {
+    pub rel: String,
+    pub name: String,
+    pub depth: usize,
+    pub is_dir: bool,
+    pub status: Status,
+    pub left_size: Option<u64>,
+    pub right_size: Option<u64>,
+    pub left_mtime: Option<i64>,
+    pub right_mtime: Option<i64>,
+    /// Direct children on either side: 0 means this folder is empty.
+    pub children: usize,
+    /// Descendants on either side, for the "N items" hint on orphan folders.
+    pub collapsed: usize,
+    pub kind_mismatch: bool,
+    pub minor: bool,
+    /// Folder verdicts start from size and kind; content is only read on expand.
+    pub provisional: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DirPage {
+    pub entries: Vec<DirNode>,
+    pub offset: usize,
+    pub total: usize,
+    /// Files on this page whose content was not read because the page budget ran out.
+    pub deferred: usize,
+}
+
+pub struct DirSession {
+    pub left_label: String,
+    pub right_label: String,
+    pub left_total: usize,
+    pub right_total: usize,
+    pub truncated: bool,
+    pub elapsed_ms: u128,
+    opts: DirOptions,
+    limit: usize,
+    cancel: Arc<AtomicBool>,
+    left_root: PathBuf,
+    right_root: PathBuf,
+    left: BTreeMap<String, Vec<Child>>,
+    right: BTreeMap<String, Vec<Child>>,
+    /// Descendants (not counting the folder itself) per directory.
+    left_subtree: HashMap<String, usize>,
+    right_subtree: HashMap<String, usize>,
+    left_dirs: HashSet<String>,
+    right_dirs: HashSet<String>,
+    /// Size/mtime verdict for every directory, computed bottom-up at scan time.
+    dir_status: HashMap<String, Status>,
+    stats: DirStats,
+    content_read: usize,
+}
+
+struct SideScan {
+    map: BTreeMap<String, Vec<Child>>,
+    subtree: HashMap<String, usize>,
+    dirs: HashSet<String>,
+    total: usize,
+    truncated: bool,
+}
+
+fn join_rel(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn depth_of(rel: &str) -> usize {
+    if rel.is_empty() {
+        0
+    } else {
+        rel.matches('/').count() + 1
+    }
+}
+
+fn to_millis(time: std::time::SystemTime) -> Option<i64> {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as i64)
+}
+
+struct Walk {
+    map: BTreeMap<String, Vec<Child>>,
+    subtree: HashMap<String, usize>,
+    dirs: HashSet<String>,
+    total: usize,
+    truncated: bool,
+    limit: usize,
+    ignore_git: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Walk {
+    /// Returns how many entries live under `dir`, not counting `dir` itself.
+    fn walk(&mut self, dir: &Path, rel: &str, progress: &mut dyn FnMut(usize)) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "扫描已取消"));
+        }
+        self.dirs.insert(rel.to_string());
+        if self.truncated {
+            return Ok(0);
+        }
+
+        let mut listing: Vec<_> = fs::read_dir(dir)?.flatten().collect();
+        listing.sort_by_key(|e| e.file_name());
+
+        let mut count = 0usize;
+        let mut last_report = 0usize;
+        for entry in listing {
+            if self.truncated {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if self.ignore_git && name == ".git" {
+                continue;
+            }
+            if self.total >= self.limit {
+                self.truncated = true;
+                break;
+            }
+
+            let file_type = entry.file_type()?;
+            let metadata = entry.metadata().ok();
+            let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = metadata.as_ref().and_then(|m| m.modified().ok()).and_then(to_millis);
+            let is_dir = file_type.is_dir();
+
+            self.map.entry(rel.to_string()).or_default().push(Child {
+                name: name.clone(),
+                is_dir,
+                size,
+                mtime,
+            });
+            self.total += 1;
+            count += 1;
+
+            if is_dir {
+                let child_rel = join_rel(rel, &name);
+                let below = self.walk(&entry.path(), &child_rel, progress)?;
+                self.subtree.insert(child_rel, below);
+                count += below;
+                if self.truncated {
+                    break;
+                }
+            }
+            if self.total - last_report >= PROGRESS_STEP {
+                last_report = self.total;
+                progress(self.total);
+            }
+        }
+        Ok(count)
+    }
+}
+
+fn scan_side(
+    side: Side,
+    root: &Path,
+    opts: DirOptions,
+    limit: usize,
+    cancel: Arc<AtomicBool>,
+    progress: &mut dyn FnMut(DirProgress),
+) -> io::Result<SideScan> {
+    if !root.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} 不是文件夹：按层加载只支持真实文件夹", root.display()),
+        ));
+    }
+    let mut walk = Walk {
+        map: BTreeMap::new(),
+        subtree: HashMap::new(),
+        dirs: HashSet::new(),
+        total: 0,
+        truncated: false,
+        limit,
+        ignore_git: opts.ignore_git,
+        cancel,
+    };
+    walk.walk(root, "", &mut |n| progress(DirProgress { side, scanned: n }))?;
+    for list in walk.map.values_mut() {
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    walk.map.retain(|_, list| !list.is_empty());
+    Ok(SideScan {
+        total: walk.total,
+        truncated: walk.truncated,
+        map: walk.map,
+        subtree: walk.subtree,
+        dirs: walk.dirs,
+    })
+}
+
+/// Scan both sides and return a session whose root rows are ready.
+pub fn open(
+    left: &Path,
+    right: &Path,
+    opts: DirOptions,
+    limit: usize,
+    cancel: Arc<AtomicBool>,
+    progress: &mut dyn FnMut(DirProgress),
+) -> io::Result<DirSession> {
+    let started = Instant::now();
+    let left_scan = scan_side(Side::Left, left, opts, limit, cancel.clone(), progress)?;
+    let right_scan = scan_side(Side::Right, right, opts, limit, cancel.clone(), progress)?;
+
+    let mut session = DirSession {
+        left_label: left.display().to_string(),
+        right_label: right.display().to_string(),
+        left_total: left_scan.total,
+        right_total: right_scan.total,
+        truncated: left_scan.truncated || right_scan.truncated,
+        elapsed_ms: started.elapsed().as_millis(),
+        opts,
+        limit,
+        cancel,
+        left_root: left.to_path_buf(),
+        right_root: right.to_path_buf(),
+        left: left_scan.map,
+        right: right_scan.map,
+        left_subtree: left_scan.subtree,
+        right_subtree: right_scan.subtree,
+        left_dirs: left_scan.dirs,
+        right_dirs: right_scan.dirs,
+        dir_status: HashMap::new(),
+        stats: DirStats::default(),
+        content_read: 0,
+    };
+    session.index_directories();
+    Ok(session)
+}
+
+impl DirSession {
+    /// Walk the union tree bottom-up and give every folder a size/mtime verdict.
+    fn index_directories(&mut self) {
+        // Empty folders have no children map entry, so the dir set is the
+        // authority on which folders exist at all.
+        let mut dirs: Vec<String> = self.left_dirs.iter().cloned().collect();
+        for rel in &self.right_dirs {
+            if !self.left_dirs.contains(rel) {
+                dirs.push(rel.clone());
+            }
+        }
+        dirs.sort_by_key(|rel| std::cmp::Reverse(depth_of(rel)));
+
+        for rel in dirs {
+            let mut delta = DirStats::default();
+            let mut all_same = true;
+
+            {
+                let l = self.left.get(&rel);
+                let r = self.right.get(&rel);
+                for (name, a, b) in union(&l, &r).into_iter() {
+                    let child_rel = join_rel(&rel, name);
+                    match (a, b) {
+                        (Some(a), Some(b)) if a.is_dir && b.is_dir => {
+                            let status = *self
+                                .dir_status
+                                .get(&child_rel)
+                                .unwrap_or(&Status::Different);
+                            if status != Status::Same {
+                                all_same = false;
+                            }
+                            count_stat(&mut delta, status);
+                        }
+                        (Some(a), Some(b)) if !a.is_dir && !b.is_dir => {
+                            // Content is unknown here: equal size is provisionally same.
+                            let same = a.size == b.size;
+                            if same {
+                                count_stat(&mut delta, Status::Same);
+                                if let (Some(x), Some(y)) = (a.mtime, b.mtime) {
+                                    if (x - y).abs() > MINOR_TOLERANCE_MS {
+                                        delta.minor += 1;
+                                    }
+                                }
+                            } else {
+                                all_same = false;
+                                count_stat(&mut delta, Status::Different);
+                            }
+                        }
+                        (Some(_), Some(_)) => {
+                            all_same = false;
+                            count_stat(&mut delta, Status::Different);
+                        }
+                        (Some(_), None) => {
+                            all_same = false;
+                            count_stat(&mut delta, Status::LeftOnly);
+                        }
+                        (None, Some(_)) => {
+                            all_same = false;
+                            count_stat(&mut delta, Status::RightOnly);
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+
+            self.stats.same += delta.same;
+            self.stats.different += delta.different;
+            self.stats.left_only += delta.left_only;
+            self.stats.right_only += delta.right_only;
+            self.stats.minor += delta.minor;
+            self.dir_status.insert(
+                rel,
+                if all_same { Status::Same } else { Status::Different },
+            );
+        }
+    }
+
+    pub fn stats(&self) -> DirStats {
+        self.stats
+    }
+
+    pub fn content_read(&self) -> usize {
+        self.content_read
+    }
+
+    /// Compare one directory, returning `offset..offset+limit` rows of it.
+    pub fn children(&mut self, rel: &str, offset: usize, limit: usize) -> Result<DirPage, String> {
+        if !rel.is_empty()
+            && (rel.split('/').any(|part| part == ".git" || part.is_empty())
+                || rel.starts_with('/'))
+        {
+            return Err("该路径不对".to_string());
+        }
+        if !self.left_dirs.contains(rel) && !self.right_dirs.contains(rel) {
+            return Err(format!("没有这个目录：{rel}"));
+        }
+
+        let total = union_count(&self.left.get(rel), &self.right.get(rel));
+        let mut entries = Vec::new();
+        let mut deferred = 0usize;
+        let mut content_read = 0usize;
+        let mut flips = 0usize;
+        let mut budget = CONTENT_LIMIT_PER_PAGE;
+
+        {
+            let l = self.left.get(rel);
+            let r = self.right.get(rel);
+            let mut index = 0usize;
+            for (name, a, b) in union(&l, &r).into_iter() {
+                if index < offset {
+                    index += 1;
+                    continue;
+                }
+                if entries.len() >= limit {
+                    break;
+                }
+                index += 1;
+
+                let child_rel = join_rel(rel, name);
+                let child_count = self
+                    .left
+                    .get(&child_rel)
+                    .map(|v| v.len())
+                    .unwrap_or(0)
+                    .max(self.right.get(&child_rel).map(|v| v.len()).unwrap_or(0));
+                let is_dir = a.map(|v| v.is_dir).unwrap_or(false) || b.map(|v| v.is_dir).unwrap_or(false);
+
+                let mut status = Status::Different;
+                let mut kind_mismatch = false;
+                let mut minor = false;
+
+                match (a, b) {
+                    (Some(a), Some(b)) if a.is_dir && b.is_dir => {
+                        status = *self
+                            .dir_status
+                            .get(&child_rel)
+                            .unwrap_or(&Status::Different);
+                    }
+                    (Some(a), Some(b)) if !a.is_dir && !b.is_dir => {
+                        let same_size = a.size == b.size;
+                        status = if same_size { Status::Same } else { Status::Different };
+                        if same_size && self.opts.content_check {
+                            if budget == 0 {
+                                deferred += 1;
+                            } else {
+                                budget -= 1;
+                                content_read += 1;
+                                let same = same_bytes(
+                                    &self.left_root.join(&child_rel),
+                                    &self.right_root.join(&child_rel),
+                                    &self.cancel,
+                                )
+                                .unwrap_or(false);
+                                if same {
+                                    if let (Some(x), Some(y)) = (a.mtime, b.mtime) {
+                                        if (x - y).abs() > MINOR_TOLERANCE_MS {
+                                            minor = true;
+                                        }
+                                    }
+                                } else {
+                                    status = Status::Different;
+                                    flips += 1;
+                                }
+                            }
+                        }
+                    }
+                    (Some(_), Some(_)) => {
+                        kind_mismatch = true;
+                        status = Status::Different;
+                    }
+                    (Some(_), None) => status = Status::LeftOnly,
+                    (None, Some(_)) => status = Status::RightOnly,
+                    (None, None) => {}
+                }
+
+                let collapsed = if is_dir {
+                    (*self.left_subtree.get(&child_rel).unwrap_or(&0))
+                        .max(*self.right_subtree.get(&child_rel).unwrap_or(&0))
+                } else {
+                    0
+                };
+
+                entries.push(DirNode {
+                    rel: child_rel,
+                    name: name.to_string(),
+                    depth: depth_of(rel) + 1,
+                    is_dir,
+                    status,
+                    left_size: a.map(|v| v.size),
+                    right_size: b.map(|v| v.size),
+                    left_mtime: a.and_then(|v| v.mtime),
+                    right_mtime: b.and_then(|v| v.mtime),
+                    children: child_count,
+                    collapsed,
+                    kind_mismatch,
+                    minor,
+                    provisional: is_dir,
+                });
+            }
+        }
+
+        self.content_read += content_read;
+        if flips > 0 {
+            self.stats.same = self.stats.same.saturating_sub(flips);
+            self.stats.different += flips;
+            // The folder row in the parent page was rendered from size alone;
+            // now that a child is known different, correct it for the next read.
+            self.dir_status.insert(rel.to_string(), Status::Different);
+        }
+
+        Ok(DirPage {
+            entries,
+            offset,
+            total,
+            deferred,
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+}
+
+fn count_stat(stats: &mut DirStats, status: Status) {
+    match status {
+        Status::Same => stats.same += 1,
+        Status::Different => stats.different += 1,
+        Status::LeftOnly => stats.left_only += 1,
+        Status::RightOnly => stats.right_only += 1,
+    }
+}
+
+/// Merge two name-sorted child lists into one, keeping both sides' metadata.
+fn union<'a>(
+    left: &'a Option<&Vec<Child>>,
+    right: &'a Option<&Vec<Child>>,
+) -> Vec<(&'a str, Option<&'a Child>, Option<&'a Child>)> {
+    let mut out = Vec::new();
+    let l: &[Child] = left.as_ref().map(|v| v.as_slice()).unwrap_or(&[]);
+    let r: &[Child] = right.as_ref().map(|v| v.as_slice()).unwrap_or(&[]);
+    let (mut i, mut j) = (0, 0);
+    while i < l.len() || j < r.len() {
+        match (l.get(i), r.get(j)) {
+            (Some(a), Some(b)) => match a.name.cmp(&b.name) {
+                std::cmp::Ordering::Less => {
+                    out.push((a.name.as_str(), Some(a), None));
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    out.push((b.name.as_str(), None, Some(b)));
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    out.push((a.name.as_str(), Some(a), Some(b)));
+                    i += 1;
+                    j += 1;
+                }
+            },
+            (Some(a), None) => {
+                out.push((a.name.as_str(), Some(a), None));
+                i += 1;
+            }
+            (None, Some(b)) => {
+                out.push((b.name.as_str(), None, Some(b)));
+                j += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+fn union_count(left: &Option<&Vec<Child>>, right: &Option<&Vec<Child>>) -> usize {
+    // Count the actual union; a cheap upper bound would break paging.
+    let mut count = 0usize;
+    let (mut i, mut j) = (0usize, 0usize);
+    let lv: &[Child] = left.as_ref().map(|v| v.as_slice()).unwrap_or(&[]);
+    let rv: &[Child] = right.as_ref().map(|v| v.as_slice()).unwrap_or(&[]);
+    while i < lv.len() || j < rv.len() {
+        match (lv.get(i), rv.get(j)) {
+            (Some(a), Some(b)) => match a.name.cmp(&b.name) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                }
+            },
+            (Some(_), None) => i += 1,
+            (None, Some(_)) => j += 1,
+            (None, None) => break,
+        }
+        count += 1;
+    }
+    count
+}
+
+fn same_bytes(left: &Path, right: &Path, cancel: &AtomicBool) -> io::Result<bool> {
+    let mut a = fs::File::open(left)?;
+    let mut b = fs::File::open(right)?;
+    let mut buf_a = vec![0u8; CHUNK];
+    let mut buf_b = vec![0u8; CHUNK];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "比较已取消"));
+        }
+        let na = read_chunk(&mut a, &mut buf_a)?;
+        let nb = read_chunk(&mut b, &mut buf_b)?;
+        if na != nb || buf_a[..na] != buf_b[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_chunk(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(filled)
+}
+
+pub const DEFAULT_LIMIT: usize = 500_000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn union_count_merges_names() {
+        let left = vec![
+            Child {
+                name: "a".into(),
+                is_dir: false,
+                size: 1,
+                mtime: None,
+            },
+            Child {
+                name: "c".into(),
+                is_dir: false,
+                size: 1,
+                mtime: None,
+            },
+        ];
+        let right = vec![Child {
+            name: "b".into(),
+            is_dir: false,
+            size: 1,
+            mtime: None,
+        }];
+        let l = Some(&left);
+        let r = Some(&right);
+        assert_eq!(union_count(&Some(&left), &Some(&right)), 3);
+        assert_eq!(union(&l, &r).len(), 3);
+    }
+}

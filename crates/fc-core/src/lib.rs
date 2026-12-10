@@ -13,6 +13,7 @@ pub mod archive;
 pub mod binary;
 pub mod detect;
 pub mod diff;
+pub mod dircmp;
 pub mod dirdiff;
 pub mod error;
 pub mod hexdiff;
@@ -32,6 +33,7 @@ use serde::Serialize;
 
 pub use binary::BinarySummary;
 pub use diff::{DiffOptions, Hunk, Stats, Tag, WsPolicy};
+pub use dircmp::{DirNode, DirPage, DirProgress, DirSession};
 pub use dirdiff::{compare_dirs, DirEntry, DirOptions, DirReport, DirStats, Status as DirStatus};
 pub use error::{Error, Result};
 pub use hexdiff::{DiffRuns, HexCell, HexRow, HexSummary};

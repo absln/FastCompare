@@ -1,0 +1,268 @@
+use std::fs;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fc_core::dircmp::{self, DirPage, DEFAULT_LIMIT};
+use fc_core::dirdiff::{DirOptions, Status};
+
+fn open(left: &std::path::Path, right: &std::path::Path, opts: DirOptions) -> fc_core::DirSession {
+    let cancel = Arc::new(AtomicBool::new(false));
+    dircmp::open(left, right, opts, DEFAULT_LIMIT, cancel, &mut |_| {}).expect("open should work")
+}
+
+fn root(session: &mut fc_core::DirSession) -> DirPage {
+    session.children("", 0, 1000).expect("root should list")
+}
+
+fn by_name<'a>(page: &'a DirPage, name: &str) -> &'a fc_core::DirNode {
+    page.entries
+        .iter()
+        .find(|e| e.name == name)
+        .unwrap_or_else(|| panic!("missing {name}"))
+}
+
+fn pair() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    fs::create_dir_all(left.join("sub")).unwrap();
+    fs::create_dir_all(right.join("sub")).unwrap();
+    fs::create_dir_all(left.join("same_dir")).unwrap();
+    fs::create_dir_all(right.join("same_dir")).unwrap();
+    fs::create_dir_all(left.join("empty")).unwrap();
+    fs::create_dir_all(right.join("empty")).unwrap();
+    fs::create_dir_all(left.join("gone/deep")).unwrap();
+
+    fs::write(left.join("same.txt"), b"same\n").unwrap();
+    fs::write(right.join("same.txt"), b"same\n").unwrap();
+    fs::write(left.join("size.txt"), b"longer\n").unwrap();
+    fs::write(right.join("size.txt"), b"x\n").unwrap();
+    fs::write(left.join("only_left.txt"), b"left\n").unwrap();
+    fs::write(right.join("only_right.txt"), b"right\n").unwrap();
+    fs::write(left.join("same_dir/a.txt"), b"a\n").unwrap();
+    fs::write(right.join("same_dir/a.txt"), b"a\n").unwrap();
+    fs::write(left.join("sub/one.txt"), b"one\n").unwrap();
+    fs::write(right.join("sub/one.txt"), b"one\n").unwrap();
+    fs::write(left.join("sub/only.txt"), b"only\n").unwrap();
+    fs::write(left.join("gone/deep/a.txt"), b"a\n").unwrap();
+    fs::write(left.join("gone/deep/b.txt"), b"b\n").unwrap();
+
+    (dir, left, right)
+}
+
+#[test]
+fn root_states_come_from_size_and_kind() {
+    let (_guard, left, right) = pair();
+    let mut s = open(&left, &right, DirOptions::plain());
+    let page = root(&mut s);
+
+    assert_eq!(by_name(&page, "same.txt").status, Status::Same);
+    assert_eq!(by_name(&page, "size.txt").status, Status::Different);
+    assert_eq!(by_name(&page, "only_left.txt").status, Status::LeftOnly);
+    assert_eq!(by_name(&page, "only_right.txt").status, Status::RightOnly);
+    assert_eq!(by_name(&page, "same_dir").status, Status::Same);
+    assert_eq!(by_name(&page, "empty").status, Status::Same);
+    assert_eq!(by_name(&page, "gone").status, Status::LeftOnly);
+    assert_eq!(by_name(&page, "gone").children, 1);
+    assert_eq!(by_name(&page, "gone").collapsed, 3);
+    assert!(page.total >= 8);
+}
+
+#[test]
+fn nested_rows_only_appear_when_asked_for() {
+    let (_guard, left, right) = pair();
+    let mut s = open(&left, &right, DirOptions::plain());
+    let page = root(&mut s);
+    assert!(!page.entries.iter().any(|e| e.rel == "sub/one.txt"));
+
+    let sub = s.children("sub", 0, 100).expect("sub should list");
+    assert_eq!(sub.total, 2);
+    assert_eq!(by_name(&sub, "one.txt").status, Status::Same);
+    assert_eq!(by_name(&sub, "only.txt").status, Status::LeftOnly);
+    assert_eq!(by_name(&sub, "one.txt").depth, 2);
+}
+
+#[test]
+fn same_size_but_different_bytes_is_only_caught_with_content_check() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let left = temp.path().join("l");
+    let right = temp.path().join("r");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    fs::write(left.join("a.bin"), b"abcd").unwrap();
+    fs::write(right.join("a.bin"), b"abce").unwrap();
+
+    let with = open(&left, &right, DirOptions::plain());
+    let mut with = with;
+    let page = root(&mut with);
+    assert_eq!(by_name(&page, "a.bin").status, Status::Different);
+
+    let mut none = open(
+        &left,
+        &right,
+        DirOptions {
+            ignore_git: true,
+            content_check: false,
+        },
+    );
+    let page = root(&mut none);
+    assert_eq!(by_name(&page, "a.bin").status, Status::Same);
+}
+
+#[test]
+fn picking_offset_and_limit_pages_the_directory() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let left = temp.path().join("l");
+    let right = temp.path().join("r");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    for (i, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+        fs::write(left.join(format!("{name}.txt")), format!("{i}")).unwrap();
+        fs::write(right.join(format!("{name}.txt")), format!("{i}")).unwrap();
+    }
+    let mut s = open(&left, &right, DirOptions::plain());
+    let page = s.children("", 2, 2).unwrap();
+    assert_eq!(page.total, 5);
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.entries[0].name, "c.txt");
+    assert_eq!(page.entries[1].name, "d.txt");
+    assert_eq!(page.offset, 2);
+}
+
+#[test]
+fn empty_folder_lists_as_an_empty_page() {
+    let (_guard, left, right) = pair();
+    let mut s = open(&left, &right, DirOptions::plain());
+    let page = s.children("empty", 0, 10).unwrap();
+    assert_eq!(page.total, 0);
+    assert!(page.entries.is_empty());
+}
+
+#[test]
+fn minor_marks_same_bytes_with_a_different_timestamp() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let left = temp.path().join("l");
+    let right = temp.path().join("r");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    fs::write(left.join("a.txt"), b"hello").unwrap();
+    fs::write(right.join("a.txt"), b"hello").unwrap();
+    let stamp = |path: &std::path::Path, secs: u64| {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        let times = fs::FileTimes::new()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .set_accessed(SystemTime::now());
+        file.set_times(times).unwrap();
+    };
+    stamp(&left.join("a.txt"), 1_700_000_000);
+    stamp(&right.join("a.txt"), 1_700_000_010);
+
+    let mut s = open(&left, &right, DirOptions::plain());
+    let page = root(&mut s);
+    let entry = by_name(&page, "a.txt");
+    assert_eq!(entry.status, Status::Same);
+    assert!(entry.minor);
+    assert_eq!(s.stats().minor, 1);
+}
+
+#[test]
+fn git_folder_is_skipped_by_default() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let left = temp.path().join("l");
+    let right = temp.path().join("r");
+    fs::create_dir_all(left.join(".git")).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    fs::write(left.join(".git/config"), b"x").unwrap();
+
+    let mut s = open(&left, &right, DirOptions::plain());
+    let page = root(&mut s);
+    assert!(!page.entries.iter().any(|e| e.name == ".git"));
+}
+
+#[test]
+fn a_cancelled_scan_stops_before_listing() {
+    let (_guard, left, right) = pair();
+    let cancel = Arc::new(AtomicBool::new(true));
+    let err = dircmp::open(&left, &right, DirOptions::plain(), DEFAULT_LIMIT, cancel, &mut |_| {})
+        .err()
+        .expect("cancelled scan must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+}
+
+#[test]
+fn folders_with_a_different_child_are_different() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let left = temp.path().join("l");
+    let right = temp.path().join("r");
+    fs::create_dir_all(left.join("d")).unwrap();
+    fs::create_dir_all(right.join("d")).unwrap();
+    fs::write(left.join("d/a.txt"), b"one").unwrap();
+    fs::write(right.join("d/a.txt"), b"two-longer").unwrap();
+
+    let mut s = open(&left, &right, DirOptions::plain());
+    assert_eq!(by_name(&root(&mut s), "d").status, Status::Different);
+}
+
+/// Not part of the normal run: point `FCMP_BIG_TREE` at a folder holding
+/// `left/` and `right/` and ask for it explicitly.
+#[test]
+#[ignore]
+fn perf_scan_and_pages() {
+    use std::time::Instant;
+    let root = std::env::var("FCMP_BIG_TREE").expect("set FCMP_BIG_TREE to a folder with left/ and right/");
+    let left = std::path::Path::new(&root).join("left");
+    let right = std::path::Path::new(&root).join("right");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let started = Instant::now();
+    let mut s = fc_core::dircmp::open(
+        &left,
+        &right,
+        DirOptions::plain(),
+        DEFAULT_LIMIT,
+        cancel,
+        &mut |_| {},
+    )
+    .expect("open");
+    println!(
+        "scan {} ms, {} / {} entries, truncated {}",
+        started.elapsed().as_millis(),
+        s.left_total,
+        s.right_total,
+        s.truncated
+    );
+    let page = s.children("", 0, 200).expect("root page");
+    println!("root page {} entries, total {}", page.entries.len(), page.total);
+    let first_dir = page.entries.iter().find(|e| e.is_dir).expect("a folder").name.clone();
+    let sub_started = Instant::now();
+    let sub = s.children(&first_dir, 0, 1000).expect("sub page");
+    println!(
+        "one folder {} entries in {} ms (content read {} files)",
+        sub.total,
+        sub_started.elapsed().as_millis(),
+        s.content_read()
+    );
+    assert_eq!(sub.total, 1000);
+
+    // The window defaults to size + mtime; content is a separate action.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut quick = fc_core::dircmp::open(
+        &left,
+        &right,
+        DirOptions {
+            ignore_git: true,
+            content_check: false,
+        },
+        DEFAULT_LIMIT,
+        cancel,
+        &mut |_| {},
+    )
+    .expect("open quick");
+    let quick_started = Instant::now();
+    let sub = quick.children(&first_dir, 0, 1000).expect("sub page quick");
+    println!(
+        "one folder without content {} entries in {} ms",
+        sub.total,
+        quick_started.elapsed().as_millis()
+    );
+}
