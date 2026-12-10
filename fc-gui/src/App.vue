@@ -254,33 +254,6 @@ type ViewKey =
   | "structure"
   | "minor";
 
-const VIEW_MENU: { key: ViewKey; label: string }[] = [
-  { key: "all", label: "全部（默认）" },
-  { key: "diff", label: "仅差异" },
-  { key: "orphan", label: "仅独有" },
-  { key: "left_orphan", label: "仅左边独有" },
-  { key: "right_orphan", label: "仅右边独有" },
-  { key: "left_newer", label: "左边最新" },
-  { key: "right_newer", label: "右边最新" },
-  { key: "same", label: "仅相同" },
-];
-
-const VIEW_LABEL: Record<ViewKey, string> = {
-  all: "全部",
-  diff: "仅差异",
-  diff_no_orphan: "仅差异",
-  orphan: "孤立项",
-  left_newer: "左边最新",
-  right_newer: "右边最新",
-  left_newer_orphan: "左边最新 + 仅左边独有",
-  right_newer_orphan: "右边最新 + 仅右边独有",
-  left_orphan: "仅左边独有",
-  right_orphan: "仅右边独有",
-  same: "相同",
-  structure: "仅结构",
-  minor: "次要差异",
-};
-
 const ROW_H = 20;
 const DIR_ROW_H = 22;
 const DIR_PAGE = 500;
@@ -381,13 +354,10 @@ function applyRecord(record: SessionRecord) {
     switchMode(inferMode(record.left, record.right));
     modePinned.value = false;
   }
-  // Old sessions may carry a view that no longer exists in the dropdown.
+  // Directories are always shown as the full structure; text tabs keep their
+  // line-level view.
   const wanted = record.view as ViewKey;
-  view.value = VIEW_MENU.some((item) => item.key === wanted)
-    ? wanted
-    : mode.value === "dir"
-      ? "all"
-      : "diff";
+  view.value = mode.value === "dir" ? "all" : wanted === "all" ? "all" : "diff";
 }
 
 function ensureTab(): TabState {
@@ -1200,13 +1170,6 @@ async function compare() {
         dirScrollTop.value = 0;
         dirViewportH.value = dirScrollEl.value.clientHeight;
       }
-      // A tree whose roots are all identical would render an empty grid in
-      // "diff"; show the folders once instead so the tab never looks stuck.
-      if (!dirVisible.value.length && dirRawRows.value.length && view.value === "diff") {
-        view.value = "all";
-        opNote.value = "首层没有差异，已切到「全部」";
-        await nextTick();
-      }
       // Land on the first row that differs (a file, so Peek has something to
       // show), the way a person scans. Only the loaded page can be searched.
       const first =
@@ -1513,19 +1476,6 @@ async function jumpHexFirst() {
   const row = hexSummary.value?.first_diff_row;
   if (row === null || row === undefined) return;
   await hexGoTo(row);
-}
-
-function setView(next: ViewKey) {
-  view.value = next;
-  selected.value = null;
-  if (dirScrollEl.value) {
-    dirScrollEl.value.scrollTop = 0;
-    dirScrollTop.value = 0;
-  }
-}
-
-function onViewPick(event: Event) {
-  setView((event.target as HTMLSelectElement).value as ViewKey);
 }
 
 /** Expand every loaded folder, pulling one page per folder, up to a budget. */
@@ -2069,18 +2019,12 @@ onMounted(async () => {
     <header class="topbar">
       <span class="brand">fcmp</span>
 
-      <label v-if="activeId !== 'home'" class="cmpbox" title="比较器：默认按扩展名自动选择，可手动覆盖本标签">
+      <label v-if="activeId !== 'home' && mode !== 'dir'" class="cmpbox" title="比较器：默认按扩展名自动选择，可手动覆盖本标签">
         <span class="cmpk">比较器</span>
         <select :value="comparatorChoice" @change="handleComparator">
           <option v-for="item in COMPARATOR_MENU" :key="item.key" :value="item.key">{{ item.label }}</option>
         </select>
       </label>
-      <label v-if="mode === 'dir'" class="viewbox" title="目录显示范围">
-        <select :value="view" @change="onViewPick">
-          <option v-for="item in VIEW_MENU" :key="item.key" :value="item.key">{{ item.label }}</option>
-        </select>
-      </label>
-
       <div class="grow"></div>
 
       <button
@@ -2137,7 +2081,7 @@ onMounted(async () => {
       </button>
       <button class="tab newtab" title="新建比较" @click="activateHome">＋</button>
       <span class="grow"></span>
-      <span class="tabhint">{{ activeId === 'home' ? '每个标签是一次独立的比较' : comparatorLabel(comparatorChoice) }}</span>
+      <span v-if="mode !== 'dir'" class="tabhint">{{ activeId === 'home' ? '每个标签是一次独立的比较' : comparatorLabel(comparatorChoice) }}</span>
     </nav>
 
     <div v-if="queueHint.length" class="queuebar">
@@ -2589,7 +2533,7 @@ onMounted(async () => {
         </div>
         <div v-else-if="!dirVisible.length" class="placeholder">
           <p>
-            <b>{{ VIEW_LABEL[view] }}</b> 视图下没有可显示的行<template v-if="dirRawRows.length">
+            <b>当前过滤</b>下没有可显示的行<template v-if="dirRawRows.length">
               ：已加载的 {{ dirRawRows.length }} 行都被过滤了</template
             >。
           </p>
@@ -2677,7 +2621,7 @@ onMounted(async () => {
         <span class="grow">
           <template v-if="opNote">{{ opNote }}</template>
           <template v-else-if="dirInfo">
-            首层 {{ dirInfo.elapsed_ms }} ms · {{ VIEW_LABEL[view] }} · 已加载 {{ dirRawRows.length }} 行
+            首层 {{ dirInfo.elapsed_ms }} ms · 已加载 {{ dirRawRows.length }} 行
             <template v-if="hiddenCount > 0">（{{ hiddenCount }} 行被过滤）</template>
             <template v-if="dirInfo.truncated"> · 条目过多，已截断</template>
           </template>

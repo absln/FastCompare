@@ -212,23 +212,6 @@ body {
   padding: 0 2px;
 }
 
-.viewbox {
-  display: flex;
-  align-items: center;
-  flex: none;
-}
-
-.viewbox select {
-  height: 24px;
-  border: 1px solid var(--grid);
-  border-radius: 4px;
-  background: var(--bg);
-  color: var(--fg);
-  font: inherit;
-  padding: 0 4px;
-  cursor: pointer;
-}
-
 .iconbtn {
   border: 1px solid transparent;
   background: transparent;
