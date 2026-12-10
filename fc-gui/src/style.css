@@ -506,6 +506,11 @@ body {
   background: var(--sel);
 }
 
+/* The row that drives preview / keyboard navigation inside a multi-selection. */
+.drow.focus {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
 /* The row picked with Space as the left side of a Compare to pair. */
 .drow.anchor {
   box-shadow: inset 3px 0 0 var(--accent);
