@@ -8,13 +8,37 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
-use std::path::Path;
+use std::io::{BufReader, Cursor, Read, Write};
+use std::path::{Path, PathBuf};
 
 use tempfile::{NamedTempFile, TempDir};
 use zip::{ZipArchive, ZipWriter};
 
 use crate::dirdiff::{LocalSource, ManifestEntry, Source};
+
+/// Archive containers fcmp can rewrite. Office files are zip containers too,
+/// but they are never routed here: their extensions are not tree archives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    Zip,
+    Rar,
+    SevenZ,
+}
+
+/// Detect the writer for a tree archive by extension.
+pub fn archive_format(path: &Path) -> Option<ArchiveFormat> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "zip" | "jar" | "war" | "apk" => Some(ArchiveFormat::Zip),
+        "rar" => Some(ArchiveFormat::Rar),
+        "7z" => Some(ArchiveFormat::SevenZ),
+        _ => None,
+    }
+}
 
 /// A tree that had to be unpacked before it could be compared.
 ///
@@ -63,10 +87,7 @@ impl Source for ExtractedSource {
 pub fn open_sevenz(path: &Path) -> std::io::Result<Box<dyn Source>> {
     let temp = tempfile::Builder::new().prefix("fcmp-7z-").tempdir()?;
     sevenz_rust::decompress_file(path, temp.path()).map_err(|err| {
-        archive_error(
-            path,
-            format!("7z 解包失败（可能已加密或文件损坏）：{err}"),
-        )
+        archive_error(path, format!("7z 解包失败（可能已加密或文件损坏）：{err}"))
     })?;
     Ok(Box::new(ExtractedSource::new(path, temp)))
 }
@@ -85,10 +106,7 @@ pub fn open_rar(path: &Path) -> std::io::Result<Box<dyn Source>> {
         .filter_map(|(index, entry)| {
             // `sanitized_path` rejects `..`, absolute paths, drive letters and
             // device names, so nothing can escape the temp directory.
-            entry
-                .sanitized_path()
-                .ok()
-                .map(|rel| (index, rel))
+            entry.sanitized_path().ok().map(|rel| (index, rel))
         })
         .collect();
 
@@ -111,7 +129,10 @@ fn archive_error(path: &Path, message: String) -> std::io::Error {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string());
-    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{name}：{message}"))
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("{name}：{message}"),
+    )
 }
 
 pub struct ZipSource {
@@ -272,14 +293,39 @@ fn zip_io(path: &Path, err: std::io::Error) -> std::io::Error {
 /// (`bytes = None`). Everything else is copied through, so a docx kept beside
 /// other members of the archive never loses its siblings.
 ///
+/// Replace one member (or remove it when `bytes` is `None`) in any writable
+/// archive container. Callers that need rollback snapshot the file first.
+pub fn update_archive_entry(path: &Path, rel: &str, bytes: Option<&[u8]>) -> std::io::Result<()> {
+    let writes = bytes
+        .map(|data| vec![(rel.to_string(), data.to_vec())])
+        .unwrap_or_default();
+    update_archive_entries(path, &writes, &[rel.to_string()])
+}
+
+/// Rewrite one archive with a batch of members added/replaced and another set
+/// of members (or whole subtrees) removed. Zip keeps its random-access
+/// rewrite; RAR and 7z are rebuilt from their decoded members because neither
+/// format can drop bytes from the middle in place.
+pub fn update_archive_entries(
+    path: &Path,
+    writes: &[(String, Vec<u8>)],
+    remove: &[String],
+) -> std::io::Result<()> {
+    match archive_format(path) {
+        Some(ArchiveFormat::Zip) => update_zip_entries(path, writes, remove),
+        Some(ArchiveFormat::Rar) => update_rar_entries(path, writes, remove),
+        Some(ArchiveFormat::SevenZ) => update_sevenz_entries(path, writes, remove),
+        None => Err(archive_error(
+            path,
+            "只支持写入 zip / rar / 7z 归档".to_string(),
+        )),
+    }
+}
+
 /// A zip cannot be updated in place without truncating it first, so the new
 /// container is built in a sibling temp file and only then swapped in. Callers
 /// that need rollback should snapshot the archive file before calling.
-pub fn update_zip_entry(
-    path: &Path,
-    rel: &str,
-    bytes: Option<&[u8]>,
-) -> std::io::Result<()> {
+pub fn update_zip_entry(path: &Path, rel: &str, bytes: Option<&[u8]>) -> std::io::Result<()> {
     match bytes {
         Some(data) => update_zip_entries(
             path,
@@ -311,7 +357,10 @@ pub fn update_zip_entries(
             if is_removed(&name, remove) {
                 continue;
             }
-            if writes.iter().any(|(rel, _)| normalized(rel) == normalized(&name)) {
+            if writes
+                .iter()
+                .any(|(rel, _)| normalized(rel) == normalized(&name))
+            {
                 // The new copy is appended after the loop.
                 continue;
             }
@@ -347,6 +396,177 @@ fn is_removed(name: &str, remove: &[String]) -> bool {
         let rel = normalized(rel);
         normalized(name) == rel || normalized(name).starts_with(&format!("{rel}/"))
     })
+}
+
+fn sibling_temp(path: &Path) -> std::io::Result<tempfile::TempPath> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let temp = NamedTempFile::new_in(parent).map_err(|err| zip_io(parent, err))?;
+    Ok(temp.into_temp_path())
+}
+
+fn persist_temp(temp: tempfile::TempPath, path: &Path) -> std::io::Result<()> {
+    let temp_path = temp.to_path_buf();
+    let backup = sidecar_path(path, "bak")?;
+    // Windows will not rename over an existing file. Move the old archive
+    // aside first and put it back if the new container cannot take its place.
+    fs::rename(path, &backup)?;
+    match fs::rename(&temp_path, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::rename(&backup, path);
+            Err(err)
+        }
+    }
+}
+
+fn sidecar_path(path: &Path, tag: &str) -> std::io::Result<PathBuf> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("archive");
+    for attempt in 0..1000u32 {
+        let candidate = parent.join(format!(
+            ".{name}.fcmp-{tag}-{}-{attempt}",
+            std::process::id()
+        ));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(std::io::Error::other("无法创建临时归档文件名"))
+}
+
+/// Rebuild a RAR5 container from its decoded members. RAR has no in-place
+/// delete: the archive is recompressed into a sibling file and swapped in only
+/// after every member has been written successfully.
+fn update_rar_entries(
+    path: &Path,
+    writes: &[(String, Vec<u8>)],
+    remove: &[String],
+) -> std::io::Result<()> {
+    use rar_rs::{ArchiveReader, ArchiveWriter, CompressionLevel, EntryWriteOptions};
+
+    let mut reader = ArchiveReader::open(path)
+        .map_err(|err| archive_error(path, format!("RAR 解析失败（可能已加密）：{err}")))?;
+    let members: Vec<_> = reader
+        .entries()
+        .map(|reference| {
+            (
+                reference.id(),
+                reference.metadata().name().to_string(),
+                reference.metadata().is_dir(),
+            )
+        })
+        .collect();
+    let replacing = |name: &str| {
+        writes
+            .iter()
+            .any(|(rel, _)| normalized(rel) == normalized(name))
+    };
+
+    let temp = sibling_temp(path)?;
+    // Directory headers need a real directory for their metadata; one scratch
+    // directory is enough because the member name comes from the archive.
+    let dir_meta = tempfile::Builder::new().prefix("fcmp-rar-dir-").tempdir()?;
+    let mut writer = ArchiveWriter::create(&temp)
+        .map_err(|err| archive_error(path, format!("RAR 写入失败：{err}")))?;
+
+    for (id, name, is_dir) in members {
+        if is_removed(&name, remove) || replacing(&name) {
+            continue;
+        }
+        if is_dir {
+            writer
+                .add_directory(dir_meta.path(), normalized(&name))
+                .map_err(|err| archive_error(path, format!("RAR 写入失败：{err}")))?;
+        } else {
+            let data = reader
+                .read_entry(id)
+                .map_err(|err| archive_error(path, format!("RAR 读取 {name} 失败：{err}")))?;
+            writer
+                .add_bytes(
+                    &name,
+                    &data,
+                    EntryWriteOptions::new().compression_level(CompressionLevel::NORMAL),
+                )
+                .map_err(|err| archive_error(path, format!("RAR 写入 {name} 失败：{err}")))?;
+        }
+    }
+
+    for (rel, data) in writes {
+        writer
+            .add_bytes(
+                rel,
+                data,
+                EntryWriteOptions::new().compression_level(CompressionLevel::NORMAL),
+            )
+            .map_err(|err| archive_error(path, format!("RAR 写入 {rel} 失败：{err}")))?;
+    }
+    writer
+        .finish()
+        .map_err(|err| archive_error(path, format!("RAR 完成写入失败：{err}")))?;
+    persist_temp(temp, path)
+}
+
+/// Rebuild a 7z container from its decoded members, for the same reason RAR
+/// needs a rebuild: there is no way to remove a member in place.
+fn update_sevenz_entries(
+    path: &Path,
+    writes: &[(String, Vec<u8>)],
+    remove: &[String],
+) -> std::io::Result<()> {
+    use sevenz_rust::{Password, SevenZArchiveEntry, SevenZReader, SevenZWriter};
+
+    let temp = sibling_temp(path)?;
+    let mut writer = SevenZWriter::create(&temp)
+        .map_err(|err| archive_error(path, format!("7z 写入失败：{err}")))?;
+    let mut reader = SevenZReader::open(path, Password::empty())
+        .map_err(|err| archive_error(path, format!("7z 解析失败（可能已加密）：{err}")))?;
+    let replacing = |name: &str| {
+        writes
+            .iter()
+            .any(|(rel, _)| normalized(rel) == normalized(name))
+    };
+
+    reader
+        .for_each_entries(|entry, data| {
+            let name = entry.name().to_string();
+            if is_removed(&name, remove) || replacing(&name) || entry.is_anti_item {
+                return Ok(true);
+            }
+            let mut out = SevenZArchiveEntry::new();
+            out.name = name.clone();
+            out.has_stream = entry.has_stream;
+            out.is_directory = entry.is_directory;
+            out.has_last_modified_date = entry.has_last_modified_date;
+            out.last_modified_date = entry.last_modified_date;
+            if entry.is_directory {
+                writer.push_archive_entry::<Cursor<Vec<u8>>>(out, None)?;
+            } else {
+                let mut bytes = Vec::new();
+                data.read_to_end(&mut bytes)?;
+                writer.push_archive_entry(out, Some(Cursor::new(bytes)))?;
+            }
+            Ok(true)
+        })
+        .map_err(|err| archive_error(path, format!("7z 读取失败：{err}")))?;
+
+    for (rel, data) in writes {
+        let mut entry = SevenZArchiveEntry::new();
+        entry.name = rel.clone();
+        entry.has_stream = true;
+        writer
+            .push_archive_entry(entry, Some(Cursor::new(data.clone())))
+            .map_err(|err| archive_error(path, format!("7z 写入 {rel} 失败：{err}")))?;
+    }
+    writer
+        .finish()
+        .map_err(|err| archive_error(path, format!("7z 完成写入失败：{err}")))?;
+    persist_temp(temp, path)
 }
 
 fn entry_options<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> zip::write::SimpleFileOptions {

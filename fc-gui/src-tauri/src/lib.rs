@@ -372,11 +372,11 @@ fn save_text(
     text: String,
 ) -> Result<(), String> {
     if let Some((base, rel)) = archive_path_parts(&path) {
-        if !base.to_ascii_lowercase().ends_with(".zip") {
-            return Err("目前只支持写回 zip 容器；rar / 7z 仍为只读".to_string());
+        if fc_core::archive::archive_format(Path::new(base)).is_none() {
+            return Err("该容器不支持写回，只支持 zip / rar / 7z".to_string());
         }
         let snapshot = state.snapshot(Path::new(base), "保存归档内文件")?;
-        match fc_core::archive::update_zip_entry(Path::new(base), rel, Some(text.as_bytes())) {
+        match fc_core::archive::update_archive_entry(Path::new(base), rel, Some(text.as_bytes())) {
             Ok(()) => {
                 drop_archive_cache(&app);
                 state.commit(snapshot)
@@ -408,8 +408,8 @@ fn file_copy(
     to: String,
 ) -> Result<u64, String> {
     if let Some((to_base, to_rel)) = archive_path_parts(&to) {
-        if !to_base.to_ascii_lowercase().ends_with(".zip") {
-            return Err("目前只支持写回 zip 容器；rar / 7z 仍为只读".to_string());
+        if fc_core::archive::archive_format(Path::new(to_base)).is_none() {
+            return Err("该容器不支持写回，只支持 zip / rar / 7z".to_string());
         }
         if let Some((from_base, from_rel)) = archive_path_parts(&from) {
             if from_base == to_base && from_rel == to_rel {
@@ -422,7 +422,7 @@ fn file_copy(
             std::fs::read(Path::new(&from)).map_err(|err| format!("{from}: {err}"))?
         };
         let snapshot = state.snapshot(Path::new(to_base), "写入归档成员")?;
-        match fc_core::archive::update_zip_entry(Path::new(to_base), to_rel, Some(&bytes)) {
+        match fc_core::archive::update_archive_entry(Path::new(to_base), to_rel, Some(&bytes)) {
             Ok(()) => {
                 drop_archive_cache(&app);
                 state.commit(snapshot)?;
@@ -1082,47 +1082,6 @@ fn session_rename(
 ) -> Result<(), String> {
     store.rename(&id, name.as_deref())
 }
-fn parse_direction(raw: &str) -> Result<fc_core::Direction, String> {
-    fc_core::Direction::parse(raw).ok_or_else(|| "方向必须是 l2r 或 r2l".to_string())
-}
-
-#[tauri::command]
-fn sync_plan(left: String, right: String, direction: String) -> Result<fc_core::SyncPlan, String> {
-    let dir = parse_direction(&direction)?;
-    let report = compare_dir_trees(
-        Path::new(&left),
-        Path::new(&right),
-        &DirOptions::plain(),
-    )
-    .map_err(|err| err.to_string())?;
-    Ok(fc_core::sync::plan(&report, dir))
-}
-
-#[tauri::command]
-fn sync_apply(
-    left: String,
-    right: String,
-    direction: String,
-) -> Result<fc_core::SyncResult, String> {
-    let dir = parse_direction(&direction)?;
-    let report = compare_dir_trees(
-        Path::new(&left),
-        Path::new(&right),
-        &DirOptions::plain(),
-    )
-    .map_err(|err| err.to_string())?;
-    let plan = fc_core::sync::plan(&report, dir);
-    let (from, to) = match dir {
-        fc_core::Direction::LeftToRight => {
-            (Path::new(&left).to_path_buf(), Path::new(&right).to_path_buf())
-        }
-        fc_core::Direction::RightToLeft => {
-            (Path::new(&right).to_path_buf(), Path::new(&left).to_path_buf())
-        }
-    };
-    fc_core::sync::apply(&from, &to, &plan).map_err(|err| err.to_string())
-}
-
 /// One row, one path: used by the Del key and the copy / move buttons.
 #[tauri::command]
 fn row_delete(
@@ -1131,14 +1090,11 @@ fn row_delete(
     base: String,
     rel: String,
     recycle: bool,
-) -> Result<fc_core::SyncResult, String> {
+) -> Result<fc_core::OpResult, String> {
     if is_tree_archive(&base) {
-        if !is_zip_container(&base) {
-            return Err("目前只支持删除 zip 内成员；rar / 7z 仍为只读".to_string());
-        }
         let (count, dirs, bytes) = measure_tree(&base, &rel)?;
         let snapshot = state.snapshot(Path::new(&base), "删除归档成员")?;
-        match fc_core::archive::update_zip_entries(
+        match fc_core::archive::update_archive_entries(
             Path::new(&base),
             &[],
             std::slice::from_ref(&rel),
@@ -1146,7 +1102,7 @@ fn row_delete(
             Ok(()) => {
                 drop_archive_cache(&app);
                 state.commit(snapshot)?;
-                return Ok(fc_core::SyncResult {
+                return Ok(fc_core::OpResult {
                     copied_files: count,
                     created_dirs: dirs,
                     bytes,
@@ -1168,67 +1124,44 @@ fn row_delete(
 
 #[tauri::command]
 fn row_copy(
-    state: State<'_, undo::HistoryStore>,
     app: State<'_, AppState>,
     from: String,
     to: String,
     rel: String,
-) -> Result<fc_core::SyncResult, String> {
+) -> Result<fc_core::OpResult, String> {
     if is_tree_archive(&to) {
-        if !is_zip_container(&to) {
-            return Err("目前只支持写入 zip 容器；rar / 7z 仍为只读".to_string());
-        }
-        return copy_into_zip(&state, &app, &from, &to, &rel, false);
+        return copy_into_archive(&app, &from, &to, &rel, false);
     }
     if is_tree_archive(&from) {
-        return copy_out_of_archive(&state, &from, &to, &rel);
+        return copy_out_of_archive(&from, &to, &rel);
     }
     fc_core::ops::copy(Path::new(&from), Path::new(&to), &rel).map_err(|err| err.to_string())
 }
 
 #[tauri::command]
 fn row_move(
-    state: State<'_, undo::HistoryStore>,
     app: State<'_, AppState>,
     from: String,
     to: String,
     rel: String,
-) -> Result<fc_core::SyncResult, String> {
+) -> Result<fc_core::OpResult, String> {
     if is_tree_archive(&to) {
-        if !is_zip_container(&to) {
-            return Err("目前只支持写入 zip 容器；rar / 7z 仍为只读".to_string());
-        }
-        return copy_into_zip(&state, &app, &from, &to, &rel, true);
+        return copy_into_archive(&app, &from, &to, &rel, true);
     }
     if is_tree_archive(&from) {
-        if !is_zip_container(&from) {
-            return Err("目前只支持移出 zip 成员；rar / 7z 仍为只读".to_string());
-        }
-        let result = copy_out_of_archive(&state, &from, &to, &rel)?;
-        let snapshot = state.snapshot(Path::new(&from), "移出归档成员")?;
-        match fc_core::archive::update_zip_entries(
+        let result = copy_out_of_archive(&from, &to, &rel)?;
+        fc_core::archive::update_archive_entries(
             Path::new(&from),
             &[],
             std::slice::from_ref(&rel),
-        ) {
-            Ok(()) => {
-                drop_archive_cache(&app);
-                state.commit(snapshot)?;
-                Ok(result)
-            }
-            Err(err) => {
-                state.abort(snapshot);
-                Err(format!("{from}::{rel}: {err}"))
-            }
-        }
+        )
+        .map_err(|err| format!("{from}::{rel}: {err}"))?;
+        drop_archive_cache(&app);
+        Ok(result)
     } else {
         fc_core::ops::move_entry(Path::new(&from), Path::new(&to), &rel)
             .map_err(|err| err.to_string())
     }
-}
-
-fn is_zip_container(base: &str) -> bool {
-    base.to_ascii_lowercase().ends_with(".zip")
 }
 
 fn safe_rel(rel: &str) -> Result<(), String> {
@@ -1319,66 +1252,48 @@ fn measure_tree(base: &str, rel: &str) -> Result<(usize, usize, u64), String> {
     Ok((files, dirs, bytes))
 }
 
-fn copy_into_zip(
-    state: &undo::HistoryStore,
+fn copy_into_archive(
     app: &AppState,
     from: &str,
     to: &str,
     rel: &str,
     remove_source: bool,
-) -> Result<fc_core::SyncResult, String> {
-    if from == to && remove_source && rel.is_empty() {
+) -> Result<fc_core::OpResult, String> {
+    if from == to {
         return Err("源和目标相同".to_string());
     }
     let content = read_tree(from, rel)?;
-    let snapshot = state.snapshot(Path::new(to), "写入归档")?;
     // Copy replaces the destination row: stale members below a copied
     // directory must not survive as a merged tree.
     let remove = vec![rel.to_string()];
-    match fc_core::archive::update_zip_entries(Path::new(to), &content.files, &remove) {
-        Ok(()) => {
+    fc_core::archive::update_archive_entries(Path::new(to), &content.files, &remove)
+        .map_err(|err| format!("{to}: {err}"))?;
+    drop_archive_cache(app);
+    if from != to && remove_source {
+        // Across two containers the source goes only after the target has been
+        // committed. A failed source rewrite leaves both copies rather than
+        // losing data.
+        if is_tree_archive(from) {
+            fc_core::archive::update_archive_entries(Path::new(from), &[], &[rel.to_string()])
+                .map_err(|err| format!("{from}::{rel}: {err}"))?;
             drop_archive_cache(app);
-            state.commit(snapshot)?;
-            if from != to && remove_source {
-                // Across two containers the source goes only after the target
-                // has been committed.
-                if is_tree_archive(from) {
-                    if !is_zip_container(from) {
-                        return Err("源归档是 rar / 7z，无法移除成员".to_string());
-                    }
-                    let snap = state.snapshot(Path::new(from), "移动归档成员")?;
-                    if let Err(err) =
-                        fc_core::archive::update_zip_entries(Path::new(from), &[], &[rel.to_string()])
-                    {
-                        state.abort(snap);
-                        return Err(format!("{from}::{rel}: {err}"));
-                    }
-                    drop_archive_cache(app);
-                    state.commit(snap)?;
-                } else {
-                    fc_core::ops::delete(Path::new(from), rel).map_err(|err| err.to_string())?;
-                }
-            }
-            Ok(fc_core::SyncResult {
-                copied_files: content.files.len(),
-                created_dirs: content.dirs,
-                bytes: content.bytes,
-                errors: Vec::new(),
-            })
-        }
-        Err(err) => {
-            state.abort(snapshot);
-            Err(format!("{to}: {err}"))
+        } else {
+            fc_core::ops::delete(Path::new(from), rel).map_err(|err| err.to_string())?;
         }
     }
+    Ok(fc_core::OpResult {
+        copied_files: content.files.len(),
+        created_dirs: content.dirs,
+        bytes: content.bytes,
+        errors: Vec::new(),
+    })
 }
 
 fn copy_out_of_archive(
-    state: &undo::HistoryStore,
     from: &str,
     to: &str,
     rel: &str,
-) -> Result<fc_core::SyncResult, String> {
+) -> Result<fc_core::OpResult, String> {
     let content = read_tree(from, rel)?;
     let dest_root = Path::new(to);
     for (file_rel, bytes) in &content.files {
@@ -1388,14 +1303,9 @@ fn copy_out_of_archive(
             std::fs::create_dir_all(parent)
                 .map_err(|err| format!("{}: {err}", parent.display()))?;
         }
-        let snapshot = state.snapshot(&dest, "从归档复制")?;
-        if let Err(err) = std::fs::write(&dest, bytes) {
-            state.abort(snapshot);
-            return Err(format!("{}: {err}", dest.display()));
-        }
-        state.commit(snapshot)?;
+        std::fs::write(&dest, bytes).map_err(|err| format!("{}: {err}", dest.display()))?;
     }
-    Ok(fc_core::SyncResult {
+    Ok(fc_core::OpResult {
         copied_files: content.files.len(),
         created_dirs: content.dirs,
         bytes: content.bytes,
@@ -1831,8 +1741,6 @@ pub fn run() {
             dir_children,
             dir_cancel,
             peek,
-            sync_plan,
-            sync_apply,
             row_delete,
             row_copy,
             row_move,
@@ -2058,10 +1966,8 @@ mod queue_tests {
         let archive = dir.path().join("pack.zip");
         zip_with(&archive, &[]);
 
-        let store = undo::HistoryStore::load(dir.path().join("hist"));
         let app = AppState::default();
-        let result = copy_into_zip(
-            &store,
+        let result = copy_into_archive(
             &app,
             &left.display().to_string(),
             &archive.display().to_string(),

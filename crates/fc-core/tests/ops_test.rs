@@ -104,7 +104,10 @@ fn zip_subtree_can_be_replaced_in_one_pass() {
     let dir = tempfile::TempDir::new().unwrap();
     let archive = dir.path().join("pack.zip");
     let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-    for (name, body) in [("pkg/a.txt", b"a".as_slice()), ("pkg/old.txt", b"old".as_slice())] {
+    for (name, body) in [
+        ("pkg/a.txt", b"a".as_slice()),
+        ("pkg/old.txt", b"old".as_slice()),
+    ] {
         writer
             .start_file(name, zip::write::SimpleFileOptions::default())
             .unwrap();
@@ -120,27 +123,25 @@ fn zip_subtree_can_be_replaced_in_one_pass() {
     .unwrap();
 
     let mut reader = zip::ZipArchive::new(fs::File::open(&archive).unwrap()).unwrap();
-    assert!(reader.by_name("pkg/old.txt").is_err(), "stale member removed");
+    assert!(
+        reader.by_name("pkg/old.txt").is_err(),
+        "stale member removed"
+    );
     let mut a = String::new();
     std::io::Read::read_to_string(&mut reader.by_name("pkg/a.txt").unwrap(), &mut a).unwrap();
     assert_eq!(a, "new");
 }
 
 #[test]
-fn archives_refuse_writes() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let left = dir.path().join("left");
-    fs::create_dir_all(&left).unwrap();
-    fs::write(left.join("a.txt"), b"a\n").unwrap();
-    let archive = dir.path().join("x.zip");
-    fs::copy(&archive, &archive).ok();
-    let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-    writer
-        .start_file("a.txt", zip::write::SimpleFileOptions::default())
-        .unwrap();
-    std::io::Write::write_all(&mut writer, b"a\n").unwrap();
-    writer.finish().unwrap();
+fn archive_writer_detection_covers_zip_rar_and_7z() {
+    use fc_core::archive::{archive_format, ArchiveFormat};
+    use std::path::Path;
 
-    let err = copy(&left, &archive, "a.txt").unwrap_err();
-    assert!(err.to_string().contains("归档"));
+    assert_eq!(archive_format(Path::new("x.zip")), Some(ArchiveFormat::Zip));
+    assert_eq!(archive_format(Path::new("x.RAR")), Some(ArchiveFormat::Rar));
+    assert_eq!(
+        archive_format(Path::new("x.7z")),
+        Some(ArchiveFormat::SevenZ)
+    );
+    assert_eq!(archive_format(Path::new("x.docx")), None);
 }

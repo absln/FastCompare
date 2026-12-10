@@ -18,13 +18,12 @@ pub mod dirdiff;
 pub mod error;
 pub mod hexdiff;
 pub mod image_info;
-pub mod office;
 pub mod inline;
 pub mod merge;
+pub mod office;
 pub mod ops;
 pub mod preview;
 pub mod streamdiff;
-pub mod sync;
 pub mod textfile;
 
 use std::path::Path;
@@ -37,14 +36,13 @@ pub use dircmp::{DirNode, DirPage, DirProgress, DirSession};
 pub use dirdiff::{compare_dirs, DirEntry, DirOptions, DirReport, DirStats, Status as DirStatus};
 pub use error::{Error, Result};
 pub use hexdiff::{DiffRuns, HexCell, HexRow, HexSummary};
-pub use image_info::{ImageInfo, is_image};
+pub use image_info::{is_image, ImageInfo};
 pub use inline::{inline_segments, Segment};
 pub use merge::{merge, merge_files, render, MergeBlock, MergeKind, MergeResult};
-pub use office::{docx_lines, docx_text, xlsx_diff, CellDelta, CellKind, SheetDiff};
-pub use ops::{copy as copy_entry, delete as delete_entry, move_entry};
+pub use office::{docx_lines, docx_text, xlsx_diff, CellDelta, CellKind, MergeDelta, SheetDiff};
+pub use ops::{copy as copy_entry, delete as delete_entry, move_entry, OpResult};
 pub use preview::{preview, Preview};
 pub use streamdiff::{diff_scans, LineReader, Pair, Scan};
-pub use sync::{sync_paths, Direction, SyncAction, SyncPlan, SyncResult, SyncState};
 pub use textfile::{Eol, TextFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

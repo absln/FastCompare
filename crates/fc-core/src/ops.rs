@@ -1,13 +1,22 @@
 //! Single-row operations between two folders: delete, copy, move.
 //!
-//! These act on one path at a time (a file or a whole subtree) and only ever
-//! between real folders – an archive is a read-only view, so writing into it
-//! is refused instead of failing halfway through.
+//! These act on one path at a time (a file or a whole subtree). Archive
+//! members are handled by the GUI layer, which rebuilds the container.
 
 use std::fs;
 use std::path::Path;
 
-use crate::sync::{copy_file, copy_tree, SyncResult};
+use serde::Serialize;
+
+/// Counts shared by every row operation, whether it touched a folder or an
+/// archive member.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct OpResult {
+    pub copied_files: usize,
+    pub created_dirs: usize,
+    pub bytes: u64,
+    pub errors: Vec<String>,
+}
 
 fn require_dir(base: &Path, what: &str) -> std::io::Result<()> {
     if base.is_dir() {
@@ -15,7 +24,7 @@ fn require_dir(base: &Path, what: &str) -> std::io::Result<()> {
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
-        format!("{what} 不是真实目录（归档只读），无法修改"),
+        format!("{what} 不是真实目录，无法修改"),
     ))
 }
 
@@ -35,12 +44,12 @@ fn safe_rel(rel: &str) -> std::io::Result<()> {
 }
 
 /// Delete a file, or a whole directory subtree. Returns how many entries went.
-pub fn delete(base: &Path, rel: &str) -> std::io::Result<SyncResult> {
+pub fn delete(base: &Path, rel: &str) -> std::io::Result<OpResult> {
     safe_rel(rel)?;
     require_dir(base, "目标")?;
     let path = base.join(rel);
 
-    let mut result = SyncResult::default();
+    let mut result = OpResult::default();
     let meta = fs::symlink_metadata(&path)?;
     if meta.is_dir() {
         result.created_dirs += 1;
@@ -58,11 +67,11 @@ pub fn delete(base: &Path, rel: &str) -> std::io::Result<SyncResult> {
 ///
 /// The GUI defaults to this; permanent deletion stays available behind an
 /// unchecked box. Nothing is counted until the trash call succeeds.
-pub fn recycle(base: &Path, rel: &str) -> std::io::Result<SyncResult> {
+pub fn recycle(base: &Path, rel: &str) -> std::io::Result<OpResult> {
     safe_rel(rel)?;
     require_dir(base, "目标")?;
     let path = base.join(rel);
-    let mut result = SyncResult::default();
+    let mut result = OpResult::default();
     let meta = fs::symlink_metadata(&path)?;
     if meta.is_dir() {
         result.created_dirs += 1;
@@ -79,7 +88,7 @@ pub fn recycle(base: &Path, rel: &str) -> std::io::Result<SyncResult> {
 }
 
 /// Copy one entry (and its subtree) onto the other side, overwriting it.
-pub fn copy(from: &Path, to: &Path, rel: &str) -> std::io::Result<SyncResult> {
+pub fn copy(from: &Path, to: &Path, rel: &str) -> std::io::Result<OpResult> {
     safe_rel(rel)?;
     require_dir(from, "源")?;
     require_dir(to, "目标")?;
@@ -87,7 +96,7 @@ pub fn copy(from: &Path, to: &Path, rel: &str) -> std::io::Result<SyncResult> {
 
     let source = from.join(rel);
     let target = to.join(rel);
-    let mut result = SyncResult::default();
+    let mut result = OpResult::default();
     if fs::symlink_metadata(&source)?.is_dir() {
         copy_tree(&source, &target, &mut result)?;
     } else {
@@ -97,22 +106,64 @@ pub fn copy(from: &Path, to: &Path, rel: &str) -> std::io::Result<SyncResult> {
 }
 
 /// Copy first, delete second – a failed copy leaves the source untouched.
-pub fn move_entry(from: &Path, to: &Path, rel: &str) -> std::io::Result<SyncResult> {
+pub fn move_entry(from: &Path, to: &Path, rel: &str) -> std::io::Result<OpResult> {
     let moved = copy(from, to, rel)?;
     let removed = delete(from, rel)?;
-    Ok(SyncResult {
+    Ok(OpResult {
         copied_files: moved.copied_files,
         created_dirs: moved.created_dirs,
         bytes: moved.bytes,
-        errors: removed
-            .errors
-            .into_iter()
-            .chain(moved.errors)
-            .collect(),
+        errors: removed.errors.into_iter().chain(moved.errors).collect(),
     })
 }
 
-fn count_tree(path: &Path, result: &mut SyncResult) -> std::io::Result<()> {
+pub(crate) fn copy_tree(
+    source: &Path,
+    target: &Path,
+    result: &mut OpResult,
+) -> std::io::Result<()> {
+    if !target.exists() {
+        fs::create_dir_all(target)?;
+        result.created_dirs += 1;
+    }
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let child_target = target.join(&name);
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &child_target, result)?;
+        } else {
+            copy_file(&entry.path(), &child_target, result)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn copy_file(
+    source: &Path,
+    target: &Path,
+    result: &mut OpResult,
+) -> std::io::Result<()> {
+    if let Some(parent) = target.parent() {
+        if !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = fs::copy(source, target)?;
+    result.copied_files += 1;
+    result.bytes += bytes;
+
+    // Timestamps travel with the bytes: otherwise every copied file would
+    // immediately show up as a "minor difference" on the next comparison.
+    if let Ok(meta) = fs::metadata(source) {
+        if let Ok(mtime) = meta.modified() {
+            let _ = filetime::set_file_mtime(target, filetime::FileTime::from_system_time(mtime));
+        }
+    }
+    Ok(())
+}
+
+fn count_tree(path: &Path, result: &mut OpResult) -> std::io::Result<()> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {

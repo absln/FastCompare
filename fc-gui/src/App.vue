@@ -143,26 +143,6 @@ interface Preview {
   text: string;
 }
 
-interface SyncAction {
-  rel: string;
-  is_dir: boolean;
-  state: "create" | "overwrite" | "skip";
-  bytes: number;
-  subtree: number;
-  note: string;
-}
-
-interface SyncPlan {
-  actions: SyncAction[];
-  creates: number;
-  overwrites: number;
-  skipped: number;
-  dirs: number;
-  bytes: number;
-  from: string;
-  to: string;
-}
-
 interface OpResult {
   copied_files: number;
   created_dirs: number;
@@ -185,6 +165,8 @@ interface SheetDiff {
   different: number;
   left_only: number;
   right_only: number;
+  merge_same: number;
+  merge_different: number;
   truncated: boolean;
 }
 
@@ -734,7 +716,9 @@ const sheetScrollTop = ref(0);
 const sheetViewportH = ref(600);
 
 const imagePair = ref<ImagePair | null>(null);
-const imageDiffOn = ref(false);
+type ImageView = "side" | "overlay" | "diff";
+const imageView = ref<ImageView>("side");
+const imageOverlayOpacity = ref(60);
 const diffCanvas = ref<HTMLCanvasElement | null>(null);
 
 /** Three-way merge: base is the ancestor both sides started from. */
@@ -813,9 +797,6 @@ const emptyNote = computed(() => {
   return "此侧无此文件";
 });
 
-const planData = ref<SyncPlan | null>(null);
-const syncDir = ref<"l2r" | "r2l">("l2r");
-const syncBusy = ref(false);
 const opNote = ref("");
 
 const confirmBox = ref<{
@@ -1635,7 +1616,7 @@ async function compare() {
         right: rightPath.value,
       });
       stamps.value = { left: "", right: "" };
-      imageDiffOn.value = false;
+      imageView.value = "side";
       return;
     }
 
@@ -2361,41 +2342,6 @@ async function afterMutation(keepRel: string | null) {
   await loadPreview();
 }
 
-function requestSync(dir: "l2r" | "r2l") {
-  if (!bothPlainDirs.value) {
-    error.value = "同步需要两侧都是真实目录；归档是只读的";
-    return;
-  }
-  syncDir.value = dir;
-  void invoke<SyncPlan>("sync_plan", {
-    left: leftPath.value,
-    right: rightPath.value,
-    direction: dir,
-  })
-    .then((next) => (planData.value = next))
-    .catch((err) => (error.value = String(err)));
-}
-
-async function runSync() {
-  if (!planData.value) return;
-  syncBusy.value = true;
-  error.value = "";
-  try {
-    const result = await invoke<OpResult>("sync_apply", {
-      left: leftPath.value,
-      right: rightPath.value,
-      direction: syncDir.value,
-    });
-    planData.value = null;
-    reportOp("已同步", result);
-    await afterMutation(selected.value);
-  } catch (err) {
-    error.value = String(err);
-  } finally {
-    syncBusy.value = false;
-  }
-}
-
 function askDelete() {
   const picks = selectionPicks.value;
   if (!picks.length || confirmBox.value) return;
@@ -2655,7 +2601,7 @@ function fmtFullTime(ms: number | null): string {
   return date.toLocaleString("zh-CN", { hour12: false });
 }
 
-/** Pixel difference of the two pictures: red where the pixels disagree. */
+/** Heat map of the two pictures: blue = small difference, red = large. */
 async function paintImageDiff() {
   const pair = imagePair.value;
   const canvas = diffCanvas.value;
@@ -2698,26 +2644,36 @@ async function paintImageDiff() {
     const red = Math.abs(leftPixels[i] - rightPixels[i]);
     const green = Math.abs(leftPixels[i + 1] - rightPixels[i + 1]);
     const blue = Math.abs(leftPixels[i + 2] - rightPixels[i + 2]);
-    const moved = leftAlpha !== rightAlpha || red + green + blue > 24;
-    if (moved) {
-      out.data[i] = 255;
-      out.data[i + 1] = 64;
-      out.data[i + 2] = 64;
-      out.data[i + 3] = 255;
+    const delta = Math.max(red, green, blue, Math.abs(leftAlpha - rightAlpha));
+    if (delta <= 16) {
+      // Unchanged pixels stay as a dim ghost so the picture remains readable.
+      out.data[i] = 42;
+      out.data[i + 1] = 42;
+      out.data[i + 2] = 42;
+      out.data[i + 3] = 150;
     } else {
-      // Unchanged pixels stay visible but greyed out, so the shape is readable.
-      out.data[i] = 64;
-      out.data[i + 1] = 64;
-      out.data[i + 2] = 64;
+      // Blue → yellow → red, so the eye can rank how far a pixel moved.
+      const t = Math.min(1, delta / 192);
+      if (t < 0.5) {
+        const k = t * 2;
+        out.data[i] = Math.round(40 + k * 215);
+        out.data[i + 1] = Math.round(90 + k * 150);
+        out.data[i + 2] = Math.round(255 - k * 255);
+      } else {
+        const k = (t - 0.5) * 2;
+        out.data[i] = 255;
+        out.data[i + 1] = Math.round(240 - k * 200);
+        out.data[i + 2] = 0;
+      }
       out.data[i + 3] = 255;
     }
   }
   ctx.putImageData(out, 0, 0);
 }
 
-async function toggleImageDiff() {
-  imageDiffOn.value = !imageDiffOn.value;
-  if (!imageDiffOn.value) return;
+async function setImageView(next: ImageView) {
+  imageView.value = next;
+  if (next !== "diff") return;
   await nextTick();
   await paintImageDiff();
 }
@@ -3094,9 +3050,9 @@ onMounted(async () => {
     <template v-if="mode === 'file'">
       <section v-if="summary" class="meta">
         <template v-if="isDocxPair">
-          <span class="dim">Word 段落 · {{ summary.left.lines }} 段</span>
+          <span class="dim">Word 段落 / 表格 · {{ summary.left.lines }} 行</span>
           <span class="dim">→</span>
-          <span class="dim">Word 段落 · {{ summary.right.lines }} 段</span>
+          <span class="dim">Word 段落 / 表格 · {{ summary.right.lines }} 行</span>
         </template>
         <template v-else>
           <span class="dim">{{ summary.left.encoding }} · {{ summary.left.eol }} · {{ summary.left.lines }} 行</span>
@@ -3297,6 +3253,9 @@ onMounted(async () => {
         <span class="dim">
           {{ sheet.sheets.length }} 个工作表 · 相同 {{ sheet.same }} · 不同 {{ sheet.different }} · 仅左
           {{ sheet.left_only }} · 仅右 {{ sheet.right_only }}
+          <template v-if="sheet.merge_different || sheet.merge_same">
+            · 合并区域 相同 {{ sheet.merge_same }} / 不同 {{ sheet.merge_different }}
+          </template>
           <template v-if="sheet.truncated"> · 单元格过多，已截断</template>
         </span>
         <span class="grow"></span>
@@ -3325,8 +3284,8 @@ onMounted(async () => {
               :class="cell.kind"
             >
               <span class="addr">{{ cell.addr }}</span>
-              <span class="val">{{ cell.left ?? "‹空›" }}</span>
-              <span class="val">{{ cell.right ?? "‹空›" }}</span>
+              <span class="val" :title="cell.left ?? ''">{{ cell.left ?? "‹空›" }}</span>
+              <span class="val" :title="cell.right ?? ''">{{ cell.right ?? "‹空›" }}</span>
             </div>
           </div>
         </div>
@@ -3347,10 +3306,19 @@ onMounted(async () => {
           · {{ fmtSize(imagePair.right.info.bytes) }} B
         </span>
         <span class="grow"></span>
+        <span v-if="!imagePair.same_size" class="warn">两侧尺寸不同，叠加与热力图可能错位</span>
         <b v-if="imagePair.identical" class="same">字节一致</b>
-        <button class="link" @click="toggleImageDiff">
-          {{ imageDiffOn ? "看原图" : "像素差分" }}
-        </button>
+        <div class="imgbar">
+          <button :class="{ active: imageView === 'side' }" @click="setImageView('side')">双栏</button>
+          <button :class="{ active: imageView === 'overlay' }" @click="setImageView('overlay')">叠加</button>
+          <button :class="{ active: imageView === 'diff' }" @click="setImageView('diff')">热力图</button>
+        </div>
+        <label v-if="imageView === 'overlay'" class="opacity">
+          右侧透明度
+          <input v-model.number="imageOverlayOpacity" type="range" min="0" max="100" step="1" />
+          <span>{{ imageOverlayOpacity }}%</span>
+        </label>
+        <span v-if="imageView === 'diff'" class="legend">蓝＝差异小 · 红＝差异大</span>
       </section>
 
       <section class="imageview">
@@ -3358,7 +3326,19 @@ onMounted(async () => {
         <div v-else-if="imagePair.left.error || imagePair.right.error" class="placeholder">
           {{ imagePair.left.error ?? imagePair.right.error }}
         </div>
-        <canvas v-else-if="imageDiffOn" ref="diffCanvas" class="diffcanvas"></canvas>
+        <canvas v-else-if="imageView === 'diff'" ref="diffCanvas" class="diffcanvas"></canvas>
+        <div v-else-if="imageView === 'overlay'" class="images overlay">
+          <div class="imgbox overlaybox">
+            <img :src="imagePair.left.data_url" alt="左侧图片" />
+            <img
+              :src="imagePair.right.data_url"
+              alt="右侧图片"
+              class="overlayimg"
+              :style="{ opacity: imageOverlayOpacity / 100 }"
+            />
+            <span class="imglabel">左 + 右 {{ imageOverlayOpacity }}%</span>
+          </div>
+        </div>
         <div v-else class="images">
           <div class="imgbox">
             <img :src="imagePair.left.data_url" alt="左侧图片" />
@@ -3583,40 +3563,6 @@ onMounted(async () => {
         <span v-if="selectedEntry" class="selinfo">{{ selectedEntry.rel }}</span>
       </footer>
     </template>
-
-    <div v-if="planData" class="overlay" @click.self="planData = null">
-      <div class="dialog">
-        <h3>同步预览 · {{ syncDir === "l2r" ? "左 → 右" : "右 → 左" }}</h3>
-        <p class="sub">{{ planData.from }} → {{ planData.to }}</p>
-        <div class="counts">
-          新建 {{ planData.creates }} · 覆盖 {{ planData.overwrites }} · 目录 {{ planData.dirs }} · 跳过
-          {{ planData.skipped }} · 约 {{ fmtSize(planData.bytes) }}
-        </div>
-        <div class="list">
-          <div
-            v-for="action in planData.actions.slice(0, 200)"
-            :key="action.rel + action.state"
-            class="arow"
-            :class="action.state"
-          >
-            <span class="st">{{ action.state === "create" ? "+" : action.state === "overwrite" ? "±" : "·" }}</span>
-            <span class="r">{{ action.rel }}</span>
-            <span class="note">{{ action.note }}</span>
-          </div>
-          <div v-if="planData.actions.length > 200" class="more">
-            还有 {{ planData.actions.length - 200 }} 项未显示
-          </div>
-          <div v-if="!planData.actions.length" class="more">目标侧已经是最新的，无需操作</div>
-        </div>
-        <p class="hint">不会删除任何文件：只在目标侧新建与覆盖。</p>
-        <div class="buttons">
-          <button @click="planData = null">取消</button>
-          <button class="primary" :disabled="syncBusy || !planData.actions.length" @click="runSync">
-            {{ syncBusy ? "同步中…" : "执行" }}
-          </button>
-        </div>
-      </div>
-    </div>
 
     <div v-if="fileCopyConfirm" class="overlay" @click.self="fileCopyConfirm = null">
       <div class="dialog narrow">

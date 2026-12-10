@@ -1,4 +1,5 @@
-//! OOXML readers: `.docx` gives us paragraphs, `.xlsx` gives us cells.
+//! OOXML readers: `.docx` gives us paragraphs and table rows, `.xlsx` gives
+//! us cell values, formulas and merged ranges.
 //!
 //! Both formats are zip containers of XML, so no extra dependency is needed —
 //! the `zip` crate we already use for "archives as trees" opens them, and two
@@ -10,7 +11,7 @@
 //! number formats are ignored. `.doc` / `.xls` never come here, they stay
 //! binary comparisons.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -64,12 +65,147 @@ fn ext_eq(path: &Path, want: &str) -> bool {
 
 // ---------------------------------------------------------------- docx
 
-/// One line per Word paragraph; a soft line break (`<w:br/>`) starts a new line
-/// too, because that is how it reads on screen.
+/// One line per Word paragraph and one line per table row. Table cells are
+/// joined with ` | ` so added rows and cells show up as their own diff lines.
 pub fn docx_lines(path: &Path) -> std::io::Result<Vec<String>> {
     let mut archive = open_zip(path)?;
     let xml = read_entry(&mut archive, "word/document.xml")?;
-    Ok(paragraphs(&xml))
+    Ok(document_lines(&xml))
+}
+
+/// Walk the body in document order, skipping over a table when one starts
+/// before the next paragraph so cell paragraphs are not emitted twice.
+fn document_lines(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    loop {
+        let table = find_open(xml, cursor, "<w:tbl");
+        let paragraph = find_open(xml, cursor, "<w:p");
+        let Some(at) = table.into_iter().chain(paragraph).min() else {
+            break;
+        };
+        let is_table = table == Some(at);
+        let Some(close) = xml[at..].find('>') else {
+            break;
+        };
+        let body_start = at + close + 1;
+        let self_closing = xml[at..body_start].ends_with("/>");
+        if is_table {
+            let end = if self_closing {
+                body_start
+            } else {
+                block_end(xml, body_start, "<w:tbl", "</w:tbl>")
+            };
+            out.extend(table_lines(&xml[body_start..end]));
+            cursor = if self_closing {
+                body_start
+            } else {
+                (end + 8).min(xml.len())
+            };
+        } else {
+            let end = if self_closing {
+                body_start
+            } else {
+                xml[body_start..]
+                    .find("</w:p>")
+                    .map(|offset| body_start + offset)
+                    .unwrap_or(xml.len())
+            };
+            if self_closing {
+                out.push(String::new());
+            } else {
+                let mut text = String::new();
+                for run in runs(&xml[body_start..end]) {
+                    text.push_str(&run);
+                }
+                out.extend(text.split('\n').map(str::to_string));
+            }
+            cursor = if self_closing {
+                body_start
+            } else {
+                (end + 6).min(xml.len())
+            };
+        }
+    }
+    out
+}
+
+fn find_open(xml: &str, from: usize, tag: &str) -> Option<usize> {
+    let mut cursor = from;
+    while cursor < xml.len() {
+        let offset = xml[cursor..].find(tag)?;
+        let at = cursor + offset;
+        let after = xml.as_bytes().get(at + tag.len()).copied();
+        if matches!(after, Some(b'>') | Some(b' ') | Some(b'/')) {
+            return Some(at);
+        }
+        cursor = at + tag.len();
+    }
+    None
+}
+
+/// End offset of a block, respecting nested tables in a cell.
+fn block_end(xml: &str, from: usize, open: &str, close: &str) -> usize {
+    let mut depth = 1usize;
+    let mut cursor = from;
+    while depth > 0 {
+        let next_open = find_open(xml, cursor, open);
+        let next_close = xml[cursor..].find(close).map(|offset| cursor + offset);
+        match (next_open, next_close) {
+            (Some(at), Some(end)) if at < end => {
+                depth += 1;
+                cursor = at + open.len();
+            }
+            (_, Some(end)) => {
+                depth -= 1;
+                cursor = end + close.len();
+                if depth == 0 {
+                    return end;
+                }
+            }
+            _ => return xml.len(),
+        }
+    }
+    xml.len()
+}
+
+/// Each table row becomes one line; each cell keeps its paragraph text.
+fn table_lines(table: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(row) = find_open(table, cursor, "<w:tr") {
+        let Some(tag_end) = table[row..].find('>') else {
+            break;
+        };
+        let body_start = row + tag_end + 1;
+        let row_end = block_end(table, body_start, "<w:tr", "</w:tr>");
+        let row_xml = &table[body_start..row_end];
+        let mut cells = Vec::new();
+        let mut cell_cursor = 0usize;
+        while let Some(cell) = find_open(row_xml, cell_cursor, "<w:tc") {
+            let Some(cell_tag_end) = row_xml[cell..].find('>') else {
+                break;
+            };
+            let cell_body = cell + cell_tag_end + 1;
+            let cell_end = block_end(row_xml, cell_body, "<w:tc", "</w:tc>");
+            let text = paragraphs(&row_xml[cell_body..cell_end])
+                .into_iter()
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            cells.push(text);
+            cell_cursor = (cell_end + 7).min(row_xml.len());
+        }
+        if !cells.is_empty() {
+            out.push(format!("[表格] {}", cells.join(" | ")));
+        }
+        cursor = if row_end >= table.len() {
+            table.len()
+        } else {
+            (row_end + 7).min(table.len())
+        };
+    }
+    out
 }
 
 fn paragraphs(xml: &str) -> Vec<String> {
@@ -215,8 +351,11 @@ fn skip_close(fragment: &str, from: usize, closing: &str) -> usize {
 #[derive(Debug, Clone)]
 pub struct Sheet {
     pub name: String,
-    /// `(address like A1, display value)`, address order preserved.
+    /// `(address like A1, display value)`, address order preserved. Formula
+    /// cells read `=FORMULA ⇒ cached value`.
     pub cells: Vec<(String, String)>,
+    /// Merged ranges exactly as the worksheet writes them (`A1:B2`).
+    pub merges: Vec<String>,
 }
 
 fn sheets(path: &Path) -> std::io::Result<Vec<Sheet>> {
@@ -230,7 +369,12 @@ fn sheets(path: &Path) -> std::io::Result<Vec<Sheet>> {
             continue;
         };
         let cells = sheet_cells(&xml, &shared);
-        out.push(Sheet { name, cells });
+        let merges = sheet_merges(&xml);
+        out.push(Sheet {
+            name,
+            cells,
+            merges,
+        });
     }
     Ok(out)
 }
@@ -361,12 +505,50 @@ fn sheet_cells(xml: &str, shared: &[String]) -> Vec<(String, String)> {
         } else {
             raw_value(body).unwrap_or_default()
         };
+        let formula = formula_text(body);
 
-        // A cell whose value is empty carries no information worth a row.
-        if value.is_empty() {
+        // A cell whose value and formula are both empty carries no
+        // information worth a row.
+        if value.is_empty() && formula.is_none() {
             continue;
         }
-        out.push((reference, unescape(&value)));
+        let display = match formula {
+            Some(formula) if value.is_empty() => format!("={formula}"),
+            Some(formula) => format!("={formula} ⇒ {}", unescape(&value)),
+            None => unescape(&value),
+        };
+        out.push((reference, display));
+    }
+    out
+}
+
+/// Formula text inside `<f>…</f>`. Shared-formula followers have no text of
+/// their own but still carry `<f …/>`; those compare as their cached value.
+fn formula_text(body: &str) -> Option<String> {
+    let at = find_open(body, 0, "<f")?;
+    let tag_end = body[at..].find('>')? + at;
+    if body[at..=tag_end].ends_with("/>") {
+        return None;
+    }
+    let start = tag_end + 1;
+    let end = body[start..].find("</f>")? + start;
+    Some(unescape(&body[start..end]))
+}
+
+/// Merged ranges declared under `<mergeCells>`.
+fn sheet_merges(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(offset) = xml[cursor..].find("<mergeCell") {
+        let at = cursor + offset;
+        let Some(tag_end) = xml[at..].find('>') else {
+            break;
+        };
+        let tag = &xml[at..at + tag_end];
+        if let Some(range) = attr(tag, "ref") {
+            out.push(unescape(&range));
+        }
+        cursor = at + tag_end + 1;
     }
     out
 }
@@ -406,13 +588,28 @@ pub struct CellDelta {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
+pub struct MergeDelta {
+    /// `Sheet1!A1:B2`, already assembled for display.
+    pub addr: String,
+    pub sheet: String,
+    pub left: Option<String>,
+    pub right: Option<String>,
+    pub kind: CellKind,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SheetDiff {
     pub cells: Vec<CellDelta>,
+    /// Changed merged ranges, also mixed into `cells` so the existing row view
+    /// shows them without a second table.
+    pub merges: Vec<MergeDelta>,
     pub sheets: Vec<String>,
     pub same: usize,
     pub different: usize,
     pub left_only: usize,
     pub right_only: usize,
+    pub merge_same: usize,
+    pub merge_different: usize,
     pub truncated: bool,
 }
 
@@ -430,11 +627,14 @@ pub fn xlsx_diff(left: &Path, right: &Path) -> std::io::Result<SheetDiff> {
 
     let mut report = SheetDiff {
         cells: Vec::new(),
+        merges: Vec::new(),
         sheets: order.clone(),
         same: 0,
         different: 0,
         left_only: 0,
         right_only: 0,
+        merge_same: 0,
+        merge_different: 0,
         truncated: false,
     };
 
@@ -448,6 +648,16 @@ pub fn xlsx_diff(left: &Path, right: &Path) -> std::io::Result<SheetDiff> {
             .iter()
             .filter(|sheet| sheet.name == name)
             .flat_map(|sheet| sheet.cells.iter().cloned())
+            .collect();
+        let left_merges: BTreeSet<String> = left_sheets
+            .iter()
+            .filter(|sheet| sheet.name == name)
+            .flat_map(|sheet| sheet.merges.iter().cloned())
+            .collect();
+        let right_merges: BTreeSet<String> = right_sheets
+            .iter()
+            .filter(|sheet| sheet.name == name)
+            .flat_map(|sheet| sheet.merges.iter().cloned())
             .collect();
 
         let mut addresses: Vec<String> = left_cells.keys().cloned().collect();
@@ -492,6 +702,48 @@ pub fn xlsx_diff(left: &Path, right: &Path) -> std::io::Result<SheetDiff> {
                 kind,
             });
         }
+
+        let mut ranges: Vec<String> = left_merges.iter().cloned().collect();
+        for range in &right_merges {
+            if !left_merges.contains(range) {
+                ranges.push(range.clone());
+            }
+        }
+        ranges.sort_by_key(|range| range.split(':').next().map(cell_order).unwrap_or((0, 0)));
+        for range in ranges {
+            let left = left_merges.contains(&range);
+            let right = right_merges.contains(&range);
+            let kind = match (left, right) {
+                (true, true) => {
+                    report.merge_same += 1;
+                    continue;
+                }
+                (true, false) => CellKind::LeftOnly,
+                (false, true) => CellKind::RightOnly,
+                (false, false) => continue,
+            };
+            if report.cells.len() >= MAX_CELLS {
+                report.truncated = true;
+                break;
+            }
+            report.merge_different += 1;
+            let side = if left { Some(range.clone()) } else { None };
+            let other = if right { Some(range.clone()) } else { None };
+            report.merges.push(MergeDelta {
+                addr: format!("{name}!{range}（合并区域）"),
+                sheet: name.clone(),
+                left: side.clone(),
+                right: other.clone(),
+                kind,
+            });
+            report.cells.push(CellDelta {
+                addr: format!("{name}!{range}（合并区域）"),
+                sheet: name.clone(),
+                left: side,
+                right: other,
+                kind,
+            });
+        }
         if report.truncated {
             break;
         }
@@ -502,8 +754,15 @@ pub fn xlsx_diff(left: &Path, right: &Path) -> std::io::Result<SheetDiff> {
 
 /// Sort key that keeps A1, A2, …, B1 in reading order.
 fn cell_order(address: &str) -> (u32, u32) {
-    let letters: String = address.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-    let digits: String = address.chars().skip_while(|c| c.is_ascii_alphabetic()).filter(|c| c.is_ascii_digit()).collect();
+    let letters: String = address
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    let digits: String = address
+        .chars()
+        .skip_while(|c| c.is_ascii_alphabetic())
+        .filter(|c| c.is_ascii_digit())
+        .collect();
     let mut column = 0u32;
     for byte in letters.bytes() {
         column = column * 26 + u32::from(byte.to_ascii_uppercase() - b'A' + 1);
@@ -536,9 +795,13 @@ fn unescape(text: &str) -> String {
             "quot" => Some('"'),
             "apos" => Some('\''),
             _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
             }
-            _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
             _ => None,
         };
         match decoded {
@@ -559,7 +822,6 @@ pub fn docx_text(path: &Path) -> std::io::Result<String> {
     }
     Ok(text)
 }
-
 
 #[cfg(test)]
 mod tests {

@@ -59,14 +59,6 @@ struct Cli {
     #[arg(long)]
     dir: bool,
 
-    /// One-way sync of the trees named by the two paths (never deletes anything)
-    #[arg(long, value_enum)]
-    sync: Option<SyncArg>,
-
-    /// With --sync: print the plan and stop, copying nothing
-    #[arg(long)]
-    dry_run: bool,
-
     /// Three-way merge: LEFT and RIGHT share BASE as their common ancestor
     #[arg(long)]
     merge: bool,
@@ -78,23 +70,6 @@ struct Cli {
     /// With --merge: write the merged text here instead of stdout
     #[arg(long, short = 'o', value_name = "FILE")]
     output: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum SyncArg {
-    /// Left → right
-    L2r,
-    /// Right → left
-    R2l,
-}
-
-impl From<SyncArg> for fc_core::Direction {
-    fn from(value: SyncArg) -> Self {
-        match value {
-            SyncArg::L2r => fc_core::Direction::LeftToRight,
-            SyncArg::R2l => fc_core::Direction::RightToLeft,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -145,9 +120,6 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if cli.merge {
         return merge_report(&cli);
-    }
-    if let Some(direction) = cli.sync {
-        return sync_report(&cli, direction.into());
     }
     if cli.dir {
         return dir_report(&cli);
@@ -343,11 +315,7 @@ fn print_unified(
     Ok(())
 }
 
-fn print_context(
-    file: &mut dyn Lines,
-    start: usize,
-    count: usize,
-) -> fc_core::Result<()> {
+fn print_context(file: &mut dyn Lines, start: usize, count: usize) -> fc_core::Result<()> {
     let end = (start + count).min(file.count());
     for index in start..end {
         println!(" {}", file.line(index)?);
@@ -471,11 +439,7 @@ fn hex_line(cells: &[HexCell], offset: u64) -> String {
 }
 
 fn dir_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let report = fc_core::compare_dirs(
-        &cli.left,
-        &cli.right,
-        &fc_core::DirOptions::plain(),
-    )?;
+    let report = fc_core::compare_dirs(&cli.left, &cli.right, &fc_core::DirOptions::plain())?;
 
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -512,8 +476,7 @@ fn dir_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
     }
 
-    let dirty =
-        report.stats.different + report.stats.left_only + report.stats.right_only > 0;
+    let dirty = report.stats.different + report.stats.left_only + report.stats.right_only > 0;
     Ok(if dirty {
         ExitCode::from(1)
     } else {
@@ -580,105 +543,8 @@ fn merge_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     })
 }
 
-/// `--sync`: plan first, apply only when asked. Never deletes anything, so this
-/// is safe to run against folders people actually care about.
-fn sync_report(
-    cli: &Cli,
-    direction: fc_core::Direction,
-) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let report = fc_core::compare_dirs(&cli.left, &cli.right, &fc_core::DirOptions::plain())?;
-    let plan = fc_core::sync::plan(&report, direction);
-
-    if !cli.json {
-        println!("--- {}", plan.from);
-        println!("+++ {}", plan.to);
-        if !cli.stats_only {
-            for action in &plan.actions {
-                let mark = match action.state {
-                    fc_core::SyncState::Create => "+",
-                    fc_core::SyncState::Overwrite => "±",
-                    fc_core::SyncState::Skip => "·",
-                };
-                println!(
-                    "{} {}{}    {}",
-                    mark,
-                    action.rel,
-                    if action.is_dir { "/" } else { "" },
-                    action.note
-                );
-            }
-        }
-        // Folded folders are listed as one row and carry no size of their own,
-        // so the total is a lower bound whenever a folder is in the plan.
-        let size = if plan.dirs > 0 {
-            format!("at least {}", human_bytes(plan.bytes))
-        } else {
-            format!("about {}", human_bytes(plan.bytes))
-        };
-        println!(
-            "\n{} create, {} overwrite, {} folder(s), {} skipped, {}",
-            plan.creates, plan.overwrites, plan.dirs, plan.skipped, size
-        );
-    }
-
-    if cli.dry_run {
-        if cli.json {
-            let body = serde_json::json!({ "plan": plan, "applied": false });
-            println!("{}", serde_json::to_string_pretty(&body)?);
-        } else {
-            println!("\ndry run: nothing was copied");
-        }
-        return Ok(if plan.actions.iter().any(|a| a.state != fc_core::SyncState::Skip) {
-            ExitCode::from(1)
-        } else {
-            ExitCode::SUCCESS
-        });
-    }
-
-    let (from, to) = match direction {
-        fc_core::Direction::LeftToRight => (&cli.left, &cli.right),
-        fc_core::Direction::RightToLeft => (&cli.right, &cli.left),
-    };
-    let result = fc_core::sync::apply(from, to, &plan)?;
-
-    if cli.json {
-        let body = serde_json::json!({ "plan": plan, "result": result, "applied": true });
-        println!("{}", serde_json::to_string_pretty(&body)?);
-    } else {
-        println!(
-            "\ncopied {} file(s) into {} new folder(s), {} written",
-            result.copied_files,
-            result.created_dirs,
-            human_bytes(result.bytes)
-        );
-        for error in &result.errors {
-            println!("error: {error}");
-        }
-    }
-
-    Ok(if result.errors.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(2)
-    })
-}
-
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
-fn exit_code(hunks: usize) -> ExitCode {    if hunks == 0 {
+fn exit_code(hunks: usize) -> ExitCode {
+    if hunks == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)

@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use fc_core::office::{CellKind, docx_lines, is_docx, is_xlsx, xlsx_diff};
+use fc_core::office::{docx_lines, is_docx, is_xlsx, xlsx_diff, CellKind};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -23,9 +23,7 @@ fn docx(path: &Path, paragraphs: &[&str]) {
         r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
     );
     for text in paragraphs {
-        body.push_str(&format!(
-            "<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
-        ));
+        body.push_str(&format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"));
     }
     body.push_str("</w:body></w:document>");
 
@@ -64,13 +62,34 @@ fn xlsx(path: &Path, shared: &[&str], rows: &[(&str, u32)]) {
         path,
         &[
             ("[Content_Types].xml", "<Types/>"),
-            ("xl/workbook.xml", r#"<workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+            (
+                "xl/workbook.xml",
+                r#"<workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
             (
                 "xl/_rels/workbook.xml.rels",
                 r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
             ),
             ("xl/sharedStrings.xml", &shared_xml),
             ("xl/worksheets/sheet1.xml", &sheet),
+        ],
+    );
+}
+
+fn xlsx_sheet(path: &Path, sheet: &str) {
+    write_zip(
+        path,
+        &[
+            ("[Content_Types].xml", "<Types/>"),
+            (
+                "xl/workbook.xml",
+                r#"<workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", sheet),
         ],
     );
 }
@@ -128,6 +147,62 @@ fn xlsx_cells_align_across_workbooks() {
         .collect();
     // Row 2 before row 3, the way a sheet is read.
     assert_eq!(changed, vec!["Sheet1!B2", "Sheet1!A3"]);
+}
+
+#[test]
+fn docx_table_rows_keep_cell_text_and_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("table.docx");
+    let body = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>前</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>名称</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>数量</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>苹果</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>3</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>后</w:t></w:r></w:p></w:body></w:document>"#;
+    write_zip(
+        &path,
+        &[
+            ("[Content_Types].xml", "<Types/>"),
+            ("word/document.xml", body),
+        ],
+    );
+    assert_eq!(
+        docx_lines(&path).unwrap(),
+        vec!["前", "[表格] 名称 | 数量", "[表格] 苹果 | 3", "后"]
+    );
+}
+
+#[test]
+fn xlsx_formula_change_is_a_difference_even_with_the_same_cached_value() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("left.xlsx");
+    let right = temp.path().join("right.xlsx");
+    let left_sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>B1+C1</f><v>3</v></c></row></sheetData></worksheet>"#;
+    let right_sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>B1*C1</f><v>3</v></c></row></sheetData></worksheet>"#;
+    xlsx_sheet(&left, left_sheet);
+    xlsx_sheet(&right, right_sheet);
+
+    let diff = xlsx_diff(&left, &right).unwrap();
+    assert_eq!(diff.different, 1);
+    let cell = &diff.cells[0];
+    assert_eq!(cell.addr, "Sheet1!A1");
+    assert_eq!(cell.left.as_deref(), Some("=B1+C1 ⇒ 3"));
+    assert_eq!(cell.right.as_deref(), Some("=B1*C1 ⇒ 3"));
+}
+
+#[test]
+fn xlsx_merged_regions_are_compared() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("left.xlsx");
+    let right = temp.path().join("right.xlsx");
+    let plain = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#;
+    let merged = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells></worksheet>"#;
+    xlsx_sheet(&left, plain);
+    xlsx_sheet(&right, merged);
+
+    let diff = xlsx_diff(&left, &right).unwrap();
+    assert_eq!(diff.different, 0, "the cell value itself did not change");
+    assert_eq!(diff.merge_different, 1);
+    assert_eq!(diff.merge_same, 0);
+    assert!(diff
+        .cells
+        .iter()
+        .any(|cell| cell.addr == "Sheet1!A1:B1（合并区域）" && cell.kind == CellKind::RightOnly));
 }
 
 #[test]
