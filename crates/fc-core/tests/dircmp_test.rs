@@ -214,6 +214,23 @@ fn perf_scan_and_pages() {
     let left = std::path::Path::new(&root).join("left");
     let right = std::path::Path::new(&root).join("right");
     let cancel = Arc::new(AtomicBool::new(false));
+    let shallow_started = Instant::now();
+    let mut shallow = fc_core::dircmp::open_shallow(
+        &left,
+        &right,
+        DirOptions::plain(),
+        DEFAULT_LIMIT,
+        cancel,
+        &mut |_| {},
+    )
+    .expect("shallow open");
+    println!(
+        "shallow root {} ms, {} rows",
+        shallow_started.elapsed().as_millis(),
+        shallow.children("", 0, 500).expect("root").entries.len()
+    );
+
+    let cancel = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     let mut s = fc_core::dircmp::open(
         &left,
@@ -265,4 +282,39 @@ fn perf_scan_and_pages() {
         sub.total,
         quick_started.elapsed().as_millis()
     );
+}
+#[test]
+fn shallow_open_lists_folders_first_and_deep_open_fills_them() {
+    let (_tmp, left, right) = pair();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut shallow = dircmp::open_shallow(
+        &left,
+        &right,
+        DirOptions::plain(),
+        DEFAULT_LIMIT,
+        cancel,
+        &mut |_| {},
+    )
+    .expect("shallow open");
+    assert!(shallow.shallow, "shallow flag should be set");
+
+    let page = root(&mut shallow);
+    assert!(page.entries.len() >= 4);
+    let first_file = page
+        .entries
+        .iter()
+        .position(|e| !e.is_dir)
+        .expect("file rows");
+    assert!(
+        page.entries[..first_file].iter().all(|e| e.is_dir),
+        "folders should sort before files"
+    );
+    let sub = by_name(&page, "sub");
+    assert_eq!(sub.status, Status::Same, "unknown subtree reads as same");
+    assert_eq!(sub.collapsed, 0, "shallow scan cannot know the size");
+    let inside = shallow.children("sub", 0, 1000).expect("known folder");
+    assert_eq!(inside.total, 0, "no children until the deep scan");
+
+    let deep = open(&left, &right, DirOptions::plain());
+    assert!(!deep.shallow);
 }

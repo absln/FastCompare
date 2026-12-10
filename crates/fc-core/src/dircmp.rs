@@ -91,6 +91,8 @@ pub struct DirSession {
     pub right_total: usize,
     pub truncated: bool,
     pub elapsed_ms: u128,
+    /// Only the root level was read; deeper pages arrive after `open` finishes.
+    pub shallow: bool,
     opts: DirOptions,
     limit: usize,
     cancel: Arc<AtomicBool>,
@@ -147,6 +149,9 @@ struct Walk {
     truncated: bool,
     limit: usize,
     ignore_git: bool,
+    /// `Some(1)` stops right after the root listing, which is what makes the
+    /// first screen appear before the deep scan has even started.
+    max_depth: Option<usize>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -196,9 +201,16 @@ impl Walk {
 
             if is_dir {
                 let child_rel = join_rel(rel, &name);
-                let below = self.walk(&entry.path(), &child_rel, progress)?;
-                self.subtree.insert(child_rel, below);
-                count += below;
+                let depth = depth_of(&child_rel);
+                if self.max_depth.is_some_and(|cap| depth >= cap) {
+                    // Stop at the cap: the folder row is real, its inside is not.
+                    self.dirs.insert(child_rel.clone());
+                    self.subtree.insert(child_rel, 0);
+                } else {
+                    let below = self.walk(&entry.path(), &child_rel, progress)?;
+                    self.subtree.insert(child_rel, below);
+                    count += below;
+                }
                 if self.truncated {
                     break;
                 }
@@ -217,6 +229,7 @@ fn scan_side(
     root: &Path,
     opts: DirOptions,
     limit: usize,
+    max_depth: Option<usize>,
     cancel: Arc<AtomicBool>,
     progress: &mut dyn FnMut(DirProgress),
 ) -> io::Result<SideScan> {
@@ -234,6 +247,7 @@ fn scan_side(
         truncated: false,
         limit,
         ignore_git: opts.ignore_git,
+        max_depth,
         cancel,
     };
     walk.walk(root, "", &mut |n| progress(DirProgress { side, scanned: n }))?;
@@ -259,9 +273,50 @@ pub fn open(
     cancel: Arc<AtomicBool>,
     progress: &mut dyn FnMut(DirProgress),
 ) -> io::Result<DirSession> {
+    open_with_depth(left, right, opts, limit, None, cancel, progress)
+}
+
+/// Read only the two root listings. The reply is ready in milliseconds even when
+/// the trees below hold millions of files; call `open` afterwards to fill them in.
+pub fn open_shallow(
+    left: &Path,
+    right: &Path,
+    opts: DirOptions,
+    limit: usize,
+    cancel: Arc<AtomicBool>,
+    progress: &mut dyn FnMut(DirProgress),
+) -> io::Result<DirSession> {
+    open_with_depth(left, right, opts, limit, Some(1), cancel, progress)
+}
+
+fn open_with_depth(
+    left: &Path,
+    right: &Path,
+    opts: DirOptions,
+    limit: usize,
+    max_depth: Option<usize>,
+    cancel: Arc<AtomicBool>,
+    progress: &mut dyn FnMut(DirProgress),
+) -> io::Result<DirSession> {
     let started = Instant::now();
-    let left_scan = scan_side(Side::Left, left, opts, limit, cancel.clone(), progress)?;
-    let right_scan = scan_side(Side::Right, right, opts, limit, cancel.clone(), progress)?;
+    let left_scan = scan_side(
+        Side::Left,
+        left,
+        opts,
+        limit,
+        max_depth,
+        cancel.clone(),
+        progress,
+    )?;
+    let right_scan = scan_side(
+        Side::Right,
+        right,
+        opts,
+        limit,
+        max_depth,
+        cancel.clone(),
+        progress,
+    )?;
 
     let mut session = DirSession {
         left_label: left.display().to_string(),
@@ -270,6 +325,7 @@ pub fn open(
         right_total: right_scan.total,
         truncated: left_scan.truncated || right_scan.truncated,
         elapsed_ms: started.elapsed().as_millis(),
+        shallow: max_depth.is_some(),
         opts,
         limit,
         cancel,
@@ -313,10 +369,17 @@ impl DirSession {
                     let child_rel = join_rel(&rel, name);
                     match (a, b) {
                         (Some(a), Some(b)) if a.is_dir && b.is_dir => {
-                            let status = *self
-                                .dir_status
-                                .get(&child_rel)
-                                .unwrap_or(&Status::Different);
+                            // A shallow session knows the folders exist but not
+                            // what is inside them; call them same for now and let
+                            // the deep scan correct this.
+                            let status = if self.shallow {
+                                *self.dir_status.get(&child_rel).unwrap_or(&Status::Same)
+                            } else {
+                                *self
+                                    .dir_status
+                                    .get(&child_rel)
+                                    .unwrap_or(&Status::Different)
+                            };
                             if status != Status::Same {
                                 all_same = false;
                             }
@@ -396,8 +459,18 @@ impl DirSession {
         {
             let l = self.left.get(rel);
             let r = self.right.get(rel);
+            // Folders first, then files, each group by name: the first page is
+            // what a person navigates by, and it is usually the folders.
+            let mut rows: Vec<(&str, Option<&Child>, Option<&Child>)> = union(&l, &r);
+            rows.sort_by(|a, b| {
+                let a_dir = a.1.map(|v| v.is_dir).unwrap_or(false)
+                    || a.2.map(|v| v.is_dir).unwrap_or(false);
+                let b_dir = b.1.map(|v| v.is_dir).unwrap_or(false)
+                    || b.2.map(|v| v.is_dir).unwrap_or(false);
+                b_dir.cmp(&a_dir).then_with(|| a.0.cmp(b.0))
+            });
             let mut index = 0usize;
-            for (name, a, b) in union(&l, &r).into_iter() {
+            for (name, a, b) in rows.into_iter() {
                 if index < offset {
                     index += 1;
                     continue;
@@ -422,10 +495,14 @@ impl DirSession {
 
                 match (a, b) {
                     (Some(a), Some(b)) if a.is_dir && b.is_dir => {
-                        status = *self
-                            .dir_status
-                            .get(&child_rel)
-                            .unwrap_or(&Status::Different);
+                        status = if self.shallow {
+                            *self.dir_status.get(&child_rel).unwrap_or(&Status::Same)
+                        } else {
+                            *self
+                                .dir_status
+                                .get(&child_rel)
+                                .unwrap_or(&Status::Different)
+                        };
                     }
                     (Some(a), Some(b)) if !a.is_dir && !b.is_dir => {
                         let same_size = a.size == b.size;

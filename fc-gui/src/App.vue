@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
 
 type Tag = "equal" | "insert" | "delete" | "replace";
 type DirStatus = "same" | "left_only" | "right_only" | "different";
@@ -101,6 +102,15 @@ interface DirOpen {
   right_total: number;
   truncated: boolean;
   elapsed_ms: number;
+  /** Root rows only; the deep scan finishes later and fires `dir-ready`. */
+  shallow: boolean;
+}
+
+interface DirReady {
+  id: number;
+  left_total: number;
+  right_total: number;
+  truncated: boolean;
 }
 
 interface DirPage {
@@ -575,6 +585,8 @@ const viewportH = ref(600);
 const windowStart = ref(0);
 
 const dirInfo = ref<DirOpen | null>(null);
+/** True while the full tree is still being indexed behind the visible root. */
+const dirDeepening = ref(false);
 /** Children per folder, key = rel ("" is the root). */
 const dirChildren = ref<Record<string, DirEntry[]>>({});
 /** How many rows that folder has in total, which drives "load more". */
@@ -855,6 +867,7 @@ let ticking = false;
 /** Drop the loaded tree and any in-flight page replies. */
 function resetDirTree() {
   dirInfo.value = null;
+  dirDeepening.value = false;
   dirChildren.value = {};
   dirTotals.value = {};
   dirExpanded.value = new Set();
@@ -1180,12 +1193,20 @@ async function compare() {
         right: rightPath.value,
       });
       dirInfo.value = info;
+      dirDeepening.value = info.shallow;
       await loadDirChildren("", true);
       await nextTick();
       if (dirScrollEl.value) {
         dirScrollEl.value.scrollTop = 0;
         dirScrollTop.value = 0;
         dirViewportH.value = dirScrollEl.value.clientHeight;
+      }
+      // A tree whose roots are all identical would render an empty grid in
+      // "diff"; show the folders once instead so the tab never looks stuck.
+      if (!dirVisible.value.length && dirRawRows.value.length && view.value === "diff") {
+        view.value = "all";
+        opNote.value = "首层没有差异，已切到「全部」";
+        await nextTick();
       }
       // Land on the first row that differs (a file, so Peek has something to
       // show), the way a person scans. Only the loaded page can be searched.
@@ -1319,6 +1340,7 @@ async function toggleDir(rel: string) {
 function cancelDirScan() {
   // Flipping the flag is enough: the scan thread checks it every 1024 entries.
   void invoke("dir_cancel");
+  dirDeepening.value = false;
   busy.value = false;
   error.value = "";
 }
@@ -1913,6 +1935,25 @@ onMounted(async () => {
   // The home page is the default landing view, so the recent list must be
   // there before the first frame the user sees.
   await loadSessions();
+  // The folder tab shows its root rows before the deep scan ends; when that
+  // scan lands, reload the root so statuses and child counts become real.
+  void listen<DirReady>("dir-ready", (event) => {
+    const info = dirInfo.value;
+    if (!info || event.payload.id !== info.id) return;
+    info.left_total = event.payload.left_total;
+    info.right_total = event.payload.right_total;
+    info.truncated = event.payload.truncated;
+    dirDeepening.value = false;
+    // Deeper pages were empty/unknown during the shallow phase, so start the
+    // visible tree again from the root, keeping the tab and its paths as-is.
+    dirChildren.value = {};
+    dirTotals.value = {};
+    dirExpanded.value = new Set();
+    dirLoading.value = new Set();
+    selected.value = null;
+    dirToken += 1;
+    void loadDirChildren("", true);
+  });
 
   // Paths passed on the command line open straight into a comparison; one path
   // waits in the queue for its partner from a second Explorer click.
@@ -2463,6 +2504,15 @@ onMounted(async () => {
         <div v-if="!dirInfo" class="placeholder">
           选择两个目录（或一个目录 + 一个归档）后点击「比较」
         </div>
+        <div v-else-if="!dirVisible.length" class="placeholder">
+          <p>
+            <b>{{ VIEW_LABEL[view] }}</b> 视图下没有可显示的行<template v-if="dirRawRows.length">
+              ：已加载的 {{ dirRawRows.length }} 行都被过滤了</template
+            >。
+          </p>
+          <p v-if="dirDeepening" class="dim">完整清单还在建立，稍后会重新加载首层。</p>
+          <p><button class="link" @click="view = 'all'">切到「全部」看这棵树</button></p>
+        </div>
         <div v-else class="spacer" :style="{ height: dirSpacer }">
           <div class="window" :style="{ transform: `translateY(${dirWindowOffset})` }">
             <div
@@ -2535,14 +2585,18 @@ onMounted(async () => {
         <span class="grow">
           <template v-if="opNote">{{ opNote }}</template>
           <template v-else-if="dirInfo">
-            {{ dirInfo.elapsed_ms }} ms · {{ VIEW_LABEL[view] }} · 已加载 {{ dirRawRows.length }} 行
+            首层 {{ dirInfo.elapsed_ms }} ms · {{ VIEW_LABEL[view] }} · 已加载 {{ dirRawRows.length }} 行
             <template v-if="hiddenCount > 0">（{{ hiddenCount }} 行被过滤）</template>
             <template v-if="dirInfo.truncated"> · 条目过多，已截断</template>
           </template>
           <template v-else-if="busy && mode === 'dir'">扫描目录…</template>
           <template v-else>就绪</template>
         </span>
-        <span v-if="busy && mode === 'dir'" class="counts">
+        <span v-if="dirDeepening" class="counts">
+          <span class="dim">正在建立完整清单…</span>
+          <button class="link" @click="cancelDirScan">取消</button>
+        </span>
+        <span v-else-if="busy && mode === 'dir'" class="counts">
           <button class="link" @click="cancelDirScan">取消</button>
         </span>
         <span v-if="dirInfo" class="counts">

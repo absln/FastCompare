@@ -10,7 +10,7 @@ use fc_core::{
 use serde::Serialize;
 mod sessions;
 
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 /// Above this size one side, the session streams instead of mapping the pair.
 const STREAM_THRESHOLD: u64 = 64 * 1024 * 1024;
@@ -77,10 +77,16 @@ struct AppState {
 
 /// A folder tab: the scanner index plus the flag the cancel button flips.
 struct DirState {
-    id: u64,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    session: Mutex<Option<std::sync::Arc<Mutex<fc_core::DirSession>>>>,
+    /// Shared with the background scan so the deep session can replace the
+    /// shallow one without touching this struct.
+    session: SharedDirSession,
 }
+
+/// Slot the background deep scan writes into; the command layer reads the same
+/// slot, so replacing a shallow session never needs the `DirState` lock.
+type SharedDirSession =
+    std::sync::Arc<Mutex<Option<std::sync::Arc<Mutex<fc_core::DirSession>>>>>;
 
 type Queue = std::sync::Arc<Mutex<Vec<String>>>;
 
@@ -488,11 +494,26 @@ struct DirOpen {
     right_total: usize,
     truncated: bool,
     elapsed_ms: u128,
+    /// The root listing came back before the deep scan started; the window
+    /// shows "deepening" until the `dir-ready` event arrives.
+    shallow: bool,
 }
 
-/// Scan both trees once, off the UI thread, and keep the index for paging.
+/// Payload of `dir-ready`: the true totals once the deep scan has finished.
+#[derive(Clone, Serialize)]
+struct DirReady {
+    id: u64,
+    left_total: usize,
+    right_total: usize,
+    truncated: bool,
+}
+
+/// Read the two root listings and return immediately; the full tree is scanned
+/// in the background and announced with the `dir-ready` event. This is what
+/// keeps a 200k-entry folder from showing an empty window for seconds.
 #[tauri::command]
 async fn dir_open(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     left: String,
     right: String,
@@ -505,12 +526,12 @@ async fn dir_open(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    let slot: SharedDirSession = Arc::new(Mutex::new(None));
     {
-        let mut slot = state.dir.lock().map_err(|_| "目录会话忙".to_string())?;
-        *slot = Some(DirState {
-            id,
+        let mut dir_slot = state.dir.lock().map_err(|_| "目录会话忙".to_string())?;
+        *dir_slot = Some(DirState {
             cancel: cancel.clone(),
-            session: Mutex::new(None),
+            session: slot.clone(),
         });
     }
 
@@ -518,10 +539,15 @@ async fn dir_open(
     let r = right.clone();
     let c = cancel.clone();
     let opened = tauri::async_runtime::spawn_blocking(move || {
-        fc_core::dircmp::open(
+        fc_core::dircmp::open_shallow(
             Path::new(&l),
             Path::new(&r),
-            DirOptions::plain(),
+            DirOptions {
+                ignore_git: false,
+                // Folders compare on size + mtime like BC's "quick" mode; reading
+                // every file turned one 1000-file page into four seconds.
+                content_check: false,
+            },
             fc_core::dircmp::DEFAULT_LIMIT,
             c,
             &mut |_| {},
@@ -530,39 +556,71 @@ async fn dir_open(
     .await
     .map_err(|err| err.to_string())?;
 
-    let session = match opened {
+    let shallow = match opened {
         Ok(session) => session,
         Err(err) => {
-            if let Ok(mut slot) = state.dir.lock() {
-                *slot = None;
+            if let Ok(mut dir_slot) = state.dir.lock() {
+                *dir_slot = None;
             }
             return Err(err.to_string());
         }
     };
     if cancel.load(Ordering::Relaxed) {
-        if let Ok(mut slot) = state.dir.lock() {
-            *slot = None;
+        if let Ok(mut dir_slot) = state.dir.lock() {
+            *dir_slot = None;
         }
         return Err("已取消".to_string());
     }
 
     let info = DirOpen {
         id,
-        left: session.left_label.clone(),
-        right: session.right_label.clone(),
-        left_total: session.left_total,
-        right_total: session.right_total,
-        truncated: session.truncated,
-        elapsed_ms: session.elapsed_ms,
+        left: shallow.left_label.clone(),
+        right: shallow.right_label.clone(),
+        left_total: shallow.left_total,
+        right_total: shallow.right_total,
+        truncated: shallow.truncated,
+        elapsed_ms: shallow.elapsed_ms,
+        shallow: true,
     };
-    let mut slot = state.dir.lock().map_err(|_| "目录会话忙".to_string())?;
-    if slot.as_ref().map(|dir| dir.id) == Some(id) {
-        *slot = Some(DirState {
-            id,
-            cancel,
-            session: Mutex::new(Some(std::sync::Arc::new(Mutex::new(session)))),
-        });
-    }
+    *slot.lock().map_err(|_| "目录会话忙".to_string())? =
+        Some(Arc::new(Mutex::new(shallow)));
+
+    // Deep scan: same cancel flag, same slot. When it lands, the window reloads
+    // the root page (and with it the real per-folder status and counts).
+    let app2 = app.clone();
+    let slot2 = slot.clone();
+    let deep_left = left;
+    let deep_right = right;
+    let deep_cancel = cancel.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let scanned = fc_core::dircmp::open(
+            Path::new(&deep_left),
+            Path::new(&deep_right),
+            DirOptions {
+                ignore_git: false,
+                content_check: false,
+            },
+            fc_core::dircmp::DEFAULT_LIMIT,
+            deep_cancel.clone(),
+            &mut |_| {},
+        );
+        if deep_cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(session) = scanned {
+            let ready = DirReady {
+                id,
+                left_total: session.left_total,
+                right_total: session.right_total,
+                truncated: session.truncated,
+            };
+            if let Ok(mut guard) = slot2.lock() {
+                *guard = Some(Arc::new(Mutex::new(session)));
+            }
+            let _ = app2.emit("dir-ready", ready);
+        }
+    });
+
     Ok(info)
 }
 
