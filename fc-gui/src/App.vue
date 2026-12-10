@@ -285,7 +285,7 @@ const ROW_H = 20;
 const DIR_ROW_H = 22;
 const DIR_PAGE = 500;
 const OVERSCAN = 8;
-const ARCHIVE_EXT = /\.(zip|jar|war|apk|docx|xlsx|pptx|rar|7z)$/i;
+const TREE_ARCHIVE = /\.(zip|jar|war|apk|rar|7z)$/i;
 
 const mode = ref<Mode>("file");
 /** Set as soon as the user picks a mode by hand; until then extensions decide. */
@@ -862,6 +862,9 @@ const selectedEntry = computed(
   () => dirRawRows.value.find((entry) => entry.rel === selected.value) ?? null,
 );
 
+/** The row picked with Space as the left side of a Compare to pair. */
+const dirAnchor = ref<{ rel: string; isDir: boolean } | null>(null);
+
 let ticking = false;
 
 /** Drop the loaded tree and any in-flight page replies. */
@@ -873,6 +876,7 @@ function resetDirTree() {
   dirExpanded.value = new Set();
   dirLoading.value = new Set();
   selected.value = null;
+  dirAnchor.value = null;
   dirToken += 1;
 }
 
@@ -930,6 +934,9 @@ const IMAGE_EXT = /\.(png|jpe?g|gif|bmp|webp|ico|tiff?)$/i;
 
 /** Office and picture pairs get their own view without the user choosing. */
 function inferMode(left: string, right: string): Mode {
+  // An archive is compared as a tree, so it pairs with folders and with other
+  // archives exactly like a directory does.
+  if (TREE_ARCHIVE.test(left) || TREE_ARCHIVE.test(right)) return "dir";
   if (XLSX_EXT.test(left) && XLSX_EXT.test(right)) return "sheet";
   if (IMAGE_EXT.test(left) && IMAGE_EXT.test(right)) return "image";
   return "file";
@@ -1148,7 +1155,7 @@ async function compare() {
   if (!canCompare.value) return;
   // A folder and a file are never a pair. Archives are the exception: they are
   // opened as trees even though the filesystem calls them files.
-  if (!ARCHIVE_EXT.test(leftPath.value) && !ARCHIVE_EXT.test(rightPath.value)) {
+  if (!TREE_ARCHIVE.test(leftPath.value) && !TREE_ARCHIVE.test(rightPath.value)) {
     const [leftKind, rightKind] = await Promise.all([
       invoke<string>("path_kind", { path: leftPath.value }),
       invoke<string>("path_kind", { path: rightPath.value }),
@@ -1596,6 +1603,14 @@ function onKey(event: KeyboardEvent) {
       // Keyboard equivalent of the double-click: open the pair in a new tab.
       void openPair(entry);
     }
+  } else if (event.key === " ") {
+    event.preventDefault();
+    markForCompare();
+  } else if (event.key === "Escape") {
+    if (dirAnchor.value) {
+      dirAnchor.value = null;
+      opNote.value = "";
+    }
   }
 }
 
@@ -1606,13 +1621,57 @@ function joinPath(base: string, rel: string): string {
 
 /** Both sides must be plain folders before a row can be opened as a file pair. */
 const canOpenPairs = computed(
-  () => !ARCHIVE_EXT.test(leftPath.value) && !ARCHIVE_EXT.test(rightPath.value),
+  () => !TREE_ARCHIVE.test(leftPath.value) && !TREE_ARCHIVE.test(rightPath.value),
 );
 
 async function openPair(entry: DirEntry) {
   if (!canOpenPairs.value || entry.is_dir) return;
   const left = joinPath(leftPath.value, entry.rel);
   const right = joinPath(rightPath.value, entry.rel);
+  await openPairPaths(left, right, false);
+}
+
+/**
+ * Space or right-click marks a row as the left side; a second Space / right-click
+ * on a row of the same kind completes the pair in a new tab. This is the
+ * in-window version of Explorer's Compare to, without leaving the folder tab.
+ */
+function markForCompare(target?: DirEntry) {
+  const entry = target ?? selectedEntry.value;
+  if (!entry || entry.more) return;
+  if (!canOpenPairs.value) {
+    error.value = "归档内部的项不能单独打开，请直接比较两个归档";
+    return;
+  }
+  if (entry.status === "left_only" || entry.status === "right_only") {
+    error.value = "只有两侧都存在的项才能作为比较对象";
+    return;
+  }
+  const anchor = dirAnchor.value;
+  if (!anchor) {
+    dirAnchor.value = { rel: entry.rel, isDir: entry.is_dir };
+    error.value = "";
+    opNote.value = `已把 ${entry.rel} 作为左侧，选中另一项再按空格`;
+    return;
+  }
+  if (anchor.rel === entry.rel) {
+    dirAnchor.value = null;
+    opNote.value = "";
+    return;
+  }
+  if (anchor.isDir !== entry.is_dir) {
+    error.value = "目录和文件不能配成一对";
+    return;
+  }
+  const left = joinPath(leftPath.value, anchor.rel);
+  const right = joinPath(rightPath.value, entry.rel);
+  dirAnchor.value = null;
+  opNote.value = "";
+  void openPairPaths(left, right, anchor.isDir);
+}
+
+/** Open a comparison in its own tab, keeping the current tab untouched. */
+async function openPairPaths(left: string, right: string, dirMode: boolean) {
   // Already open in another tab: bring that one forward instead of stacking
   // duplicates on every double-click.
   const existing = tabs.value.find(
@@ -1622,8 +1681,8 @@ async function openPair(entry: DirEntry) {
     await activateTab(existing.id);
     return;
   }
-  // Keep the folder tab (paths, view, filter) as it is; the file pair opens in
-  // its own tab the way "Open in New View" does in BC.
+  // Keep the folder tab (paths, view, filter) as it is; the pair opens in its
+  // own tab the way "Open in New View" does in BC.
   const current = tabs.value.find((tab) => tab.id === activeId.value);
   if (current) snapshot(current);
   const id = newSessionId();
@@ -1632,7 +1691,7 @@ async function openPair(entry: DirEntry) {
     left,
     right,
     base: null,
-    comparator: "auto",
+    comparator: dirMode ? "dir" : "auto",
     view: "diff",
     nameFilter: "",
     pinned: false,
@@ -1668,7 +1727,7 @@ function toggleTheme() {
 let peekToken = 0;
 
 const bothPlainDirs = computed(
-  () => !ARCHIVE_EXT.test(leftPath.value) && !ARCHIVE_EXT.test(rightPath.value),
+  () => !TREE_ARCHIVE.test(leftPath.value) && !TREE_ARCHIVE.test(rightPath.value),
 );
 
 function sideHas(entry: DirEntry, side: "left" | "right"): boolean {
@@ -2049,13 +2108,21 @@ onMounted(async () => {
         class="iconbtn"
         title="全部展开"
         @click="expandAll"
-      >⊞</button>
+      >
+        <svg class="ic" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M6 6L2 2M2 5V2h3M10 10l4 4M14 11v3h-3" />
+        </svg>
+      </button>
       <button
         v-if="mode === 'dir'"
         class="iconbtn"
         title="全部折叠"
         @click="collapseAll"
-      >⊟</button>
+      >
+        <svg class="ic" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M2 2l4 4M6 3v3H3M14 14l-4-4M10 13v-3h3" />
+        </svg>
+      </button>
       <button class="iconbtn" title="交换左右" @click="swap">⇄</button>
       <button class="iconbtn" title="重新比较" :disabled="!canCompare || busy" @click="compare">⟳</button>
       <template v-if="mode === 'dir'">
@@ -2085,6 +2152,7 @@ onMounted(async () => {
         :class="{ on: activeId === tab.id }"
         :title="tab.session.left + '  ↔  ' + tab.session.right"
         @click="activateTab(tab.id)"
+        @mousedown.middle.prevent="closeTab(tab.id)"
       >
         <span class="tabicon">{{ tabIcon(tab.session) }}</span>
         <span class="tabname">{{ tabTitle(tab.session) }}</span>
@@ -2098,7 +2166,7 @@ onMounted(async () => {
     <div v-if="queueHint.length" class="queuebar">
       <span class="qk">已收到</span>
       <span class="qp" :title="queueHint[queueHint.length - 1]">{{ queueHint[queueHint.length - 1] }}</span>
-      <span class="qh">再「比较」右键另一个同类型项（文件对文件、目录对目录）；类型不同会替换这一个</span>
+      <span class="qh">这是左侧；再右键另一项「与左侧比较」（或「比较两项」）即可成对。类型不同会替换这一个</span>
       <span class="grow"></span>
       <button @click="dismissQueue">清除</button>
     </div>
@@ -2176,10 +2244,14 @@ onMounted(async () => {
 
     <div v-if="mode === 'dir' && selectedEntry" class="actionbar">
       <span class="sel" :title="selectedEntry.rel">选中 <b>{{ selectedEntry.rel }}</b></span>
-      <button @click="doCopy('l2r')">复制 →</button>
-      <button @click="askMove('l2r')">移动 →</button>
-      <button @click="doCopy('r2l')">← 复制</button>
-      <button @click="askMove('r2l')">← 移动</button>
+      <template v-if="selectedEntry.status === 'left_only'">
+        <button title="把左侧这一项补到右边" @click="doCopy('l2r')">复制 →</button>
+        <button title="复制到右边后删掉左侧原件" @click="askMove('l2r')">移动 →</button>
+      </template>
+      <template v-else-if="selectedEntry.status === 'right_only'">
+        <button title="把右侧这一项补到左边" @click="doCopy('r2l')">← 复制</button>
+        <button title="复制到左边后删掉右侧原件" @click="askMove('r2l')">← 移动</button>
+      </template>
       <button class="danger" title="删除两侧副本（目录连子树）" @click="askDelete">删除 Del</button>
       <span class="grow"></span>
       <button :class="{ on: peekOn }" title="底部实时预览所选文件" @click="togglePeek">预览</button>
@@ -2553,9 +2625,18 @@ onMounted(async () => {
               v-for="(entry, index) in dirWindow"
               :key="dirWindowStart + index"
               class="drow"
-              :class="[entry.status, { minor: entry.minor, sel: selected === entry.rel, more: !!entry.more }]"
+              :class="[
+                entry.status,
+                {
+                  minor: entry.minor,
+                  sel: selected === entry.rel,
+                  more: !!entry.more,
+                  anchor: dirAnchor !== null && dirAnchor.rel === entry.rel,
+                },
+              ]"
               @click="onRowClick(entry)"
               @dblclick="onRowDouble(entry)"
+              @contextmenu.prevent="markForCompare(entry)"
             >
               <div v-if="entry.more" class="moreline" :style="{ paddingLeft: `${entry.depth * 12}px` }">
                 {{ entry.name }}

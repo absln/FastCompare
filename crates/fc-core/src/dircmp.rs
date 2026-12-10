@@ -224,6 +224,89 @@ impl Walk {
     }
 }
 
+/// Split `a/b/c` into (`a/b`, `c`); a top-level entry has an empty parent.
+fn split_rel(rel: &str) -> (&str, &str) {
+    match rel.rsplit_once('/') {
+        Some((parent, name)) => (parent, name),
+        None => ("", rel),
+    }
+}
+
+/// Build the same parent -> children map for an archive that `Walk` builds for a
+/// folder. The manifest is flat, so one pass fills both the rows and the counts.
+fn scan_archive_side(
+    side: Side,
+    root: &Path,
+    limit: usize,
+    max_depth: Option<usize>,
+    cancel: Arc<AtomicBool>,
+    progress: &mut dyn FnMut(DirProgress),
+) -> io::Result<SideScan> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "扫描已取消"));
+    }
+    let mut source = crate::dirdiff::open_source(root)?;
+    let manifest = source.scan()?;
+    drop(source);
+
+    let mut map: BTreeMap<String, Vec<Child>> = BTreeMap::new();
+    let mut subtree: HashMap<String, usize> = HashMap::new();
+    let mut dirs: HashSet<String> = HashSet::new();
+    let mut total = 0usize;
+    let mut truncated = false;
+    dirs.insert(String::new());
+
+    for entry in manifest {
+        if total >= limit {
+            truncated = true;
+            break;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "扫描已取消"));
+        }
+        total += 1;
+        let depth = depth_of(&entry.rel);
+        let (parent, name) = split_rel(&entry.rel);
+        // A shallow session stops at the root listing: deeper entries are known
+        // to exist but are read when their folder is expanded.
+        if max_depth.is_some_and(|cap| depth > cap) {
+            continue;
+        }
+        map.entry(parent.to_string()).or_default().push(Child {
+            name: name.to_string(),
+            is_dir: entry.is_dir,
+            size: entry.size,
+            mtime: entry.mtime,
+        });
+        if entry.is_dir {
+            dirs.insert(entry.rel.clone());
+        }
+        // Count every entry towards each ancestor, so an orphan folder can say
+        // how many items live under it.
+        let mut rel = entry.rel.as_str();
+        while let Some((up, _)) = rel.rsplit_once('/') {
+            dirs.insert(up.to_string());
+            *subtree.entry(up.to_string()).or_default() += 1;
+            rel = up;
+        }
+        if total.is_multiple_of(PROGRESS_STEP) {
+            progress(DirProgress { side, scanned: total });
+        }
+    }
+
+    for list in map.values_mut() {
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    progress(DirProgress { side, scanned: total });
+    Ok(SideScan {
+        total,
+        truncated,
+        map,
+        subtree,
+        dirs,
+    })
+}
+
 fn scan_side(
     side: Side,
     root: &Path,
@@ -234,10 +317,9 @@ fn scan_side(
     progress: &mut dyn FnMut(DirProgress),
 ) -> io::Result<SideScan> {
     if !root.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} 不是文件夹：按层加载只支持真实文件夹", root.display()),
-        ));
+        // An archive is a tree too: the paged view reads its manifest instead of
+        // a folder listing, so zip/rar/7z compare against folders and each other.
+        return scan_archive_side(side, root, limit, max_depth, cancel, progress);
     }
     let mut walk = Walk {
         map: BTreeMap::new(),
@@ -507,7 +589,13 @@ impl DirSession {
                     (Some(a), Some(b)) if !a.is_dir && !b.is_dir => {
                         let same_size = a.size == b.size;
                         status = if same_size { Status::Same } else { Status::Different };
-                        if same_size && self.opts.content_check {
+                        // Archives have no path on disk to reopen, so they keep
+                        // the quick verdict (size, then mtime) only.
+                        if same_size
+                            && self.opts.content_check
+                            && self.left_root.is_dir()
+                            && self.right_root.is_dir()
+                        {
                             if budget == 0 {
                                 deferred += 1;
                             } else {

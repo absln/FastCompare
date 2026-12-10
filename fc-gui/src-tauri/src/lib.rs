@@ -886,10 +886,25 @@ struct PendingPair {
 /// A folder vs a file is never a valid pair, so the queue needs to know which
 /// side each waiting path belongs to. A path that no longer exists falls back
 /// to its trailing separator.
+/// Archives that are compared as trees, so pairing treats them like folders.
+/// Office files are zip containers but get their own comparator instead.
+fn is_tree_archive(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "zip" | "jar" | "war" | "apk" | "rar" | "7z"
+    )
+}
+
 fn path_is_dir(path: &str) -> bool {
     std::fs::metadata(path)
         .map(|meta| meta.is_dir())
         .unwrap_or_else(|_| path.ends_with('\\') || path.ends_with('/'))
+        || is_tree_archive(path)
 }
 
 /// Explorer sends one path per invocation. Keep at most one waiting path: a
@@ -958,6 +973,9 @@ fn clear_queue(state: State<'_, AppState>) {
 /// it runs instead of failing deep inside the engine.
 #[tauri::command]
 fn path_kind(path: String) -> &'static str {
+    if is_tree_archive(&path) {
+        return "dir";
+    }
     match std::fs::metadata(&path) {
         Ok(meta) if meta.is_dir() => "dir",
         Ok(_) => "file",
@@ -971,8 +989,50 @@ fn instance_file() -> std::path::PathBuf {
     std::env::temp_dir().join("fcmp-gui.port")
 }
 
+/// Explorer has two verbs: `--left` plants the comparison anchor, `--with`
+/// pairs the anchor with the picked item. Without a verb the path simply joins
+/// the queue, which is the old "pick two" flow.
+fn launch_lines(raw: &[String]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut action = "";
+    for arg in raw {
+        match arg.as_str() {
+            "--left" => {
+                action = "left";
+                continue;
+            }
+            "--with" => {
+                action = "with";
+                continue;
+            }
+            other if other.starts_with('-') => continue,
+            _ => {}
+        }
+        if action.is_empty() {
+            lines.push(arg.clone());
+        } else {
+            // A tab cannot appear in a Windows file name, so it is a safe
+            // separator between the verb and the path.
+            lines.push(format!("{action}\t{arg}"));
+        }
+        action = "";
+    }
+    lines
+}
+
+fn apply_launch(queue: &mut Vec<String>, line: &str) {
+    if let Some(path) = line.strip_prefix("left\t") {
+        queue.clear();
+        queue.push(path.to_string());
+    } else if let Some(path) = line.strip_prefix("with\t") {
+        enqueue_path(queue, path.to_string());
+    } else {
+        enqueue_path(queue, line.to_string());
+    }
+}
+
 /// Hand the paths to the instance that is already running.
-fn forward_to_running(args: &[String]) -> bool {
+fn forward_to_running(lines: &[String]) -> bool {
     let Some(port) = std::fs::read_to_string(instance_file())
         .ok()
         .and_then(|text| text.trim().parse::<u16>().ok())
@@ -983,7 +1043,7 @@ fn forward_to_running(args: &[String]) -> bool {
         return false;
     };
     use std::io::Write;
-    let payload = format!("{}\n", args.join("\n"));
+    let payload = format!("{}\n", lines.join("\n"));
     stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok()
 }
 
@@ -1006,7 +1066,7 @@ fn start_listener(queue: Queue) {
             let _ = std::io::Read::read_to_string(&mut stream, &mut payload);
             if let Ok(mut queue) = queue.lock() {
                 for line in payload.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                    enqueue_path(&mut queue, line.to_string());
+                    apply_launch(&mut queue, line);
                 }
             }
         }
@@ -1015,14 +1075,12 @@ fn start_listener(queue: Queue) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // `fcmp-gui.exe <left> <right>` preloads a comparison; a single path (what
-    // Explorer's context menu sends) waits in the queue for its partner.
-    let args: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|a| !a.starts_with('-'))
-        .collect();
+    // `fcmp-gui.exe <left> <right>` preloads a comparison; `--left` / `--with`
+    // are the two Explorer verbs, and a bare path waits for its partner.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let lines = launch_lines(&args);
 
-    if !args.is_empty() && forward_to_running(&args) {
+    if !lines.is_empty() && forward_to_running(&lines) {
         // Another window already owns this session: it got the paths, we exit.
         return;
     }
@@ -1033,8 +1091,8 @@ pub fn run() {
     // Both shapes go into the same queue: two paths are a ready pair, one path
     // waits for its partner.
     if let Ok(mut guard) = queue.lock() {
-        for arg in args.iter().take(2) {
-            enqueue_path(&mut guard, arg.clone());
+        for line in lines.iter().take(2) {
+            apply_launch(&mut guard, line);
         }
     }
 
@@ -1151,5 +1209,49 @@ mod queue_tests {
         enqueue_path(&mut queue, dir("b"));
         enqueue_path(&mut queue, dir("c"));
         assert_eq!(queue, vec![dir("c")]);
+    }
+
+    #[test]
+    fn an_archive_pairs_with_a_folder() {
+        let mut queue = Vec::new();
+        enqueue_path(&mut queue, dir("docs"));
+        enqueue_path(&mut queue, r"C:\tmp\pack.zip".to_string());
+        assert_eq!(queue.len(), 2);
+        assert!(path_is_dir(r"C:\tmp\pack.zip"));
+        assert_eq!(path_kind(r"C:\tmp\pack.zip".to_string()), "dir");
+    }
+
+    #[test]
+    fn an_office_file_is_not_a_tree() {
+        assert!(!path_is_dir(r"C:\tmp\report.docx"));
+        assert_eq!(path_kind(r"C:\tmp\report.docx".to_string()), "missing");
+    }
+
+    #[test]
+    fn the_left_verb_replaces_the_anchor() {
+        let mut queue = Vec::new();
+        enqueue_path(&mut queue, file("old"));
+        apply_launch(&mut queue, "left\tC:\\tmp\\a.txt");
+        assert_eq!(queue, vec![r"C:\tmp\a.txt".to_string()]);
+    }
+
+    #[test]
+    fn the_with_verb_completes_the_pair() {
+        let mut queue = Vec::new();
+        apply_launch(&mut queue, "left\tC:\\tmp\\a");
+        apply_launch(&mut queue, "with\tC:\\tmp\\b");
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn flags_are_encoded_for_the_running_instance() {
+        let raw: Vec<String> = ["--left", r"C:\tmp\a", "--with", r"C:\tmp\b"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            launch_lines(&raw),
+            vec!["left\tC:\\tmp\\a".to_string(), "with\tC:\\tmp\\b".to_string()]
+        );
     }
 }

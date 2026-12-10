@@ -318,3 +318,52 @@ fn shallow_open_lists_folders_first_and_deep_open_fills_them() {
     let deep = open(&left, &right, DirOptions::plain());
     assert!(!deep.shallow);
 }
+fn zip_tree(path: &std::path::Path, files: &[(&str, &[u8])]) {
+    use std::io::Write;
+    let file = fs::File::create(path).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default();
+    for (name, body) in files {
+        writer.start_file(*name, opts).unwrap();
+        writer.write_all(body).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+#[test]
+fn an_archive_lists_like_a_folder() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir_all(folder.join("sub")).unwrap();
+    fs::write(folder.join("a.txt"), b"a\n").unwrap();
+    fs::write(folder.join("sub/b.txt"), b"bb\n").unwrap();
+
+    let archive = dir.path().join("pack.zip");
+    zip_tree(&archive, &[("a.txt", b"a\n"), ("sub/b.txt", b"bb\n")]);
+
+    let mut s = open(&archive, &folder, DirOptions::plain());
+    let page = root(&mut s);
+    assert_eq!(by_name(&page, "a.txt").status, Status::Same);
+    assert_eq!(by_name(&page, "sub").status, Status::Same);
+    assert_eq!(by_name(&page, "sub").children, 1);
+
+    let sub = s.children("sub", 0, 100).expect("sub should list");
+    assert_eq!(sub.entries.len(), 1);
+    assert_eq!(sub.entries[0].name, "b.txt");
+    assert_eq!(sub.entries[0].status, Status::Same);
+}
+
+#[test]
+fn an_archive_and_a_folder_report_a_size_change() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let folder = dir.path().join("folder");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.txt"), b"longer\n").unwrap();
+
+    let archive = dir.path().join("pack.zip");
+    zip_tree(&archive, &[("a.txt", b"x\n")]);
+
+    let mut s = open(&archive, &folder, DirOptions::plain());
+    let page = root(&mut s);
+    assert_eq!(by_name(&page, "a.txt").status, Status::Different);
+}

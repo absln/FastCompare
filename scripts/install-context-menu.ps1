@@ -10,6 +10,10 @@
 # Right-click one file or folder, then another: every click forwards its path to
 # the window that is already open (or starts it), and the second click completes
 # the pair. Selecting two items at once sends both paths in a single call.
+#
+# Two extra verbs implement Compare to: 「选为左侧」 plants the anchor and
+# 「与左侧比较」 pairs the anchor with the item just right-clicked, which opens a
+# new comparison tab no matter what the current tab is showing.
 
 param(
     [string]$Exe = "",
@@ -23,7 +27,9 @@ if (-not $Exe) {
     $Exe = Join-Path $root "fc-gui\src-tauri\target\release\fcmp-gui.exe"
 }
 
-$label = "在 fcmp 中比较"
+$label = "比较两项（fcmp）"
+$leftLabel = "选为左侧（fcmp）"
+$withLabel = "与左侧比较（fcmp）"
 # `*` would be read as a wildcard by the registry provider, so the keys are
 # handled through the .NET API instead, which takes plain literal names.
 $parents = @(
@@ -36,13 +42,15 @@ $hkcu = [Microsoft.Win32.Registry]::CurrentUser
 if ($Uninstall) {
     $removed = 0
     foreach ($parent in $parents) {
-        $key = "$parent\fcmp"
-        try {
-            $hkcu.DeleteSubKeyTree($key, $false)
-            $removed++
-        }
-        catch [System.ArgumentException] {
-            # Nothing registered for this parent.
+        foreach ($verb in @("fcmp", "fcmp.left", "fcmp.with")) {
+            $key = "$parent\$verb"
+            try {
+                $hkcu.DeleteSubKeyTree($key, $false)
+                $removed++
+            }
+            catch [System.ArgumentException] {
+                # Nothing registered for this parent.
+            }
         }
     }
     Write-Host "已移除 $removed 个右键菜单项。"
@@ -66,13 +74,35 @@ foreach ($parent in $parents) {
     $command = $hkcu.CreateSubKey("$parent\fcmp\command")
     $command.SetValue("", "`"$exe`" %*")
     $command.Close()
+
+    # Compare to: first verb plants the left side, second verb completes it.
+    $verb = $hkcu.CreateSubKey("$parent\fcmp.left")
+    $verb.SetValue("", $leftLabel)
+    $verb.SetValue("Icon", "$exe,0")
+    $verb.SetValue("MultiSelectModel", "Player")
+    $verb.Close()
+    $command = $hkcu.CreateSubKey("$parent\fcmp.left\command")
+    $command.SetValue("", "`"$exe`" --left `"%1`"")
+    $command.Close()
+
+    $verb = $hkcu.CreateSubKey("$parent\fcmp.with")
+    $verb.SetValue("", $withLabel)
+    $verb.SetValue("Icon", "$exe,0")
+    $verb.SetValue("MultiSelectModel", "Player")
+    $verb.Close()
+    $command = $hkcu.CreateSubKey("$parent\fcmp.with\command")
+    $command.SetValue("", "`"$exe`" --with `"%1`"")
+    $command.Close()
 }
 
 Write-Host "已注册右键菜单，使用 $exe"
 foreach ($parent in $parents) {
-    $key = $hkcu.OpenSubKey("$parent\fcmp\command")
-    Write-Host "  $parent\fcmp"
-    Write-Host "    -> $($key.GetValue(''))"
-    $key.Close()
+    foreach ($verb in @("fcmp", "fcmp.left", "fcmp.with")) {
+        $key = $hkcu.OpenSubKey("$parent\$verb\command")
+        Write-Host "  $parent\$verb"
+        Write-Host "    -> $($key.GetValue(''))"
+        $key.Close()
+    }
 }
-Write-Host "在资源管理器里对第一个文件或目录右键「$label」，再对第二个做同样操作。"
+Write-Host "对第一个文件或目录右键「$leftLabel」，再对第二个右键「$withLabel」，即在新标签页比较。"
+Write-Host "也可以直接连选两项右键「$label」。"

@@ -472,6 +472,25 @@ body {
   background: var(--sel);
 }
 
+/* The row picked with Space as the left side of a Compare to pair. */
+.drow.anchor {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.iconbtn .ic {
+  width: 14px;
+  height: 14px;
+  display: block;
+  margin: 0 auto;
+}
+
+.iconbtn .ic path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: square;
+}
+
 .drow .side {
   display: grid;
   grid-template-columns: 14px minmax(0, 1fr) 84px 118px;
