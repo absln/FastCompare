@@ -1616,8 +1616,8 @@ async function openPair(entry: DirEntry) {
     await activateTab(existing.id);
     return;
   }
-  // Keep the folder tab (paths, filter, expanded folders) as it is; the file
-  // pair opens in its own tab the way "Open in New View" does in BC.
+  // Keep the folder tab (paths, view, filter) as it is; the file pair opens in
+  // its own tab the way "Open in New View" does in BC.
   const current = tabs.value.find((tab) => tab.id === activeId.value);
   if (current) snapshot(current);
   const id = newSessionId();
