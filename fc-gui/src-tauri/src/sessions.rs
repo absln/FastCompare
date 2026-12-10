@@ -127,7 +127,13 @@ impl SessionStore {
         }
         record.updated_at = now_millis();
         match file.recent.iter_mut().find(|item| item.id == record.id) {
-            Some(slot) => *slot = record,
+            Some(slot) => {
+                // An automatic save never clears a name the user typed.
+                if record.name.is_none() {
+                    record.name = slot.name.take();
+                }
+                *slot = record;
+            }
             None => {
                 // The same pair compared twice is one session, not two rows.
                 if let Some(slot) = file.recent.iter_mut().find(|item| {
@@ -136,6 +142,9 @@ impl SessionStore {
                         && item.comparator == record.comparator
                 }) {
                     let pinned = slot.pinned || record.pinned;
+                    if record.name.is_none() {
+                        record.name = slot.name.take();
+                    }
                     *slot = record;
                     slot.pinned = pinned;
                 } else {
@@ -172,8 +181,28 @@ impl SessionStore {
             .map_err(|_| "会话库正忙，稍后再试".to_string())?;
         if let Some(item) = file.recent.iter_mut().find(|item| item.id == id) {
             item.pinned = pinned;
-            item.updated_at = now_millis();
         }
+        self.save(&file)
+    }
+
+    /// Set or clear the display name. Renaming does not count as using the
+    /// session, so it must not move the row into a newer date group.
+    pub fn rename(&self, id: &str, name: Option<&str>) -> Result<(), String> {
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| "会话库正忙，稍后再试".to_string())?;
+        let item = file
+            .recent
+            .iter_mut()
+            .find(|item| item.id == id)
+            .ok_or_else(|| "会话不存在，可能已被删除".to_string())?;
+        let cleaned: String = name.unwrap_or("").trim().chars().take(200).collect();
+        item.name = if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        };
         self.save(&file)
     }
 
@@ -256,6 +285,45 @@ mod tests {
         let list = store.list();
         assert!(list.iter().any(|item| item.id == "old"));
         assert!(list.len() <= MAX_RECENT + 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pinning_does_not_move_the_session_to_today() {
+        let path = temp_path("pin-time");
+        let _ = fs::remove_file(&path);
+        let store = SessionStore::load(&path);
+        store.upsert(record("a", "/l", "/r")).unwrap();
+        let before = store.list()[0].updated_at;
+        store.pin("a", true).unwrap();
+        assert_eq!(store.list()[0].updated_at, before);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_typed_name_survives_reload_and_automatic_saves() {
+        let path = temp_path("rename");
+        let _ = fs::remove_file(&path);
+        let store = SessionStore::load(&path);
+        store.upsert(record("a", "/l", "/r")).unwrap();
+        store.rename("a", Some("  发布前对比  ")).unwrap();
+        // The tab saves again while the user is comparing; that save has no name.
+        store.upsert(record("a", "/l", "/r")).unwrap();
+        let list = SessionStore::load(&path).list();
+        assert_eq!(list[0].name.as_deref(), Some("发布前对比"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clearing_a_name_falls_back_to_the_paths() {
+        let path = temp_path("clear");
+        let _ = fs::remove_file(&path);
+        let store = SessionStore::load(&path);
+        store.upsert(record("a", "/l", "/r")).unwrap();
+        store.rename("a", Some("临时")).unwrap();
+        store.rename("a", Some("   ")).unwrap();
+        assert!(store.list()[0].name.is_none());
+        assert!(store.rename("missing", Some("x")).is_err());
         let _ = fs::remove_file(&path);
     }
 }

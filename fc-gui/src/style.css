@@ -1698,6 +1698,48 @@ body {
   border-color: var(--grid);
 }
 
+.sessblock + .sessblock {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--grid);
+}
+
+.sessblock.starred h2 {
+  color: var(--accent);
+}
+
+.sessday {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 14px 0 4px;
+  color: var(--dim);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.sessday span {
+  font-size: 10px;
+  opacity: 0.7;
+}
+
+.sessday:first-of-type {
+  margin-top: 8px;
+}
+
+.sessrename {
+  flex: 1;
+  min-width: 0;
+  margin: 0 4px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 12px;
+}
+
 @media (max-width: 900px) {
   .home {
     grid-template-columns: minmax(0, 1fr);

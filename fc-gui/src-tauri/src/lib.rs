@@ -1073,6 +1073,15 @@ fn session_pin(
 ) -> Result<(), String> {
     store.pin(&id, pinned)
 }
+
+#[tauri::command]
+fn session_rename(
+    store: State<'_, sessions::SessionStore>,
+    id: String,
+    name: Option<String>,
+) -> Result<(), String> {
+    store.rename(&id, name.as_deref())
+}
 fn parse_direction(raw: &str) -> Result<fc_core::Direction, String> {
     fc_core::Direction::parse(raw).ok_or_else(|| "方向必须是 l2r 或 r2l".to_string())
 }
@@ -1825,7 +1834,8 @@ pub fn run() {
             session_list,
             session_upsert,
             session_delete,
-            session_pin
+            session_pin,
+            session_rename
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

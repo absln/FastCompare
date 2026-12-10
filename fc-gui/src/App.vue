@@ -371,9 +371,10 @@ function newSessionId() {
 }
 
 /** The record a tab would store if the window closed right now. */
-function currentRecord(id: string, pinned = false): SessionRecord {
+function currentRecord(id: string, pinned = false, name: string | null = null): SessionRecord {
   return {
     id,
+    name,
     left: leftPath.value,
     right: rightPath.value,
     base: basePath.value || null,
@@ -389,7 +390,7 @@ function currentRecord(id: string, pinned = false): SessionRecord {
 }
 
 function snapshot(tab: TabState) {
-  tab.session = currentRecord(tab.id, tab.session.pinned);
+  tab.session = currentRecord(tab.id, tab.session.pinned, tab.session.name ?? null);
 }
 
 function applyRecord(record: SessionRecord) {
@@ -434,7 +435,7 @@ async function persistSession() {
   if (activeId.value === "home") return;
   const tab = tabs.value.find((item) => item.id === activeId.value);
   if (!tab) return;
-  const record = currentRecord(tab.id, tab.session.pinned);
+  const record = currentRecord(tab.id, tab.session.pinned, tab.session.name ?? null);
   tab.session = record;
   try {
     await invoke("session_upsert", { record });
@@ -550,7 +551,109 @@ async function forgetSession(record: SessionRecord) {
   }
 }
 
+/* ------------------------------------------------- rename, starred list, date groups */
+
+const renamingId = ref<string | null>(null);
+const renameText = ref("");
+
+function beginRename(record: SessionRecord) {
+  renamingId.value = record.id;
+  renameText.value = record.name ?? "";
+  nextTick(() => {
+    const input = document.getElementById(`sess-rename-${record.id}`) as HTMLInputElement | null;
+    input?.focus();
+    input?.select();
+  });
+}
+
+function cancelRename() {
+  renamingId.value = null;
+  renameText.value = "";
+}
+
+function finishRenameInput(event: Event) {
+  (event.target as HTMLInputElement | null)?.blur();
+}
+
+async function commitRename(record: SessionRecord) {
+  if (renamingId.value !== record.id) return;
+  const cleaned = renameText.value.trim();
+  const before = (record.name ?? "").trim();
+  cancelRename();
+  if (cleaned === before) return;
+  try {
+    await invoke("session_rename", { id: record.id, name: cleaned || null });
+    const tab = tabs.value.find((item) => item.id === record.id);
+    if (tab) tab.session.name = cleaned || null;
+    await loadSessions();
+  } catch (err) {
+    error.value = String(err);
+  }
+}
+
+function sessionStamp(record: SessionRecord): number {
+  return record.updatedAt || record.createdAt || 0;
+}
+
+function dayStart(d: Date): number {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+function dayLabel(stamp: number): string {
+  if (!stamp) return "较早";
+  const date = new Date(stamp);
+  if (Number.isNaN(date.getTime())) return "较早";
+  const today = dayStart(new Date());
+  const thatDay = dayStart(date);
+  const days = Math.round((today - thatDay) / 86_400_000);
+  if (days === 0) return "今天";
+  if (days === 1) return "昨天";
+  const sameYear = date.getFullYear() === new Date().getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, "0");
+  const dd = String(date.getDate()).padStart(2, "0");
+  return sameYear ? `${mm} 月 ${dd} 日` : `${date.getFullYear()} 年 ${mm} 月 ${dd} 日`;
+}
+
+const starredSessions = computed(() =>
+  sessions.value
+    .filter((record) => record.pinned)
+    .slice()
+    .sort((a, b) => sessionStamp(b) - sessionStamp(a)),
+);
+
+interface SessionDayGroup {
+  key: string;
+  label: string;
+  items: SessionRecord[];
+}
+
+/** Recent (non-starred) sessions, newest first, cut at local calendar days. */
+const recentGroups = computed<SessionDayGroup[]>(() => {
+  const groups: SessionDayGroup[] = [];
+  const sorted = sessions.value
+    .filter((record) => !record.pinned)
+    .slice()
+    .sort((a, b) => sessionStamp(b) - sessionStamp(a));
+  for (const record of sorted) {
+    const date = new Date(sessionStamp(record));
+    const key = Number.isNaN(date.getTime())
+      ? "older"
+      : `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+    let group = groups[groups.length - 1];
+    if (!group || group.key !== key) {
+      group = { key, label: dayLabel(sessionStamp(record)), items: [] };
+      groups.push(group);
+    }
+    group.items.push(record);
+  }
+  return groups;
+});
+
+const recentCount = computed(() => sessions.value.length - starredSessions.value.length);
+
 function tabTitle(record: SessionRecord) {
+  const custom = record.name?.trim();
+  if (custom) return custom;
   const short = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
   return `${short(record.left)} ↔ ${short(record.right)}`;
 }
@@ -2686,24 +2789,76 @@ onMounted(async () => {
       </div>
 
       <div class="home-recent">
-        <h2>最近会话 <span class="count">{{ sessions.length }}</span></h2>
-        <p v-if="!sessions.length" class="home-empty">还没有会话。比较过一次之后，这里会留下左右路径、比较器与过滤器。</p>
-        <ul class="sesslist">
-          <li v-for="record in sessions" :key="record.id" :class="{ pinned: record.pinned }">
-            <button class="sessmain" :title="record.left + '  ↔  ' + record.right" @click="openRecord(record)">
-              <span class="sessicon">{{ tabIcon(record) }}</span>
-              <span class="sesspaths">
-                <b>{{ tabTitle(record) }}</b>
-                <small :title="record.left + '\n' + record.right">{{ record.left }} ↔ {{ record.right }}</small>
-                <small class="sessmeta">{{ comparatorLabel(record.comparator) }}<template v-if="record.nameFilter"> · 过滤器 {{ record.nameFilter }}</template></small>
-              </span>
-            </button>
-            <button class="sessact" :title="record.pinned ? '取消固定' : '固定，不被最近 50 条挤掉'" @click="togglePin(record)">
-              {{ record.pinned ? "★" : "☆" }}
-            </button>
-            <button class="sessact" title="从列表移除（不删文件）" @click="forgetSession(record)">✕</button>
-          </li>
-        </ul>
+        <div v-if="starredSessions.length" class="sessblock starred">
+          <h2>★ 已加星 <span class="count">{{ starredSessions.length }}</span></h2>
+          <ul class="sesslist">
+            <li v-for="record in starredSessions" :key="record.id" :class="{ pinned: true }">
+              <button v-if="renamingId !== record.id" class="sessmain" :title="record.left + '  ↔  ' + record.right" @click="openRecord(record)">
+                <span class="sessicon">{{ tabIcon(record) }}</span>
+                <span class="sesspaths">
+                  <b>{{ tabTitle(record) }}</b>
+                  <small :title="record.left + '\n' + record.right">{{ record.left }} ↔ {{ record.right }}</small>
+                  <small class="sessmeta">{{ comparatorLabel(record.comparator) }}<template v-if="record.nameFilter"> · 过滤器 {{ record.nameFilter }}</template></small>
+                </span>
+              </button>
+              <input
+                v-if="renamingId === record.id"
+                :id="`sess-rename-${record.id}`"
+                v-model="renameText"
+                class="sessrename"
+                maxlength="120"
+                placeholder="会话名称，留空则用路径"
+                @click.stop
+                @keyup.enter="($event.target as HTMLInputElement).blur()"
+                @keyup.esc="cancelRename"
+                @blur="commitRename(record)"
+              />
+              <button v-else class="sessact" title="重命名" @click.stop="beginRename(record)">✎</button>
+              <button class="sessact" :title="record.pinned ? '取消固定' : '固定，不被最近 50 条挤掉'" @click="togglePin(record)">
+                {{ record.pinned ? "★" : "☆" }}
+              </button>
+              <button class="sessact" title="从列表移除（不删文件）" @click="forgetSession(record)">✕</button>
+            </li>
+          </ul>
+        </div>
+
+        <div class="sessblock">
+          <h2>最近会话 <span class="count">{{ recentCount }}</span></h2>
+          <p v-if="!sessions.length" class="home-empty">还没有会话。比较过一次之后，这里会留下左右路径、比较器与过滤器。</p>
+          <p v-else-if="!recentCount" class="home-empty">没有未加星的会话。</p>
+          <template v-for="group in recentGroups" :key="group.key">
+            <h3 class="sessday">{{ group.label }} <span>{{ group.items.length }}</span></h3>
+            <ul class="sesslist">
+              <li v-for="record in group.items" :key="record.id">
+                <button v-if="renamingId !== record.id" class="sessmain" :title="record.left + '  ↔  ' + record.right" @click="openRecord(record)">
+                  <span class="sessicon">{{ tabIcon(record) }}</span>
+                  <span class="sesspaths">
+                    <b>{{ tabTitle(record) }}</b>
+                    <small :title="record.left + '\n' + record.right">{{ record.left }} ↔ {{ record.right }}</small>
+                    <small class="sessmeta">{{ comparatorLabel(record.comparator) }}<template v-if="record.nameFilter"> · 过滤器 {{ record.nameFilter }}</template></small>
+                  </span>
+                </button>
+                <input
+                  v-if="renamingId === record.id"
+                  :id="`sess-rename-${record.id}`"
+                  v-model="renameText"
+                  class="sessrename"
+                  maxlength="120"
+                  placeholder="会话名称，留空则用路径"
+                  @click.stop
+                  @keyup.enter="finishRenameInput"
+                  @keyup.esc="cancelRename"
+                  @blur="commitRename(record)"
+                />
+                <button v-else class="sessact" title="重命名" @click.stop="beginRename(record)">✎</button>
+                <button class="sessact" :title="record.pinned ? '取消固定' : '固定，不被最近 50 条挤掉'" @click="togglePin(record)">
+                  {{ record.pinned ? "★" : "☆" }}
+                </button>
+                <button class="sessact" title="从列表移除（不删文件）" @click="forgetSession(record)">✕</button>
+              </li>
+            </ul>
+          </template>
+        </div>
       </div>
     </section>
 
