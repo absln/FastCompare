@@ -1605,9 +1605,37 @@ const canOpenPairs = computed(
 
 async function openPair(entry: DirEntry) {
   if (!canOpenPairs.value || entry.is_dir) return;
-  mode.value = "file";
-  leftPath.value = joinPath(leftPath.value, entry.rel);
-  rightPath.value = joinPath(rightPath.value, entry.rel);
+  const left = joinPath(leftPath.value, entry.rel);
+  const right = joinPath(rightPath.value, entry.rel);
+  // Already open in another tab: bring that one forward instead of stacking
+  // duplicates on every double-click.
+  const existing = tabs.value.find(
+    (tab) => tab.session.left === left && tab.session.right === right,
+  );
+  if (existing) {
+    await activateTab(existing.id);
+    return;
+  }
+  // Keep the folder tab (paths, filter, expanded folders) as it is; the file
+  // pair opens in its own tab the way "Open in New View" does in BC.
+  const current = tabs.value.find((tab) => tab.id === activeId.value);
+  if (current) snapshot(current);
+  const id = newSessionId();
+  const record: SessionRecord = {
+    id,
+    left,
+    right,
+    base: null,
+    comparator: "auto",
+    view: "diff",
+    nameFilter: "",
+    pinned: false,
+    createdAt: 0,
+    updatedAt: 0,
+  };
+  tabs.value.push({ id, session: record });
+  activeId.value = id;
+  applyRecord(record);
   await compare();
 }
 
