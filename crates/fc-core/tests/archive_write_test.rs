@@ -51,6 +51,156 @@ fn sevenz_members(path: &Path) -> Vec<(String, Option<Vec<u8>>)> {
 }
 
 #[test]
+fn rar_keeps_untouched_file_and_directory_times() {
+    use rar_rs::{ArchiveWriter, EntryWriteOptions};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("times.rar");
+    let file = temp.path().join("keep.txt");
+    std::fs::write(&file, b"keep").unwrap();
+    let dir = temp.path().join("tree");
+    std::fs::create_dir(&dir).unwrap();
+    let file_stamp = filetime::FileTime::from_unix_time(1_700_000_100, 0);
+    let dir_stamp = filetime::FileTime::from_unix_time(1_700_000_200, 0);
+    filetime::set_file_mtime(&file, file_stamp).unwrap();
+    filetime::set_file_mtime(&dir, dir_stamp).unwrap();
+
+    let mut writer = ArchiveWriter::create(&path).unwrap();
+    writer
+        .add_path_as(&file, "keep.txt", EntryWriteOptions::default())
+        .unwrap();
+    writer.add_directory(&dir, "tree").unwrap();
+    writer
+        .add_bytes("drop.txt", b"drop", EntryWriteOptions::default())
+        .unwrap();
+    writer.finish().unwrap();
+
+    update_archive_entries(
+        &path,
+        &[("added.txt".to_string(), b"added".to_vec())],
+        &["drop.txt".to_string()],
+    )
+    .unwrap();
+
+    let reader = rar_rs::ArchiveReader::open(&path).unwrap();
+    let stamps: Vec<(String, bool, u32)> = reader
+        .entries()
+        .map(|entry| {
+            let meta = entry.metadata();
+            (meta.name().to_string(), meta.is_dir(), meta.mtime())
+        })
+        .collect();
+    let keep = stamps
+        .iter()
+        .find(|(name, _, _)| name == "keep.txt")
+        .unwrap();
+    assert!(!keep.1);
+    assert_eq!(keep.2, 1_700_000_100);
+    let tree = stamps.iter().find(|(name, _, _)| name == "tree").unwrap();
+    assert!(tree.1);
+    assert_eq!(tree.2, 1_700_000_200);
+}
+
+#[test]
+fn sevenz_keeps_untouched_file_time() {
+    use sevenz_rust::{SevenZArchiveEntry, SevenZWriter};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("times.7z");
+    let file_stamp = 116_444_736_000_000_000u64 + 1_700_000_100 * 10_000_000;
+    let mut writer = SevenZWriter::create(&path).unwrap();
+    let mut file_entry = SevenZArchiveEntry::new();
+    file_entry.name = "keep.txt".to_string();
+    file_entry.has_stream = true;
+    file_entry.has_last_modified_date = true;
+    file_entry.last_modified_date = file_stamp.into();
+    writer
+        .push_archive_entry(file_entry, Some(Cursor::new(b"keep".to_vec())))
+        .unwrap();
+    writer
+        .push_archive_entry(
+            {
+                let mut entry = SevenZArchiveEntry::new();
+                entry.name = "drop.txt".to_string();
+                entry.has_stream = true;
+                entry
+            },
+            Some(Cursor::new(b"drop".to_vec())),
+        )
+        .unwrap();
+    writer.finish().unwrap();
+
+    update_archive_entries(
+        &path,
+        &[("added.txt".to_string(), b"added".to_vec())],
+        &["drop.txt".to_string()],
+    )
+    .unwrap();
+
+    let reader = sevenz_rust::SevenZReader::open(&path, sevenz_rust::Password::empty()).unwrap();
+    let stamps: Vec<_> = reader
+        .archive()
+        .files
+        .iter()
+        .map(|entry| {
+            (
+                entry.name().to_string(),
+                entry.is_directory,
+                entry.has_last_modified_date,
+                entry.last_modified_date,
+            )
+        })
+        .collect();
+    let keep = stamps
+        .iter()
+        .find(|(name, _, _, _)| name == "keep.txt")
+        .unwrap();
+    assert!(!keep.1);
+    assert!(keep.2);
+    assert_eq!(keep.3.to_raw(), file_stamp);
+}
+
+#[test]
+fn rar_progress_can_be_cancelled_without_touching_the_original() {
+    use fc_core::archive::update_archive_entries_with_progress;
+    use rar_rs::{ArchiveWriter, EntryWriteOptions};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("cancel.rar");
+    let mut writer = ArchiveWriter::create(&path).unwrap();
+    for (name, body) in [
+        ("one.txt", b"one".as_slice()),
+        ("two.txt", b"two".as_slice()),
+        ("three.txt", b"three".as_slice()),
+        ("four.txt", b"four".as_slice()),
+    ] {
+        writer
+            .add_bytes(name, body, EntryWriteOptions::default())
+            .unwrap();
+    }
+    writer.finish().unwrap();
+
+    let mut seen = Vec::new();
+    let result = update_archive_entries_with_progress(
+        &path,
+        &[("added.txt".to_string(), b"added".to_vec())],
+        &[],
+        &mut |step| {
+            seen.push((step.done, step.total, step.name));
+            step.done < 2
+        },
+    );
+    let err = result.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(seen.first().map(|step| step.1), Some(5));
+    assert_eq!(seen.last().map(|step| step.0), Some(2));
+
+    let members = rar_members(&path);
+    let names: Vec<_> = members.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, vec!["one.txt", "two.txt", "three.txt", "four.txt"]);
+}
+
+#[test]
 fn rar_is_rebuilt_with_replacements_and_subtree_removal() {
     use rar_rs::{ArchiveWriter, EntryWriteOptions};
 

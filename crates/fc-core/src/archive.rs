@@ -25,6 +25,40 @@ pub enum ArchiveFormat {
     SevenZ,
 }
 
+/// One step of a long archive rewrite. `done` counts finished members and
+/// `total` counts every member the rewrite will touch, so frontends can show a
+/// real progress bar instead of an indeterminate spinner.
+#[derive(Debug, Clone)]
+pub struct ArchiveProgress {
+    pub done: usize,
+    pub total: usize,
+    pub name: String,
+}
+
+/// Callback used while rebuilding an archive. Returning `false` aborts the
+/// rewrite before the sibling temp file replaces the original.
+pub type ArchiveProgressFn<'a> = dyn FnMut(ArchiveProgress) -> bool + 'a;
+
+fn archive_step(
+    progress: &mut ArchiveProgressFn<'_>,
+    done: usize,
+    total: usize,
+    name: &str,
+) -> std::io::Result<()> {
+    if progress(ArchiveProgress {
+        done,
+        total,
+        name: name.to_string(),
+    }) {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "已取消归档写入",
+        ))
+    }
+}
+
 /// Detect the writer for a tree archive by extension.
 pub fn archive_format(path: &Path) -> Option<ArchiveFormat> {
     let ext = path
@@ -296,10 +330,21 @@ fn zip_io(path: &Path, err: std::io::Error) -> std::io::Error {
 /// Replace one member (or remove it when `bytes` is `None`) in any writable
 /// archive container. Callers that need rollback snapshot the file first.
 pub fn update_archive_entry(path: &Path, rel: &str, bytes: Option<&[u8]>) -> std::io::Result<()> {
+    update_archive_entry_with_progress(path, rel, bytes, &mut |_| true)
+}
+
+/// Same as [`update_archive_entry`], but reports every finished member and
+/// stops when the callback returns `false`.
+pub fn update_archive_entry_with_progress(
+    path: &Path,
+    rel: &str,
+    bytes: Option<&[u8]>,
+    progress: &mut ArchiveProgressFn<'_>,
+) -> std::io::Result<()> {
     let writes = bytes
         .map(|data| vec![(rel.to_string(), data.to_vec())])
         .unwrap_or_default();
-    update_archive_entries(path, &writes, &[rel.to_string()])
+    update_archive_entries_with_progress(path, &writes, &[rel.to_string()], progress)
 }
 
 /// Rewrite one archive with a batch of members added/replaced and another set
@@ -311,10 +356,24 @@ pub fn update_archive_entries(
     writes: &[(String, Vec<u8>)],
     remove: &[String],
 ) -> std::io::Result<()> {
+    update_archive_entries_with_progress(path, writes, remove, &mut |_| true)
+}
+
+/// [`update_archive_entries`] with a progress/cancel callback. The original
+/// archive is untouched until the new container is complete, so cancelling is
+/// always safe.
+pub fn update_archive_entries_with_progress(
+    path: &Path,
+    writes: &[(String, Vec<u8>)],
+    remove: &[String],
+    progress: &mut ArchiveProgressFn<'_>,
+) -> std::io::Result<()> {
     match archive_format(path) {
-        Some(ArchiveFormat::Zip) => update_zip_entries(path, writes, remove),
-        Some(ArchiveFormat::Rar) => update_rar_entries(path, writes, remove),
-        Some(ArchiveFormat::SevenZ) => update_sevenz_entries(path, writes, remove),
+        Some(ArchiveFormat::Zip) => {
+            update_zip_entries_with_progress(path, writes, remove, progress)
+        }
+        Some(ArchiveFormat::Rar) => update_rar_entries(path, writes, remove, progress),
+        Some(ArchiveFormat::SevenZ) => update_sevenz_entries(path, writes, remove, progress),
         None => Err(archive_error(
             path,
             "只支持写入 zip / rar / 7z 归档".to_string(),
@@ -343,8 +402,20 @@ pub fn update_zip_entries(
     writes: &[(String, Vec<u8>)],
     remove: &[String],
 ) -> std::io::Result<()> {
+    update_zip_entries_with_progress(path, writes, remove, &mut |_| true)
+}
+
+/// [`update_zip_entries`] with a progress/cancel callback.
+pub fn update_zip_entries_with_progress(
+    path: &Path,
+    writes: &[(String, Vec<u8>)],
+    remove: &[String],
+    progress: &mut ArchiveProgressFn<'_>,
+) -> std::io::Result<()> {
     let file = File::open(path).map_err(|err| zip_io(path, err))?;
     let mut archive = ZipArchive::new(BufReader::new(file)).map_err(zip_err)?;
+    let total = archive.len() + writes.len();
+    let mut done = 0usize;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temp = NamedTempFile::new_in(parent).map_err(|err| zip_io(parent, err))?;
 
@@ -353,8 +424,10 @@ pub fn update_zip_entries(
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index).map_err(zip_err)?;
             let name = entry.name().to_string();
+            archive_step(progress, done, total, &name)?;
             let options = entry_options(&entry);
             if is_removed(&name, remove) {
+                done += 1;
                 continue;
             }
             if writes
@@ -362,6 +435,7 @@ pub fn update_zip_entries(
                 .any(|(rel, _)| normalized(rel) == normalized(&name))
             {
                 // The new copy is appended after the loop.
+                done += 1;
                 continue;
             }
             if entry.is_dir() || name.ends_with('/') {
@@ -372,12 +446,15 @@ pub fn update_zip_entries(
                 writer.start_file(name, options).map_err(zip_err)?;
                 std::io::copy(&mut entry, &mut writer).map_err(|err| zip_io(path, err))?;
             }
+            done += 1;
         }
         for (rel, data) in writes {
+            archive_step(progress, done, total, rel)?;
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             writer.start_file(rel, options).map_err(zip_err)?;
             writer.write_all(data).map_err(|err| zip_io(path, err))?;
+            done += 1;
         }
         writer.finish().map_err(zip_err)?;
     }
@@ -440,25 +517,68 @@ fn sidecar_path(path: &Path, tag: &str) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("无法创建临时归档文件名"))
 }
 
+/// Convert a stored RAR member time into the same instant on this machine.
+///
+/// RAR5 keeps Unix seconds; RAR 1.3–4.x keeps the original DOS local wall
+/// clock and `rar-rs` exposes it as civil seconds, so it has to be resolved
+/// against the local zone before it can be written back as a file time.
+fn rar_mtime(secs: u32, nanos: Option<u32>, legacy: bool) -> Option<filetime::FileTime> {
+    if secs == 0 {
+        return None;
+    }
+    let epoch = if legacy {
+        use chrono::TimeZone;
+
+        let civil = chrono::DateTime::from_timestamp(i64::from(secs), 0)?.naive_utc();
+        chrono::Local
+            .from_local_datetime(&civil)
+            .earliest()?
+            .timestamp()
+    } else {
+        i64::from(secs)
+    };
+    Some(filetime::FileTime::from_unix_time(
+        epoch,
+        nanos.unwrap_or(0).min(999_999_999),
+    ))
+}
+
 /// Rebuild a RAR5 container from its decoded members. RAR has no in-place
 /// delete: the archive is recompressed into a sibling file and swapped in only
-/// after every member has been written successfully.
+/// after every member has been written successfully. Member mtimes are
+/// restored through scratch files/directories because the in-memory writer
+/// would otherwise stamp every untouched member with "now".
 fn update_rar_entries(
     path: &Path,
     writes: &[(String, Vec<u8>)],
     remove: &[String],
+    progress: &mut ArchiveProgressFn<'_>,
 ) -> std::io::Result<()> {
-    use rar_rs::{ArchiveReader, ArchiveWriter, CompressionLevel, EntryWriteOptions};
+    use rar_rs::{
+        ArchiveReader, ArchiveVersion, ArchiveWriter, CompressionLevel, EntryWriteOptions,
+    };
 
     let mut reader = ArchiveReader::open(path)
         .map_err(|err| archive_error(path, format!("RAR 解析失败（可能已加密）：{err}")))?;
+    let legacy_time = matches!(
+        reader.container_version(),
+        ArchiveVersion::V14
+            | ArchiveVersion::V15
+            | ArchiveVersion::V20
+            | ArchiveVersion::V26
+            | ArchiveVersion::V29
+            | ArchiveVersion::V36
+    );
     let members: Vec<_> = reader
         .entries()
         .map(|reference| {
+            let meta = reference.metadata();
             (
                 reference.id(),
-                reference.metadata().name().to_string(),
-                reference.metadata().is_dir(),
+                meta.name().to_string(),
+                meta.is_dir(),
+                meta.mtime(),
+                meta.mtime_ns(),
             )
         })
         .collect();
@@ -467,37 +587,64 @@ fn update_rar_entries(
             .iter()
             .any(|(rel, _)| normalized(rel) == normalized(name))
     };
+    let total = members
+        .iter()
+        .filter(|(_, name, _, _, _)| !is_removed(name, remove) && !replacing(name))
+        .count()
+        + writes.len();
+    let mut done = 0usize;
 
     let temp = sibling_temp(path)?;
-    // Directory headers need a real directory for their metadata; one scratch
-    // directory is enough because the member name comes from the archive.
-    let dir_meta = tempfile::Builder::new().prefix("fcmp-rar-dir-").tempdir()?;
+    // Directory headers and file times need a real filesystem object as their
+    // source; one scratch directory and one scratch file are enough because the
+    // member name and timestamp are supplied per iteration.
+    let scratch = tempfile::Builder::new()
+        .prefix("fcmp-rar-meta-")
+        .tempdir()?;
+    let scratch_dir = scratch.path().join("dir");
+    let scratch_file = scratch.path().join("member.bin");
+    fs::create_dir_all(&scratch_dir)?;
     let mut writer = ArchiveWriter::create(&temp)
         .map_err(|err| archive_error(path, format!("RAR 写入失败：{err}")))?;
 
-    for (id, name, is_dir) in members {
+    for (id, name, is_dir, mtime, mtime_ns) in members {
         if is_removed(&name, remove) || replacing(&name) {
             continue;
         }
+        archive_step(progress, done, total, &name)?;
+        let stamp = rar_mtime(mtime, mtime_ns, legacy_time);
         if is_dir {
+            if let Some(stamp) = stamp {
+                filetime::set_file_mtime(&scratch_dir, stamp).map_err(|err| {
+                    archive_error(path, format!("RAR 恢复目录 {name} 时间失败：{err}"))
+                })?;
+            }
             writer
-                .add_directory(dir_meta.path(), normalized(&name))
+                .add_directory(&scratch_dir, normalized(&name))
                 .map_err(|err| archive_error(path, format!("RAR 写入失败：{err}")))?;
         } else {
             let data = reader
                 .read_entry(id)
                 .map_err(|err| archive_error(path, format!("RAR 读取 {name} 失败：{err}")))?;
+            fs::write(&scratch_file, &data)?;
+            if let Some(stamp) = stamp {
+                filetime::set_file_mtime(&scratch_file, stamp).map_err(|err| {
+                    archive_error(path, format!("RAR 恢复 {name} 时间失败：{err}"))
+                })?;
+            }
             writer
-                .add_bytes(
+                .add_path_as(
+                    &scratch_file,
                     &name,
-                    &data,
                     EntryWriteOptions::new().compression_level(CompressionLevel::NORMAL),
                 )
                 .map_err(|err| archive_error(path, format!("RAR 写入 {name} 失败：{err}")))?;
         }
+        done += 1;
     }
 
     for (rel, data) in writes {
+        archive_step(progress, done, total, rel)?;
         writer
             .add_bytes(
                 rel,
@@ -505,6 +652,7 @@ fn update_rar_entries(
                 EntryWriteOptions::new().compression_level(CompressionLevel::NORMAL),
             )
             .map_err(|err| archive_error(path, format!("RAR 写入 {rel} 失败：{err}")))?;
+        done += 1;
     }
     writer
         .finish()
@@ -518,6 +666,7 @@ fn update_sevenz_entries(
     path: &Path,
     writes: &[(String, Vec<u8>)],
     remove: &[String],
+    progress: &mut ArchiveProgressFn<'_>,
 ) -> std::io::Result<()> {
     use sevenz_rust::{Password, SevenZArchiveEntry, SevenZReader, SevenZWriter};
 
@@ -531,6 +680,26 @@ fn update_sevenz_entries(
             .iter()
             .any(|(rel, _)| normalized(rel) == normalized(name))
     };
+    let total = reader
+        .archive()
+        .files
+        .iter()
+        .filter(|entry| {
+            !entry.is_anti_item && !is_removed(entry.name(), remove) && !replacing(entry.name())
+        })
+        .count()
+        + writes.len();
+    let mut done = 0usize;
+    // `for_each_entries` walks the packed streams only, so streamless
+    // directory entries never reach the loop below. Keep them aside and write
+    // their headers (with their original timestamps) after the files.
+    let directories: Vec<SevenZArchiveEntry> = reader
+        .archive()
+        .files
+        .iter()
+        .filter(|entry| entry.is_directory && !entry.is_anti_item)
+        .cloned()
+        .collect();
 
     reader
         .for_each_entries(|entry, data| {
@@ -538,12 +707,19 @@ fn update_sevenz_entries(
             if is_removed(&name, remove) || replacing(&name) || entry.is_anti_item {
                 return Ok(true);
             }
+            archive_step(progress, done, total, &name)?;
             let mut out = SevenZArchiveEntry::new();
             out.name = name.clone();
             out.has_stream = entry.has_stream;
             out.is_directory = entry.is_directory;
             out.has_last_modified_date = entry.has_last_modified_date;
             out.last_modified_date = entry.last_modified_date;
+            out.has_creation_date = entry.has_creation_date;
+            out.creation_date = entry.creation_date;
+            out.has_access_date = entry.has_access_date;
+            out.access_date = entry.access_date;
+            out.has_windows_attributes = entry.has_windows_attributes;
+            out.windows_attributes = entry.windows_attributes;
             if entry.is_directory {
                 writer.push_archive_entry::<Cursor<Vec<u8>>>(out, None)?;
             } else {
@@ -551,17 +727,44 @@ fn update_sevenz_entries(
                 data.read_to_end(&mut bytes)?;
                 writer.push_archive_entry(out, Some(Cursor::new(bytes)))?;
             }
+            done += 1;
             Ok(true)
         })
         .map_err(|err| archive_error(path, format!("7z 读取失败：{err}")))?;
 
+    for entry in directories {
+        if is_removed(&entry.name, remove) || replacing(&entry.name) {
+            continue;
+        }
+        archive_step(progress, done, total, &entry.name)?;
+        let mut out = SevenZArchiveEntry::new();
+        out.name = entry.name.clone();
+        out.is_directory = true;
+        out.has_last_modified_date = entry.has_last_modified_date;
+        out.last_modified_date = entry.last_modified_date;
+        out.has_creation_date = entry.has_creation_date;
+        out.creation_date = entry.creation_date;
+        out.has_access_date = entry.has_access_date;
+        out.access_date = entry.access_date;
+        out.has_windows_attributes = entry.has_windows_attributes;
+        out.windows_attributes = entry.windows_attributes;
+        writer
+            .push_archive_entry::<Cursor<Vec<u8>>>(out, None)
+            .map_err(|err| {
+                archive_error(path, format!("7z 写入目录 {} 失败：{err}", entry.name))
+            })?;
+        done += 1;
+    }
+
     for (rel, data) in writes {
+        archive_step(progress, done, total, rel)?;
         let mut entry = SevenZArchiveEntry::new();
         entry.name = rel.clone();
         entry.has_stream = true;
         writer
             .push_archive_entry(entry, Some(Cursor::new(data.clone())))
             .map_err(|err| archive_error(path, format!("7z 写入 {rel} 失败：{err}")))?;
+        done += 1;
     }
     writer
         .finish()

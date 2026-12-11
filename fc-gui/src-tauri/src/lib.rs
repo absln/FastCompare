@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 
@@ -104,6 +105,120 @@ type SharedDirSession =
     std::sync::Arc<Mutex<Option<std::sync::Arc<Mutex<fc_core::DirSession>>>>>;
 
 type Queue = std::sync::Arc<Mutex<Vec<String>>>;
+
+/// One archive rewrite at a time: the slot holds its cancel flag so the window
+/// can stop a long RAR/7z rebuild, and a second write gets a clear refusal.
+#[derive(Clone, Default)]
+struct ArchiveJob {
+    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+}
+
+struct ArchiveGuard {
+    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    flag: Arc<AtomicBool>,
+    app: tauri::AppHandle,
+}
+
+impl ArchiveGuard {
+    fn flag(&self) -> Arc<AtomicBool> {
+        self.flag.clone()
+    }
+}
+
+impl Drop for ArchiveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.slot.lock() {
+            if slot
+                .as_ref()
+                .is_some_and(|flag| Arc::ptr_eq(flag, &self.flag))
+            {
+                *slot = None;
+            }
+        }
+        let _ = self.app.emit("archive-end", ());
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveProgressEvent {
+    done: usize,
+    total: usize,
+    name: String,
+}
+
+fn begin_archive_job(state: &ArchiveJob, app: &tauri::AppHandle) -> Result<ArchiveGuard, String> {
+    let mut slot = state
+        .slot
+        .lock()
+        .map_err(|_| "归档任务忙，稍后再试".to_string())?;
+    if slot.is_some() {
+        return Err("已有归档写入正在进行，请等它结束或先取消".to_string());
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    *slot = Some(flag.clone());
+    drop(slot);
+    let _ = app.emit("archive-start", ());
+    Ok(ArchiveGuard {
+        slot: state.slot.clone(),
+        flag,
+        app: app.clone(),
+    })
+}
+
+/// Run the core rewrite off the UI thread so the progress bar can paint and
+/// the cancel command can be handled while a large archive is rebuilt.
+async fn run_archive_write(
+    app: tauri::AppHandle,
+    flag: Arc<AtomicBool>,
+    path: PathBuf,
+    writes: Vec<(String, Vec<u8>)>,
+    remove: Vec<String>,
+) -> std::io::Result<()> {
+    let app_progress = app.clone();
+    let task = tauri::async_runtime::spawn_blocking(move || {
+        let mut progress = move |step: fc_core::archive::ArchiveProgress| {
+            let _ = app_progress.emit(
+                "archive-progress",
+                ArchiveProgressEvent {
+                    done: step.done,
+                    total: step.total,
+                    name: step.name,
+                },
+            );
+            !flag.load(Ordering::SeqCst)
+        };
+        fc_core::archive::update_archive_entries_with_progress(
+            &path, &writes, &remove, &mut progress,
+        )
+    });
+    match task.await {
+        Ok(result) => result,
+        Err(err) => Err(std::io::Error::other(format!("归档写入线程失败：{err}"))),
+    }
+}
+
+fn archive_write_error(label: &str, err: std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::Interrupted {
+        format!("{label}: 已取消归档写入，原归档未改动")
+    } else {
+        format!("{label}: {err}")
+    }
+}
+
+#[tauri::command]
+fn archive_cancel(state: State<'_, ArchiveJob>) -> bool {
+    let Ok(slot) = state.slot.lock() else {
+        return false;
+    };
+    match slot.as_ref() {
+        Some(flag) => {
+            flag.store(true, Ordering::SeqCst);
+            true
+        }
+        None => false,
+    }
+}
 
 #[derive(Serialize)]
 struct Summary {
@@ -365,25 +480,35 @@ fn compare_merge(
 
 /// Write the merged text wherever the user picked.
 #[tauri::command]
-fn save_text(
+async fn save_text(
     state: State<'_, undo::HistoryStore>,
-    app: State<'_, AppState>,
+    app: tauri::AppHandle,
+    cancel: State<'_, ArchiveJob>,
     path: String,
     text: String,
 ) -> Result<(), String> {
     if let Some((base, rel)) = archive_path_parts(&path) {
-        if fc_core::archive::archive_format(Path::new(base)).is_none() {
+        if fc_core::archive::archive_format(Path::new(&base)).is_none() {
             return Err("该容器不支持写回，只支持 zip / rar / 7z".to_string());
         }
-        let snapshot = state.snapshot(Path::new(base), "保存归档内文件")?;
-        match fc_core::archive::update_archive_entry(Path::new(base), rel, Some(text.as_bytes())) {
+        let guard = begin_archive_job(&cancel, &app)?;
+        let snapshot = state.snapshot(Path::new(&base), "保存归档内文件")?;
+        match run_archive_write(
+            app.clone(),
+            guard.flag(),
+            PathBuf::from(&base),
+            vec![(rel.to_string(), text.into_bytes())],
+            Vec::new(),
+        )
+        .await
+        {
             Ok(()) => {
-                drop_archive_cache(&app);
+                drop_archive_cache(&app.state::<AppState>());
                 state.commit(snapshot)
             }
             Err(err) => {
                 state.abort(snapshot);
-                Err(format!("{path}: {err}"))
+                Err(archive_write_error(&path, err))
             }
         }
     } else {
@@ -401,9 +526,10 @@ fn save_text(
 /// Replace one side of a file pair with the other side, byte for byte. Keeps
 /// the source encoding, BOM and line endings intact and has no edit-size cap.
 #[tauri::command]
-fn file_copy(
+async fn file_copy(
     state: State<'_, undo::HistoryStore>,
-    app: State<'_, AppState>,
+    app: tauri::AppHandle,
+    cancel: State<'_, ArchiveJob>,
     from: String,
     to: String,
 ) -> Result<u64, String> {
@@ -421,16 +547,25 @@ fn file_copy(
         } else {
             std::fs::read(Path::new(&from)).map_err(|err| format!("{from}: {err}"))?
         };
+        let guard = begin_archive_job(&cancel, &app)?;
         let snapshot = state.snapshot(Path::new(to_base), "写入归档成员")?;
-        match fc_core::archive::update_archive_entry(Path::new(to_base), to_rel, Some(&bytes)) {
+        match run_archive_write(
+            app.clone(),
+            guard.flag(),
+            PathBuf::from(to_base),
+            vec![(to_rel.to_string(), bytes.clone())],
+            Vec::new(),
+        )
+        .await
+        {
             Ok(()) => {
-                drop_archive_cache(&app);
+                drop_archive_cache(&app.state::<AppState>());
                 state.commit(snapshot)?;
                 return Ok(bytes.len() as u64);
             }
             Err(err) => {
                 state.abort(snapshot);
-                return Err(format!("{to}: {err}"));
+                return Err(archive_write_error(&to, err));
             }
         }
     }
@@ -1084,23 +1219,29 @@ fn session_rename(
 }
 /// One row, one path: used by the Del key and the copy / move buttons.
 #[tauri::command]
-fn row_delete(
+async fn row_delete(
     state: State<'_, undo::HistoryStore>,
-    app: State<'_, AppState>,
+    app: tauri::AppHandle,
+    cancel: State<'_, ArchiveJob>,
     base: String,
     rel: String,
     recycle: bool,
 ) -> Result<fc_core::OpResult, String> {
     if is_tree_archive(&base) {
         let (count, dirs, bytes) = measure_tree(&base, &rel)?;
+        let guard = begin_archive_job(&cancel, &app)?;
         let snapshot = state.snapshot(Path::new(&base), "删除归档成员")?;
-        match fc_core::archive::update_archive_entries(
-            Path::new(&base),
-            &[],
-            std::slice::from_ref(&rel),
-        ) {
+        match run_archive_write(
+            app.clone(),
+            guard.flag(),
+            PathBuf::from(&base),
+            Vec::new(),
+            vec![rel.clone()],
+        )
+        .await
+        {
             Ok(()) => {
-                drop_archive_cache(&app);
+                drop_archive_cache(&app.state::<AppState>());
                 state.commit(snapshot)?;
                 return Ok(fc_core::OpResult {
                     copied_files: count,
@@ -1111,7 +1252,7 @@ fn row_delete(
             }
             Err(err) => {
                 state.abort(snapshot);
-                return Err(format!("{base}::{rel}: {err}"));
+                return Err(archive_write_error(&format!("{base}::{rel}"), err));
             }
         }
     }
@@ -1123,14 +1264,15 @@ fn row_delete(
 }
 
 #[tauri::command]
-fn row_copy(
-    app: State<'_, AppState>,
+async fn row_copy(
+    app: tauri::AppHandle,
+    cancel: State<'_, ArchiveJob>,
     from: String,
     to: String,
     rel: String,
 ) -> Result<fc_core::OpResult, String> {
     if is_tree_archive(&to) {
-        return copy_into_archive(&app, &from, &to, &rel, false);
+        return copy_into_archive_job(&app, &cancel, &from, &to, &rel, false).await;
     }
     if is_tree_archive(&from) {
         return copy_out_of_archive(&from, &to, &rel);
@@ -1139,24 +1281,29 @@ fn row_copy(
 }
 
 #[tauri::command]
-fn row_move(
-    app: State<'_, AppState>,
+async fn row_move(
+    app: tauri::AppHandle,
+    cancel: State<'_, ArchiveJob>,
     from: String,
     to: String,
     rel: String,
 ) -> Result<fc_core::OpResult, String> {
     if is_tree_archive(&to) {
-        return copy_into_archive(&app, &from, &to, &rel, true);
+        return copy_into_archive_job(&app, &cancel, &from, &to, &rel, true).await;
     }
     if is_tree_archive(&from) {
         let result = copy_out_of_archive(&from, &to, &rel)?;
-        fc_core::archive::update_archive_entries(
-            Path::new(&from),
-            &[],
-            std::slice::from_ref(&rel),
+        let guard = begin_archive_job(&cancel, &app)?;
+        run_archive_write(
+            app.clone(),
+            guard.flag(),
+            PathBuf::from(&from),
+            Vec::new(),
+            vec![rel.clone()],
         )
-        .map_err(|err| format!("{from}::{rel}: {err}"))?;
-        drop_archive_cache(&app);
+        .await
+        .map_err(|err| archive_write_error(&format!("{from}::{rel}"), err))?;
+        drop_archive_cache(&app.state::<AppState>());
         Ok(result)
     } else {
         fc_core::ops::move_entry(Path::new(&from), Path::new(&to), &rel)
@@ -1252,6 +1399,7 @@ fn measure_tree(base: &str, rel: &str) -> Result<(usize, usize, u64), String> {
     Ok((files, dirs, bytes))
 }
 
+#[cfg(test)]
 fn copy_into_archive(
     app: &AppState,
     from: &str,
@@ -1283,6 +1431,57 @@ fn copy_into_archive(
     }
     Ok(fc_core::OpResult {
         copied_files: content.files.len(),
+        created_dirs: content.dirs,
+        bytes: content.bytes,
+        errors: Vec::new(),
+    })
+}
+
+async fn copy_into_archive_job(
+    app: &tauri::AppHandle,
+    cancel: &ArchiveJob,
+    from: &str,
+    to: &str,
+    rel: &str,
+    remove_source: bool,
+) -> Result<fc_core::OpResult, String> {
+    if from == to {
+        return Err("源和目标相同".to_string());
+    }
+    let content = read_tree(from, rel)?;
+    let copied_files = content.files.len();
+    let guard = begin_archive_job(cancel, app)?;
+    let remove = vec![rel.to_string()];
+    run_archive_write(
+        app.clone(),
+        guard.flag(),
+        PathBuf::from(to),
+        content.files,
+        remove,
+    )
+    .await
+    .map_err(|err| archive_write_error(to, err))?;
+    drop_archive_cache(&app.state::<AppState>());
+    if from != to && remove_source {
+        // Only remove the source after the target is complete; a cancelled or
+        // failed source rewrite leaves both copies instead of losing data.
+        if is_tree_archive(from) {
+            run_archive_write(
+                app.clone(),
+                guard.flag(),
+                PathBuf::from(from),
+                Vec::new(),
+                vec![rel.to_string()],
+            )
+            .await
+            .map_err(|err| archive_write_error(&format!("{from}::{rel}"), err))?;
+            drop_archive_cache(&app.state::<AppState>());
+        } else {
+            fc_core::ops::delete(Path::new(from), rel).map_err(|err| err.to_string())?;
+        }
+    }
+    Ok(fc_core::OpResult {
+        copied_files,
         created_dirs: content.dirs,
         bytes: content.bytes,
         errors: Vec::new(),
@@ -1679,6 +1878,7 @@ pub fn run() {
             dir: Mutex::new(None),
             archive_cache: Mutex::default(),
         })
+        .manage(ArchiveJob::default())
         .setup(|app| {
             // Recent sessions live beside the app config so a folder comparison
             // can be reopened next launch without picking both paths again.
@@ -1721,6 +1921,7 @@ pub fn run() {
             compare_merge,
             save_text,
             file_copy,
+            archive_cancel,
             history_state,
             history_undo,
             history_redo,

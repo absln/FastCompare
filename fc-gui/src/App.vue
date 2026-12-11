@@ -320,6 +320,10 @@ const history = ref<HistoryState>({
 const rows = ref<Row[]>([]);
 const error = ref("");
 const busy = ref(false);
+type ArchiveStep = { done: number; total: number; name: string };
+const archiveWriting = ref(false);
+const archiveCancelling = ref(false);
+const archiveStep = ref<ArchiveStep>({ done: 0, total: 0, name: "" });
 /* ------------------------------------------------- tabs, sessions, home (M11) */
 
 interface SessionRecord {
@@ -1176,7 +1180,10 @@ function logicalPath(path: string): string {
 
 /** Archive members can be written back only inside a zip container. */
 function writableArchiveEntry(path: string): boolean {
-  return isArchiveEntry(path) && /\.zip$/i.test(path.slice(0, path.indexOf("::")));
+  return (
+    isArchiveEntry(path) &&
+    /\.(zip|rar|7z)$/i.test(path.slice(0, path.indexOf("::")))
+  );
 }
 
 /** Office and picture pairs get their own view without the user choosing. */
@@ -1422,7 +1429,7 @@ async function redoContent() {
 function askFileCopy(dir: "l2r" | "r2l") {
   if (!summary.value || isDocxPair.value) return;
   if ((dir === "l2r" && rightArchive.value) || (dir === "r2l" && leftArchive.value)) {
-    error.value = "rar / 7z 归档仍是只读；zip 内的文件可以写回";
+    error.value = "该归档不支持写回，只支持 zip / rar / 7z";
     return;
   }
   fileCopyConfirm.value = dir;
@@ -1478,6 +1485,16 @@ async function detectExternalChange() {
   modePinned.value = true;
   refreshNotice.value = "文件已在外部改动，已自动重新比较";
   await compare();
+}
+
+async function cancelArchiveWrite() {
+  archiveCancelling.value = true;
+  try {
+    await invoke("archive_cancel");
+  } catch (err) {
+    archiveCancelling.value = false;
+    error.value = String(err);
+  }
 }
 
 watch(refreshNotice, (value) => {
@@ -2733,6 +2750,23 @@ onMounted(async () => {
     void applyDirReady(event.payload);
   });
 
+  // Archive rewrites run on a backend worker; this bar is the only progress
+  // they expose. `archive-end` is emitted even when the write is cancelled or
+  // fails, so the bar can never get stuck.
+  void listen("archive-start", () => {
+    archiveWriting.value = true;
+    archiveCancelling.value = false;
+    archiveStep.value = { done: 0, total: 0, name: "" };
+  });
+  void listen<ArchiveStep>("archive-progress", (event) => {
+    archiveWriting.value = true;
+    archiveStep.value = event.payload;
+  });
+  void listen("archive-end", () => {
+    archiveWriting.value = false;
+    archiveCancelling.value = false;
+  });
+
   // Paths passed on the command line open straight into a comparison; one path
   // waits in the queue for its partner from a second Explorer click.
   await pollQueue();
@@ -3090,6 +3124,19 @@ onMounted(async () => {
           class="ovtick"
           :style="{ left: pos + '%' }"
         ></i>
+      </section>
+
+      <section v-if="archiveWriting" class="archivebar">
+        <span class="dim">正在重建归档</span>
+        <progress
+          :value="archiveStep.total ? archiveStep.done : 0"
+          :max="archiveStep.total || 1"
+        ></progress>
+        <span class="archive-count">{{ archiveStep.done }} / {{ archiveStep.total }}</span>
+        <span class="archive-name" :title="archiveStep.name">{{ archiveStep.name }}</span>
+        <button :disabled="archiveCancelling" @click="cancelArchiveWrite">
+          {{ archiveCancelling ? "取消中…" : "取消" }}
+        </button>
       </section>
 
       <section v-if="refreshNotice" class="notebar">{{ refreshNotice }}</section>

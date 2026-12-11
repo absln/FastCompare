@@ -1303,6 +1303,47 @@ body {
   border-bottom: 1px solid var(--grid);
 }
 
+/* Archive rebuild progress: a floating bar, because the table underneath must
+   stay readable and the user may need to keep working while a big RAR is
+   recompressed. */
+.archivebar {
+  position: fixed;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 85;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(720px, 92vw);
+  padding: 8px 12px;
+  font-size: 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--grid);
+  border-radius: 6px;
+  box-shadow: 0 8px 26px rgb(0 0 0 / 35%);
+}
+
+.archivebar progress {
+  width: 180px;
+  height: 7px;
+  accent-color: var(--accent, #3b82f6);
+}
+
+.archive-count {
+  min-width: 54px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+.archive-name {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.75;
+}
+
 .editbar {
   display: flex;
   align-items: center;
