@@ -772,6 +772,8 @@ const focusedSide = ref<"left" | "right">("left");
 /** Selection is per side: `left\0rel`, so a paired row can mean either object. */
 const pickedKeys = ref<Set<string>>(new Set());
 const pickAnchor = ref<{ rel: string; side: "left" | "right" } | null>(null);
+/** Right-click menu for Compare to, anchored at the pointer. */
+const compareMenu = ref<{ x: number; y: number; entry: DirEntry } | null>(null);
 
 function pickKey(side: "left" | "right", rel: string): string {
   return `${side}\u0000${rel}`;
@@ -2043,6 +2045,13 @@ function onKey(event: KeyboardEvent) {
     activateHome();
     return;
   }
+  if (compareMenu.value) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeCompareMenu();
+    }
+    return;
+  }
   if (mode.value === "file" && summary.value && !editing.value) {
     if (event.ctrlKey && event.key.toLowerCase() === "z") {
       event.preventDefault();
@@ -2150,9 +2159,10 @@ function navPairPath(nav: PairNav, rel: string): [string, string] {
 }
 
 /**
- * Space or right-click marks a row as the left side; a second Space / right-click
- * on a row of the same kind completes the pair in a new tab. This is the
- * in-window version of Explorer's Compare to, without leaving the folder tab.
+ * Space or the context menu marks a row as the left side; a second Space or
+ * "Compare with the left" on a row of the same kind completes the pair in a new
+ * tab. This is the in-window version of Explorer's Compare to, without leaving
+ * the folder tab.
  */
 function markForCompare(target?: DirEntry) {
   const entry = target ?? selectedEntry.value;
@@ -2163,9 +2173,7 @@ function markForCompare(target?: DirEntry) {
   }
   const anchor = dirAnchor.value;
   if (!anchor) {
-    dirAnchor.value = { rel: entry.rel, isDir: entry.is_dir };
-    error.value = "";
-    opNote.value = `已把 ${entry.rel} 作为左侧，选中另一项再按空格`;
+    setCompareLeft(entry);
     return;
   }
   if (anchor.rel === entry.rel) {
@@ -2173,14 +2181,73 @@ function markForCompare(target?: DirEntry) {
     opNote.value = "";
     return;
   }
+  compareToLeft(entry);
+}
+
+function openCompareMenu(entry: DirEntry, event: MouseEvent) {
+  if (entry.more) return;
+  compareMenu.value = {
+    x: Math.max(8, Math.min(event.clientX, window.innerWidth - 280)),
+    y: Math.max(8, Math.min(event.clientY, window.innerHeight - 190)),
+    entry,
+  };
+}
+
+function closeCompareMenu() {
+  compareMenu.value = null;
+}
+
+/** Make one row the fixed left side, replacing any earlier anchor. */
+function setCompareLeft(entry: DirEntry) {
+  if (entry.more) return;
+  if (entry.status === "left_only" || entry.status === "right_only") {
+    error.value = "只有两侧都存在的项才能作为比较对象";
+    closeCompareMenu();
+    return;
+  }
+  dirAnchor.value = { rel: entry.rel, isDir: entry.is_dir };
+  error.value = "";
+  opNote.value = `已把 ${entry.rel} 设为左侧：右键另一项选「与左侧比较」，或按空格`;
+  closeCompareMenu();
+}
+
+/** Drop the Compare to anchor without opening a pair. */
+function clearCompareLeft() {
+  dirAnchor.value = null;
+  opNote.value = "";
+  closeCompareMenu();
+}
+
+/** Open a new tab comparing the anchored left row with this right row. */
+function compareToLeft(entry: DirEntry) {
+  if (entry.more) return;
+  if (entry.status === "left_only" || entry.status === "right_only") {
+    error.value = "只有两侧都存在的项才能作为比较对象";
+    closeCompareMenu();
+    return;
+  }
+  const anchor = dirAnchor.value;
+  if (!anchor) {
+    error.value = "还没有左侧项：先右键一项选「设为比较左侧」";
+    closeCompareMenu();
+    return;
+  }
+  if (anchor.rel === entry.rel) {
+    dirAnchor.value = null;
+    opNote.value = "";
+    closeCompareMenu();
+    return;
+  }
   if (anchor.isDir !== entry.is_dir) {
     error.value = "目录和文件不能配成一对";
+    closeCompareMenu();
     return;
   }
   const left = entryPath(leftPath.value, anchor.rel);
   const right = entryPath(rightPath.value, entry.rel);
   dirAnchor.value = null;
   opNote.value = "";
+  closeCompareMenu();
   void openPairPaths(left, right, anchor.isDir);
 }
 
@@ -2913,6 +2980,37 @@ onMounted(async () => {
       <span v-if="mode !== 'dir'" class="tabhint">{{ activeId === 'home' ? '每个标签是一次独立的比较' : comparatorLabel(comparatorChoice) }}</span>
     </nav>
 
+    <div v-if="compareMenu" class="ctxbackdrop" @pointerdown="closeCompareMenu" @contextmenu.prevent="closeCompareMenu"></div>
+    <div
+      v-if="compareMenu"
+      class="menu ctxmenu"
+      :style="{ left: `${compareMenu.x}px`, top: `${compareMenu.y}px` }"
+    >
+      <span class="ctxhead">
+        Compare to
+        <span class="ctxname" :title="compareMenu.entry.rel">{{ compareMenu.entry.rel }}</span>
+      </span>
+      <button
+        v-if="dirAnchor && dirAnchor.rel !== compareMenu.entry.rel"
+        @click="compareToLeft(compareMenu.entry)"
+      >
+        与左侧「{{ dirAnchor.rel }}」比较
+      </button>
+      <button
+        v-else-if="dirAnchor"
+        @click="setCompareLeft(compareMenu.entry)"
+      >
+        重新设为比较左侧
+      </button>
+      <button v-else @click="setCompareLeft(compareMenu.entry)">设为比较左侧（Compare to）</button>
+      <button v-if="dirAnchor && dirAnchor.rel !== compareMenu.entry.rel" @click="setCompareLeft(compareMenu.entry)">
+        改为比较左侧
+      </button>
+      <button v-if="dirAnchor" class="ctxclear" @click="clearCompareLeft()">
+        清除左侧标记
+      </button>
+    </div>
+
     <div v-if="queueHint.length" class="queuebar">
       <span class="qk">已收到</span>
       <span class="qp" :title="queueHint[queueHint.length - 1]">{{ queueHint[queueHint.length - 1] }}</span>
@@ -3521,7 +3619,7 @@ onMounted(async () => {
               ]"
               @click="onRowClick(entry, $event)"
               @dblclick="onRowDouble(entry)"
-              @contextmenu.prevent="markForCompare(entry)"
+              @contextmenu.prevent="openCompareMenu(entry, $event)"
             >
               <div v-if="entry.more" class="moreline" :style="{ paddingLeft: `${entry.depth * 12}px` }">
                 {{ entry.name }}

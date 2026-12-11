@@ -179,6 +179,52 @@ body {
   font-weight: 600;
 }
 
+/* Compare to opens at the pointer, so it sits above the directory view. */
+.ctxbackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: transparent;
+}
+
+.ctxmenu {
+  position: fixed;
+  min-width: 250px;
+  max-width: min(380px, calc(100vw - 16px));
+  z-index: 71;
+}
+
+.ctxhead {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 8px 6px;
+  border-bottom: 1px solid var(--grid);
+  margin-bottom: 3px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--dim);
+  text-transform: uppercase;
+}
+
+.ctxname {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.ctxmenu button {
+  white-space: normal;
+}
+
+.ctxclear {
+  color: var(--dim) !important;
+}
+
 .grow {
   flex: 1;
   min-width: 0;
