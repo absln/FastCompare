@@ -1,6 +1,6 @@
 use std::fs;
 
-use fc_core::ops::{copy, delete, move_entry, recycle};
+use fc_core::ops::{copy, delete, move_entry, recycle, rename};
 
 fn setup() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
@@ -63,6 +63,34 @@ fn move_copies_then_removes_the_source() {
     assert_eq!(result.copied_files, 1);
     assert_eq!(fs::read(right.join("solo.txt")).unwrap(), b"solo\n");
     assert!(!left.join("solo.txt").exists());
+}
+
+#[test]
+fn rename_moves_a_file_and_refuses_an_existing_target() {
+    let (_dir, left, _right) = setup();
+    assert_eq!(rename(&left, "solo.txt", "renamed.txt").unwrap(), "renamed.txt");
+    assert!(left.join("renamed.txt").exists());
+    assert!(!left.join("solo.txt").exists());
+    assert!(
+        rename(&left, "renamed.txt", "pkg").is_err(),
+        "a rename must never overwrite"
+    );
+    assert!(rename(&left, "pkg/a.txt", "../escape.txt").is_err());
+    assert!(rename(&left, "pkg/a.txt", "sub/a.txt").is_err());
+}
+
+#[test]
+fn rename_moves_a_whole_directory_and_keeps_its_tree() {
+    let (_dir, left, _right) = setup();
+    assert_eq!(rename(&left, "pkg", "pkg2").unwrap(), "pkg2");
+    assert!(!left.join("pkg").exists());
+    assert_eq!(fs::read(left.join("pkg2/sub/b.txt")).unwrap(), b"b\n");
+    assert_eq!(
+        rename(&left, "pkg2/sub", "sub2").unwrap(),
+        "pkg2/sub2",
+        "nested rename keeps its parent"
+    );
+    assert!(left.join("pkg2/sub2/b.txt").exists());
 }
 
 #[test]

@@ -63,6 +63,58 @@ pub fn delete(base: &Path, rel: &str) -> std::io::Result<OpResult> {
     Ok(result)
 }
 
+/// Rename one file or directory within the same parent. The target must not
+/// already exist, so a rename can never overwrite another entry by accident.
+pub fn rename(base: &Path, rel: &str, new_name: &str) -> std::io::Result<String> {
+    safe_rel(rel)?;
+    require_dir(base, "目标")?;
+    let name = new_name.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("非法名称：{new_name}"),
+        ));
+    }
+    let parent = rel.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
+    let new_rel = if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    };
+    if new_rel == rel {
+        return Ok(new_rel);
+    }
+    let source = base.join(rel);
+    let target = base.join(&new_rel);
+    if fs::symlink_metadata(&source).is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("源不存在：{rel}"),
+        ));
+    }
+    if fs::symlink_metadata(&target).is_ok() {
+        // A case-only rename on Windows sees its own target as existing; both
+        // names canonicalize to the same file, which is safe to rename.
+        let same_file = match (fs::canonicalize(&source), fs::canonicalize(&target)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if !same_file {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("目标已存在：{new_rel}"),
+            ));
+        }
+    }
+    fs::rename(&source, &target)?;
+    Ok(new_rel)
+}
+
 /// Move a file or directory subtree to the operating system's recycle bin.
 ///
 /// The GUI defaults to this; permanent deletion stays available behind an

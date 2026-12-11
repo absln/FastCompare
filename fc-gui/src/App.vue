@@ -765,6 +765,9 @@ const view = ref<ViewKey>("all");
 const langChoice = ref<LangKey>("auto");
 const showLineNumbers = ref(true);
 const fileCopyConfirm = ref<"l2r" | "r2l" | null>(null);
+const renameBox = ref<{ side: "left" | "right"; rel: string; name: string } | null>(null);
+const renameInput = ref<HTMLInputElement | null>(null);
+const renameError = ref("");
 const filterText = ref("");
 const selected = ref<string | null>(null);
 /** The pane last clicked; a row can be selected on one side or the other. */
@@ -772,8 +775,13 @@ const focusedSide = ref<"left" | "right">("left");
 /** Selection is per side: `left\0rel`, so a paired row can mean either object. */
 const pickedKeys = ref<Set<string>>(new Set());
 const pickAnchor = ref<{ rel: string; side: "left" | "right" } | null>(null);
-/** Right-click menu for Compare to, anchored at the pointer. */
-const compareMenu = ref<{ x: number; y: number; entry: DirEntry } | null>(null);
+/** Right-click menu for Compare to and rename, anchored at the pointer. */
+const compareMenu = ref<{
+  x: number;
+  y: number;
+  entry: DirEntry;
+  side: "left" | "right";
+} | null>(null);
 
 function pickKey(side: "left" | "right", rel: string): string {
   return `${side}\u0000${rel}`;
@@ -2040,6 +2048,15 @@ function cycleTab(step: number) {
 }
 
 function onKey(event: KeyboardEvent) {
+  // The rename input owns the keyboard while it is open: Enter confirms, Esc
+  // cancels, and arrows must move the caret instead of the folder selection.
+  if (renameBox.value) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      renameBox.value = null;
+    }
+    return;
+  }
   // Tab switching works from anywhere, the way Ctrl+Tab does in a browser.
   if (event.ctrlKey && event.key === "Tab") {
     event.preventDefault();
@@ -2089,6 +2106,9 @@ function onKey(event: KeyboardEvent) {
     if (!selectionCount.value || confirmBox.value) return;
     event.preventDefault();
     askDelete();
+  } else if (event.key === "F2") {
+    event.preventDefault();
+    renameSelection();
   } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
     event.preventDefault();
     const side = focusedSide.value;
@@ -2192,10 +2212,24 @@ function markForCompare(target?: DirEntry) {
 
 function openCompareMenu(entry: DirEntry, event: MouseEvent) {
   if (entry.more) return;
+  const sideEl = (event.target as HTMLElement).closest("[data-side]") as HTMLElement | null;
+  const clicked = sideEl?.dataset.side;
+  let side: "left" | "right" = focusedSide.value;
+  if (clicked === "left" || clicked === "right") {
+    side = clicked;
+  }
+  // An empty half of a one-sided row has nothing to rename: use the half that
+  // actually holds the object.
+  if (entry.status === "left_only") {
+    side = "left";
+  } else if (entry.status === "right_only") {
+    side = "right";
+  }
   compareMenu.value = {
     x: Math.max(8, Math.min(event.clientX, window.innerWidth - 280)),
-    y: Math.max(8, Math.min(event.clientY, window.innerHeight - 190)),
+    y: Math.max(8, Math.min(event.clientY, window.innerHeight - 230)),
     entry,
+    side,
   };
 }
 
@@ -2591,6 +2625,62 @@ async function runDelete() {
     applyDeleteToTree(applied, removed);
   } catch (err) {
     error.value = String(err);
+  }
+}
+
+async function beginRowRename(side: "left" | "right", rel: string) {
+  const entry = dirRawRows.value.find((row) => row.rel === rel);
+  if (!entry || entry.more) return;
+  renameError.value = "";
+  renameBox.value = { side, rel, name: rel.split("/").pop() ?? rel };
+  await nextTick();
+  renameInput.value?.focus();
+  renameInput.value?.select();
+}
+
+function renameSelection() {
+  if (renameBox.value) return;
+  if (selectionCount.value !== 1) {
+    error.value = "重命名一次只能选一项";
+    return;
+  }
+  const pick = selectionPicks.value[0];
+  void beginRowRename(pick.side, pick.rel);
+}
+
+function renameFromMenu() {
+  const menu = compareMenu.value;
+  if (!menu) return;
+  const { entry, side } = menu;
+  closeCompareMenu();
+  void beginRowRename(side, entry.rel);
+}
+
+async function runRename() {
+  const box = renameBox.value;
+  if (!box) return;
+  const name = box.name.trim();
+  if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\\")) {
+    renameError.value = "名称不能为空，也不能包含 / 或 \\";
+    return;
+  }
+  if (name === box.rel.split("/").pop()) {
+    renameBox.value = null;
+    return;
+  }
+  renameError.value = "";
+  const base = box.side === "left" ? leftPath.value : rightPath.value;
+  try {
+    const newRel = await invoke<string>("row_rename", {
+      base,
+      rel: box.rel,
+      newName: name,
+    });
+    renameBox.value = null;
+    opNote.value = `已重命名 ${box.rel} → ${newRel}`;
+    await afterMutation(newRel);
+  } catch (err) {
+    renameError.value = String(err);
   }
 }
 
@@ -3020,6 +3110,9 @@ onMounted(async () => {
         Compare to
         <span class="ctxname" :title="compareMenu.entry.rel">{{ compareMenu.entry.rel }}</span>
       </span>
+      <button @click="renameFromMenu">
+        重命名为…（{{ compareMenu.side === "left" ? "左" : "右" }}侧）
+      </button>
       <button
         v-if="dirAnchor && dirAnchor.rel !== compareMenu.entry.rel"
         @click="compareToLeft(compareMenu.entry)"
@@ -3208,6 +3301,13 @@ onMounted(async () => {
       <template v-else>
         <span class="dim">左右两侧同时有选中项，无法判断方向；请只选一侧，另一侧用 Ctrl 单击取消。</span>
       </template>
+      <button
+        v-if="selectionCount === 1"
+        title="只重命名这一侧的同名项，目标已存在会拒绝"
+        @click="renameSelection"
+      >
+        重命名 F2
+      </button>
       <button class="danger" title="删除选中项在对应侧的副本（目录连子树）" @click="askDelete">
         删除{{ selectionCount > 1 ? ` ${selectionCount} 项` : "" }} Del
       </button>
@@ -3657,6 +3757,7 @@ onMounted(async () => {
               <div
                 v-else
                 class="side"
+                data-side="left"
                 :class="{ sel: hasPick(entry, 'left'), empty: entry.status === 'right_only' }"
                 @click.stop="onSideClick(entry, 'left', $event)"
               >
@@ -3674,6 +3775,7 @@ onMounted(async () => {
               <div
                 v-if="!entry.more"
                 class="side"
+                data-side="right"
                 :class="{ sel: hasPick(entry, 'right'), empty: entry.status === 'left_only' }"
                 @click.stop="onSideClick(entry, 'right', $event)"
               >
@@ -3744,6 +3846,29 @@ onMounted(async () => {
         <span v-if="selectedEntry" class="selinfo">{{ selectedEntry.rel }}</span>
       </footer>
     </template>
+
+    <div v-if="renameBox" class="overlay" @click.self="renameBox = null">
+      <div class="dialog narrow">
+        <h3>重命名</h3>
+        <p class="sub">
+          只改{{ renameBox.side === "left" ? "左" : "右" }}侧 · 当前 {{ renameBox.rel }}
+        </p>
+        <input
+          ref="renameInput"
+          v-model="renameBox.name"
+          class="renameinput"
+          spellcheck="false"
+          @input="renameError = ''"
+          @keyup.enter.stop="runRename"
+        />
+        <p class="hint">只输入新名称，不能包含 / 或 \；目标已存在会拒绝，不会覆盖。</p>
+        <p v-if="renameError" class="warn">{{ renameError }}</p>
+        <div class="buttons">
+          <button @click="renameBox = null">取消</button>
+          <button class="primary" @click="runRename">重命名</button>
+        </div>
+      </div>
+    </div>
 
     <div v-if="fileCopyConfirm" class="overlay" @click.self="fileCopyConfirm = null">
       <div class="dialog narrow">

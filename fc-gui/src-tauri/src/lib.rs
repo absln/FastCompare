@@ -1320,6 +1320,102 @@ async fn row_move(
     }
 }
 
+/// Rename one row in place. Real folders use the filesystem rename, which
+/// keeps the entry's timestamps; archives are rewritten under the new member
+/// name. The caller supplies only a name, never a path: a rename stays in the
+/// same parent and can never overwrite an existing entry.
+#[tauri::command]
+async fn row_rename(
+    state: State<'_, undo::HistoryStore>,
+    app: tauri::AppHandle,
+    cancel: State<'_, ArchiveJob>,
+    base: String,
+    rel: String,
+    new_name: String,
+) -> Result<String, String> {
+    if !is_tree_archive(&base) {
+        return fc_core::ops::rename(Path::new(&base), &rel, &new_name)
+            .map_err(|err| err.to_string());
+    }
+    let new_rel = renamed_rel(&rel, &new_name)?;
+    if new_rel == rel {
+        return Ok(new_rel);
+    }
+    if tree_exists(&base, &new_rel)? {
+        return Err(format!("归档里已有同名成员：{new_rel}"));
+    }
+    let (files, dirs) = archive_rename_plan(&base, &rel, &new_rel)?;
+
+    let guard = begin_archive_job(&cancel, &app)?;
+    let snapshot = state.snapshot(Path::new(&base), "重命名归档成员")?;
+    match run_archive_write(
+        app.clone(),
+        guard.flag(),
+        PathBuf::from(&base),
+        files,
+        dirs,
+        vec![rel.clone()],
+    )
+    .await
+    {
+        Ok(()) => {
+            drop_archive_cache(&app.state::<AppState>());
+            state.commit(snapshot)?;
+            Ok(new_rel)
+        }
+        Err(err) => {
+            state.abort(snapshot);
+            Err(archive_write_error(&format!("{base}::{rel}"), err))
+        }
+    }
+}
+
+fn renamed_rel(rel: &str, new_name: &str) -> Result<String, String> {
+    let name = new_name.trim();
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(format!("非法名称：{new_name}"));
+    }
+    let parent = rel.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
+    Ok(if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    })
+}
+
+fn remap_archive_rel(name: &str, old: &str, new: &str) -> Result<String, String> {
+    if name == old {
+        return Ok(new.to_string());
+    }
+    match name.strip_prefix(&format!("{old}/")) {
+        Some(rest) => Ok(format!("{new}/{rest}")),
+        None => Err(format!("成员 {name} 不在 {old} 下面")),
+    }
+}
+
+/// File writes and directory members for an archive rename.
+type RenamePlan = (Vec<(String, Vec<u8>)>, Vec<String>);
+
+/// Read one archive subtree and rewrite every member name under `new_rel`.
+/// The caller then removes `rel` and writes this plan through the same archive
+/// writer used by copy and delete.
+fn archive_rename_plan(
+    base: &str,
+    rel: &str,
+    new_rel: &str,
+) -> Result<RenamePlan, String> {
+    let content = read_tree(base, rel)?;
+    let mut files = Vec::with_capacity(content.files.len());
+    for (name, bytes) in content.files {
+        files.push((remap_archive_rel(&name, rel, new_rel)?, bytes));
+    }
+    let mut dirs = Vec::with_capacity(content.dirs.len());
+    for name in content.dirs {
+        dirs.push(remap_archive_rel(&name, rel, new_rel)?);
+    }
+    Ok((files, dirs))
+}
+
 fn safe_rel(rel: &str) -> Result<(), String> {
     if rel.is_empty()
         || rel.starts_with('/')
@@ -1378,6 +1474,19 @@ fn read_tree(base: &str, rel: &str) -> Result<TreeContent, String> {
         return Err(format!("{base} 中找不到 {rel}"));
     }
     Ok(content)
+}
+
+/// Does this relative path name a file or directory in the base? Used before
+/// a rename so the writer never silently replaces an existing member.
+fn tree_exists(base: &str, rel: &str) -> Result<bool, String> {
+    safe_rel(rel)?;
+    let mut source =
+        fc_core::dirdiff::open_source(Path::new(base)).map_err(|err| err.to_string())?;
+    let manifest = source.scan().map_err(|err| err.to_string())?;
+    let prefix = format!("{}/", rel.trim_end_matches('/'));
+    Ok(manifest
+        .iter()
+        .any(|entry| entry.rel == rel || entry.rel.starts_with(&prefix)))
 }
 
 /// Count and measure one row without reading any file bytes.
@@ -1967,6 +2076,7 @@ pub fn run() {
             row_delete,
             row_copy,
             row_move,
+            row_rename,
             session_list,
             session_upsert,
             session_delete,
@@ -2254,6 +2364,45 @@ mod queue_tests {
             std::fs::read_to_string(out.join("tree/file.txt")).unwrap(),
             "body\n"
         );
+    }
+
+    #[test]
+    fn an_archive_rename_carries_files_and_empty_folders() {
+        use std::io::Write;
+        let dir = tempfile::TempDir::new().unwrap();
+        let archive = dir.path().join("pack.zip");
+        let file = std::fs::File::create(&archive).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("tree/a.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"a\n").unwrap();
+        writer
+            .add_directory("tree/empty", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.finish().unwrap();
+
+        let base = archive.display().to_string();
+        let (files, dirs) = archive_rename_plan(&base, "tree", "tree2").unwrap();
+        fc_core::archive::update_archive_entries_with_dirs(
+            &archive,
+            &files,
+            &dirs,
+            &["tree".to_string()],
+            &mut |_| true,
+        )
+        .unwrap();
+
+        let mut reader = zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap();
+        let names: Vec<String> = (0..reader.len())
+            .map(|index| reader.by_index(index).unwrap().name().to_string())
+            .collect();
+        assert!(names.iter().any(|name| name == "tree2/a.txt"), "{names:?}");
+        assert!(
+            names.iter().any(|name| name.trim_end_matches('/') == "tree2/empty"),
+            "{names:?}"
+        );
+        assert!(!names.iter().any(|name| name.starts_with("tree/")), "{names:?}");
     }
 
     #[test]
