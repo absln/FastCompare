@@ -1,4 +1,4 @@
-# Adds (or removes) the Explorer right-click entry for fcmp.
+# Adds (or removes) the Explorer right-click entries for fcmp.
 #
 # Everything is written under HKEY_CURRENT_USER, so no admin rights are needed
 # and nothing outside this user's profile is touched.
@@ -7,13 +7,16 @@
 #   .\scripts\install-context-menu.ps1 -Uninstall   # remove
 #   .\scripts\install-context-menu.ps1 -Exe C:\path\to\fcmp-gui.exe
 #
-# Right-click one file or folder, then another: every click forwards its path to
-# the window that is already open (or starts it), and the second click completes
-# the pair. Selecting two items at once sends both paths in a single call.
+# File/folder/drive menus only carry two static verbs:
+#   「选为左侧（fcmp）」 plants the comparison anchor.
+#   「与左侧比较（fcmp）」 completes it.
+# The second verb starts disabled with LegacyDisable. fcmp removes that value
+# while a left anchor exists and puts it back when the anchor is cleared or the
+# app exits, so a single selected item never offers a comparison that cannot run.
 #
-# Two extra verbs implement Compare to: 「选为左侧」 plants the anchor and
-# 「与左侧比较」 pairs the anchor with the item just right-clicked, which opens a
-# new comparison tab no matter what the current tab is showing.
+# The old 「比较两项（fcmp）」 verb is deleted on install: a static Explorer verb
+# cannot know whether one or two items are selected, so it was showing up even
+# for a single item. Pick one item as the left, then right-click the second.
 
 param(
     [string]$Exe = "",
@@ -27,7 +30,6 @@ if (-not $Exe) {
     $Exe = Join-Path $root "fc-gui\src-tauri\target\release\fcmp-gui.exe"
 }
 
-$label = "比较两项（fcmp）"
 $leftLabel = "选为左侧（fcmp）"
 $withLabel = "与左侧比较（fcmp）"
 # `*` would be read as a wildcard by the registry provider, so the keys are
@@ -42,6 +44,7 @@ $hkcu = [Microsoft.Win32.Registry]::CurrentUser
 if ($Uninstall) {
     $removed = 0
     foreach ($parent in $parents) {
+        # `fcmp` is the retired "compare two" verb, removed from old installs.
         foreach ($verb in @("fcmp", "fcmp.left", "fcmp.with")) {
             $key = "$parent\$verb"
             try {
@@ -63,23 +66,17 @@ if (-not (Test-Path -LiteralPath $Exe)) {
 $exe = (Resolve-Path -LiteralPath $Exe).Path
 
 foreach ($parent in $parents) {
-    $key = $hkcu.CreateSubKey("$parent\fcmp")
-    # The unnamed value is the text Explorer prints in the menu.
-    $key.SetValue("", $label)
-    $key.SetValue("Icon", "$exe,0")
-    # Lets Explorer pass every selected path, not just the first one.
-    $key.SetValue("MultiSelectModel", "Player")
-    $key.Close()
+    # Drop the old unconditional "compare two" item if this is an upgrade.
+    try {
+        $hkcu.DeleteSubKeyTree("$parent\fcmp", $false)
+    }
+    catch [System.ArgumentException] {
+    }
 
-    $command = $hkcu.CreateSubKey("$parent\fcmp\command")
-    $command.SetValue("", "`"$exe`" %*")
-    $command.Close()
-
-    # Compare to: first verb plants the left side, second verb completes it.
     $verb = $hkcu.CreateSubKey("$parent\fcmp.left")
     $verb.SetValue("", $leftLabel)
     $verb.SetValue("Icon", "$exe,0")
-    $verb.SetValue("MultiSelectModel", "Player")
+    $verb.SetValue("MultiSelectModel", "Single")
     $verb.Close()
     $command = $hkcu.CreateSubKey("$parent\fcmp.left\command")
     $command.SetValue("", "`"$exe`" --left `"%1`"")
@@ -88,7 +85,9 @@ foreach ($parent in $parents) {
     $verb = $hkcu.CreateSubKey("$parent\fcmp.with")
     $verb.SetValue("", $withLabel)
     $verb.SetValue("Icon", "$exe,0")
-    $verb.SetValue("MultiSelectModel", "Player")
+    $verb.SetValue("MultiSelectModel", "Single")
+    # Start hidden; fcmp enables it after an anchor is planted.
+    $verb.SetValue("LegacyDisable", "")
     $verb.Close()
     $command = $hkcu.CreateSubKey("$parent\fcmp.with\command")
     $command.SetValue("", "`"$exe`" --with `"%1`"")
@@ -97,12 +96,12 @@ foreach ($parent in $parents) {
 
 Write-Host "已注册右键菜单，使用 $exe"
 foreach ($parent in $parents) {
-    foreach ($verb in @("fcmp", "fcmp.left", "fcmp.with")) {
+    foreach ($verb in @("fcmp.left", "fcmp.with")) {
         $key = $hkcu.OpenSubKey("$parent\$verb\command")
         Write-Host "  $parent\$verb"
         Write-Host "    -> $($key.GetValue(''))"
         $key.Close()
     }
 }
-Write-Host "对第一个文件或目录右键「$leftLabel」，再对第二个右键「$withLabel」，即在新标签页比较。"
-Write-Host "也可以直接连选两项右键「$label」。"
+Write-Host "右键第一个文件或目录选「$leftLabel」，再右键第二个选「$withLabel」，即在新标签页比较。"
+Write-Host "「$withLabel」在未选左侧时隐藏；fcmp 会随锚点状态自动显示或隐藏。"

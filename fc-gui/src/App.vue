@@ -3232,7 +3232,7 @@ onMounted(async () => {
     <div v-if="queueHint.length" class="queuebar">
       <span class="qk">已收到</span>
       <span class="qp" :title="queueHint[queueHint.length - 1]">{{ queueHint[queueHint.length - 1] }}</span>
-      <span class="qh">这是左侧；再右键另一项「与左侧比较」（或「比较两项」）即可成对。类型不同会替换这一个</span>
+      <span class="qh">这是左侧；再右键另一项「与左侧比较」即可成对。类型不同会替换这一个</span>
       <span class="grow"></span>
       <button @click="dismissQueue">清除</button>
     </div>

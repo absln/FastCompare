@@ -1908,25 +1908,29 @@ fn enqueue_path(queue: &mut Vec<String>, path: String) {
 #[tauri::command]
 fn take_pending_pair(state: State<'_, AppState>) -> Option<PendingPair> {
     // Two paths queued up (each right-click launches us once) become a pair.
-    let mut queue = state.queue.lock().ok()?;
-    if queue.len() < 2 {
-        return None;
-    }
-    if path_is_dir(&queue[0]) != path_is_dir(&queue[1]) {
-        // Never compare a folder against a file: the newer pick stays waiting.
-        let kept = queue.pop()?;
-        queue.clear();
-        queue.push(kept);
-        return None;
-    }
-    let left = queue.remove(0);
-    let right = queue.remove(0);
-    Some(PendingPair {
-        mode: suggest_mode(&left, &right),
-        dir_mode: suggest_mode(&left, &right) == "dir",
-        left,
-        right,
-    })
+    let pair = {
+        let mut queue = state.queue.lock().ok()?;
+        if queue.len() < 2 {
+            None
+        } else if path_is_dir(&queue[0]) != path_is_dir(&queue[1]) {
+            // Never compare a folder against a file: the newer pick stays waiting.
+            let kept = queue.pop()?;
+            queue.clear();
+            queue.push(kept);
+            None
+        } else {
+            let left = queue.remove(0);
+            let right = queue.remove(0);
+            Some(PendingPair {
+                mode: suggest_mode(&left, &right),
+                dir_mode: suggest_mode(&left, &right) == "dir",
+                left,
+                right,
+            })
+        }
+    };
+    sync_compare_with_queue(&state.queue);
+    pair
 }
 
 /// What is waiting for a partner, so the window can say so instead of looking
@@ -1952,6 +1956,7 @@ fn clear_queue(state: State<'_, AppState>) {
     if let Ok(mut queue) = state.queue.lock() {
         queue.clear();
     }
+    sync_compare_with_queue(&state.queue);
 }
 
 /// What a path is, so the window can refuse a file-vs-folder comparison before
@@ -2057,8 +2062,56 @@ fn start_listener(queue: Queue) {
                     apply_launch(&mut queue, line);
                 }
             }
+            sync_compare_with_queue(&queue);
         }
     });
+}
+
+/// Explorer builds its shortcut menu from the registry for every right-click.
+/// Keep "与左侧比较" disabled until the app actually has a left anchor, so a
+/// single item never offers a comparison that cannot run.
+#[cfg(windows)]
+fn set_compare_with_visible(visible: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // The front end polls the queue every 700 ms; only touch the registry when
+    // the state actually changes.
+    static LAST: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|err| err.into_inner());
+        if *last == Some(visible) {
+            return;
+        }
+        *last = Some(visible);
+    }
+    for parent in [
+        r"Software\Classes\*\shell",
+        r"Software\Classes\Directory\shell",
+        r"Software\Classes\Drive\shell",
+    ] {
+        let key = format!("HKCU\\{parent}\\fcmp.with");
+        let mut command = std::process::Command::new("reg.exe");
+        if visible {
+            command.args(["delete", &key, "/v", "LegacyDisable", "/f"]);
+        } else {
+            command.args(["add", &key, "/v", "LegacyDisable", "/t", "REG_SZ", "/d", "", "/f"]);
+        }
+        command.creation_flags(CREATE_NO_WINDOW);
+        let _ = command.status();
+    }
+}
+
+#[cfg(not(windows))]
+fn set_compare_with_visible(_visible: bool) {}
+
+/// Explorer's 「与左侧比较」 is useful only while exactly one path is waiting
+/// as the left anchor; hide it once the pair is formed or the queue is cleared.
+fn sync_compare_with_queue(queue: &Queue) {
+    let waiting = queue
+        .lock()
+        .map(|paths| paths.len() == 1)
+        .unwrap_or(false);
+    set_compare_with_visible(waiting);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2083,8 +2136,9 @@ pub fn run() {
             apply_launch(&mut guard, line);
         }
     }
+    sync_compare_with_queue(&queue);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             session: Mutex::default(),
@@ -2167,8 +2221,15 @@ pub fn run() {
             session_pin,
             session_rename
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+    app.run(|_, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            // A closed window no longer has an anchor; hide the pairing verb
+            // so Explorer never offers a comparison that would immediately fail.
+            set_compare_with_visible(false);
+        }
+    });
 }
 #[cfg(test)]
 mod view_tests {
