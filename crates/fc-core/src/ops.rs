@@ -63,11 +63,9 @@ pub fn delete(base: &Path, rel: &str) -> std::io::Result<OpResult> {
     Ok(result)
 }
 
-/// Rename one file or directory within the same parent. The target must not
-/// already exist, so a rename can never overwrite another entry by accident.
-pub fn rename(base: &Path, rel: &str, new_name: &str) -> std::io::Result<String> {
-    safe_rel(rel)?;
-    require_dir(base, "目标")?;
+/// One path component, never a path: renames and new folders stay in the
+/// parent the user pointed at.
+fn checked_name(new_name: &str) -> std::io::Result<&str> {
     let name = new_name.trim();
     if name.is_empty()
         || name == "."
@@ -80,6 +78,45 @@ pub fn rename(base: &Path, rel: &str, new_name: &str) -> std::io::Result<String>
             format!("非法名称：{new_name}"),
         ));
     }
+    Ok(name)
+}
+
+/// Create one empty directory under `parent` (empty means the root). The
+/// caller supplies only a name, and an existing target is refused.
+pub fn create_dir(base: &Path, parent: &str, new_name: &str) -> std::io::Result<String> {
+    require_dir(base, "目标")?;
+    if !parent.is_empty() {
+        safe_rel(parent)?;
+        if !base.join(parent).is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("父目录不存在：{parent}"),
+            ));
+        }
+    }
+    let name = checked_name(new_name)?;
+    let new_rel = if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    };
+    let target = base.join(&new_rel);
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("目标已存在：{new_rel}"),
+        ));
+    }
+    fs::create_dir(&target)?;
+    Ok(new_rel)
+}
+
+/// Rename one file or directory within the same parent. The target must not
+/// already exist, so a rename can never overwrite another entry by accident.
+pub fn rename(base: &Path, rel: &str, new_name: &str) -> std::io::Result<String> {
+    safe_rel(rel)?;
+    require_dir(base, "目标")?;
+    let name = checked_name(new_name)?;
     let parent = rel.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
     let new_rel = if parent.is_empty() {
         name.to_string()

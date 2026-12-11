@@ -1,6 +1,6 @@
 use std::fs;
 
-use fc_core::ops::{copy, delete, move_entry, recycle, rename};
+use fc_core::ops::{copy, create_dir, delete, move_entry, recycle, rename};
 
 fn setup() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
@@ -63,6 +63,21 @@ fn move_copies_then_removes_the_source() {
     assert_eq!(result.copied_files, 1);
     assert_eq!(fs::read(right.join("solo.txt")).unwrap(), b"solo\n");
     assert!(!left.join("solo.txt").exists());
+}
+
+#[test]
+fn create_dir_makes_empty_folders_at_the_root_and_under_a_parent() {
+    let (_dir, left, _right) = setup();
+    assert_eq!(create_dir(&left, "", "at-root").unwrap(), "at-root");
+    assert!(left.join("at-root").is_dir());
+    assert_eq!(create_dir(&left, "pkg", "inside").unwrap(), "pkg/inside");
+    assert!(left.join("pkg/inside").is_dir());
+    assert!(create_dir(&left, "", "at-root").is_err(), "existing name is refused");
+    assert!(
+        create_dir(&left, "solo.txt", "bad").is_err(),
+        "a file cannot be a parent"
+    );
+    assert!(create_dir(&left, "", "../escape").is_err());
 }
 
 #[test]

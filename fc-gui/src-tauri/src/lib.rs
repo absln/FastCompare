@@ -1370,6 +1370,73 @@ async fn row_rename(
     }
 }
 
+/// Create one empty folder on either side. Real folders use `create_dir`;
+/// archives add one directory member and rewrite the container.
+#[tauri::command]
+async fn row_mkdir(
+    state: State<'_, undo::HistoryStore>,
+    app: tauri::AppHandle,
+    cancel: State<'_, ArchiveJob>,
+    base: String,
+    parent: String,
+    new_name: String,
+) -> Result<String, String> {
+    if !is_tree_archive(&base) {
+        return fc_core::ops::create_dir(Path::new(&base), &parent, &new_name)
+            .map_err(|err| err.to_string());
+    }
+    let new_rel = child_rel(&parent, &new_name)?;
+    if !parent.is_empty() {
+        if !tree_exists(&base, &parent)? {
+            return Err(format!("归档里没有目录 {parent}"));
+        }
+        if !tree_is_dir(&base, &parent)? {
+            return Err(format!("{parent} 不是目录"));
+        }
+    }
+    if tree_exists(&base, &new_rel)? {
+        return Err(format!("归档里已有同名成员：{new_rel}"));
+    }
+
+    let guard = begin_archive_job(&cancel, &app)?;
+    let snapshot = state.snapshot(Path::new(&base), "新建归档目录")?;
+    match run_archive_write(
+        app.clone(),
+        guard.flag(),
+        PathBuf::from(&base),
+        Vec::new(),
+        vec![new_rel.clone()],
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(()) => {
+            drop_archive_cache(&app.state::<AppState>());
+            state.commit(snapshot)?;
+            Ok(new_rel)
+        }
+        Err(err) => {
+            state.abort(snapshot);
+            Err(archive_write_error(&format!("{base}::{new_rel}"), err))
+        }
+    }
+}
+
+fn child_rel(parent: &str, new_name: &str) -> Result<String, String> {
+    if !parent.is_empty() {
+        safe_rel(parent)?;
+    }
+    let name = new_name.trim();
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(format!("非法名称：{new_name}"));
+    }
+    Ok(if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    })
+}
+
 fn renamed_rel(rel: &str, new_name: &str) -> Result<String, String> {
     let name = new_name.trim();
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
@@ -1487,6 +1554,22 @@ fn tree_exists(base: &str, rel: &str) -> Result<bool, String> {
     Ok(manifest
         .iter()
         .any(|entry| entry.rel == rel || entry.rel.starts_with(&prefix)))
+}
+
+/// Is this path a directory, either through an explicit entry or because some
+/// member lives below it? New folders may only be placed below a directory.
+fn tree_is_dir(base: &str, rel: &str) -> Result<bool, String> {
+    safe_rel(rel)?;
+    let mut source =
+        fc_core::dirdiff::open_source(Path::new(base)).map_err(|err| err.to_string())?;
+    let manifest = source.scan().map_err(|err| err.to_string())?;
+    if let Some(entry) = manifest.iter().find(|entry| entry.rel == rel) {
+        return Ok(entry.is_dir);
+    }
+    // Some zip writers omit explicit directory members; a folder still exists
+    // logically when a member lives below it.
+    let prefix = format!("{}/", rel.trim_end_matches('/'));
+    Ok(manifest.iter().any(|entry| entry.rel.starts_with(&prefix)))
 }
 
 /// Count and measure one row without reading any file bytes.
@@ -2077,6 +2160,7 @@ pub fn run() {
             row_copy,
             row_move,
             row_rename,
+            row_mkdir,
             session_list,
             session_upsert,
             session_delete,
@@ -2403,6 +2487,28 @@ mod queue_tests {
             "{names:?}"
         );
         assert!(!names.iter().any(|name| name.starts_with("tree/")), "{names:?}");
+    }
+
+    #[test]
+    fn a_new_archive_folder_is_added_below_its_parent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let archive = dir.path().join("pack.zip");
+        zip_with(&archive, &[("tree/a.txt", b"a\n")]);
+        let base = archive.display().to_string();
+        let new_rel = child_rel("tree", "fresh").unwrap();
+        assert!(!tree_exists(&base, &new_rel).unwrap());
+        assert!(tree_is_dir(&base, "tree").unwrap());
+        fc_core::archive::update_archive_entries_with_dirs(
+            &archive,
+            &[],
+            std::slice::from_ref(&new_rel),
+            &[],
+            &mut |_| true,
+        )
+        .unwrap();
+        assert!(tree_exists(&base, &new_rel).unwrap());
+        assert!(tree_is_dir(&base, &new_rel).unwrap());
+        assert!(child_rel("", "../escape").is_err());
     }
 
     #[test]

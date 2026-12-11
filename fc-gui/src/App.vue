@@ -768,6 +768,9 @@ const fileCopyConfirm = ref<"l2r" | "r2l" | null>(null);
 const renameBox = ref<{ side: "left" | "right"; rel: string; name: string } | null>(null);
 const renameInput = ref<HTMLInputElement | null>(null);
 const renameError = ref("");
+const mkdirBox = ref<{ side: "left" | "right"; parent: string; name: string } | null>(null);
+const mkdirInput = ref<HTMLInputElement | null>(null);
+const mkdirError = ref("");
 const filterText = ref("");
 const selected = ref<string | null>(null);
 /** The pane last clicked; a row can be selected on one side or the other. */
@@ -1772,6 +1775,18 @@ async function toggleDir(rel: string) {
   if (!dirChildren.value[rel]) await loadDirChildren(rel, true);
 }
 
+/** Open every ancestor of `rel` so a newly made or renamed nested row is
+ * actually visible; a full re-compare starts with everything collapsed. */
+async function expandFolderPath(rel: string) {
+  if (!rel || mode.value !== "dir") return;
+  const parts = rel.split("/");
+  let path = "";
+  for (const part of parts) {
+    path = path ? `${path}/${part}` : part;
+    if (!dirExpanded.value.has(path)) await toggleDir(path);
+  }
+}
+
 /** Swap the shallow root for the real totals and reload the visible root. */
 async function applyDirReady(payload: DirReady) {
   const info = dirInfo.value;
@@ -2048,12 +2063,13 @@ function cycleTab(step: number) {
 }
 
 function onKey(event: KeyboardEvent) {
-  // The rename input owns the keyboard while it is open: Enter confirms, Esc
+  // A name dialog owns the keyboard while it is open: Enter confirms, Esc
   // cancels, and arrows must move the caret instead of the folder selection.
-  if (renameBox.value) {
+  if (renameBox.value || mkdirBox.value) {
     if (event.key === "Escape") {
       event.preventDefault();
       renameBox.value = null;
+      mkdirBox.value = null;
     }
     return;
   }
@@ -2109,6 +2125,9 @@ function onKey(event: KeyboardEvent) {
   } else if (event.key === "F2") {
     event.preventDefault();
     renameSelection();
+  } else if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "n") {
+    event.preventDefault();
+    newFolderAtFocus();
   } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
     event.preventDefault();
     const side = focusedSide.value;
@@ -2227,7 +2246,7 @@ function openCompareMenu(entry: DirEntry, event: MouseEvent) {
   }
   compareMenu.value = {
     x: Math.max(8, Math.min(event.clientX, window.innerWidth - 280)),
-    y: Math.max(8, Math.min(event.clientY, window.innerHeight - 230)),
+    y: Math.max(8, Math.min(event.clientY, window.innerHeight - 260)),
     entry,
     side,
   };
@@ -2455,8 +2474,9 @@ function reportOp(label: string, result: OpResult) {
   if (result.errors.length) error.value = result.errors.join("；");
 }
 
-async function afterMutation(keepRel: string | null) {
+async function afterMutation(keepRel: string | null, expandParent = false) {
   await compare();
+  if (keepRel && expandParent) await expandFolderPath(parentOfRel(keepRel));
   if (keepRel && dirRawRows.value.some((entry) => entry.rel === keepRel)) {
     const kept = dirRawRows.value.find((entry) => entry.rel === keepRel);
     const side =
@@ -2678,9 +2698,70 @@ async function runRename() {
     });
     renameBox.value = null;
     opNote.value = `已重命名 ${box.rel} → ${newRel}`;
-    await afterMutation(newRel);
+    await afterMutation(newRel, true);
   } catch (err) {
     renameError.value = String(err);
+  }
+}
+
+function newFolderAtFocus() {
+  if (mode.value !== "dir" || busy.value) return;
+  if (selectionCount.value > 1) {
+    error.value = "新建文件夹时请只选一项，或不选（建在焦点窗格根目录）";
+    return;
+  }
+  let side = focusedSide.value;
+  let parent = "";
+  if (selectionCount.value === 1) {
+    const pick = selectionPicks.value[0];
+    side = pick.side;
+    parent = pick.entry.is_dir ? pick.rel : parentOfRel(pick.rel);
+  }
+  void beginMkdir(side, parent);
+}
+
+function mkdirFromMenu() {
+  const menu = compareMenu.value;
+  if (!menu) return;
+  const { entry, side } = menu;
+  const parent = entry.is_dir ? entry.rel : parentOfRel(entry.rel);
+  closeCompareMenu();
+  void beginMkdir(side, parent);
+}
+
+async function beginMkdir(side: "left" | "right", parent: string) {
+  mkdirError.value = "";
+  mkdirBox.value = { side, parent, name: "新建文件夹" };
+  await nextTick();
+  mkdirInput.value?.focus();
+  mkdirInput.value?.select();
+}
+
+function parentOfRel(rel: string): string {
+  return rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
+}
+
+async function runMkdir() {
+  const box = mkdirBox.value;
+  if (!box) return;
+  const name = box.name.trim();
+  if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\\")) {
+    mkdirError.value = "名称不能为空，也不能包含 / 或 \\";
+    return;
+  }
+  mkdirError.value = "";
+  const base = box.side === "left" ? leftPath.value : rightPath.value;
+  try {
+    const newRel = await invoke<string>("row_mkdir", {
+      base,
+      parent: box.parent,
+      newName: name,
+    });
+    mkdirBox.value = null;
+    opNote.value = `已新建${box.parent ? ` ${box.parent}/` : " "}${name}`;
+    await afterMutation(newRel, true);
+  } catch (err) {
+    mkdirError.value = String(err);
   }
 }
 
@@ -3065,6 +3146,17 @@ onMounted(async () => {
       </button>
       <button class="iconbtn" title="重新比较" :disabled="!canCompare || busy" @click="compare">⟳</button>
       <button class="iconbtn" title="交换左右" @click="swap">⇄</button>
+      <button
+        v-if="mode === 'dir'"
+        class="iconbtn"
+        title="新建文件夹：选中目录建在里面，选中文件建在同级，否则建在焦点窗格根目录（Ctrl+Shift+N）"
+        @click="newFolderAtFocus"
+      >
+        <svg class="ic" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M2 4.5h4l1.5 2H14v7H2z" />
+          <path d="M8 8v4M6 10h4" />
+        </svg>
+      </button>
 
       <div v-if="mode === 'dir'" class="filterbox" title="gitignore 语法：*.pyc node_modules/ !keep.log">
         <span class="fl">过滤</span>
@@ -3112,6 +3204,9 @@ onMounted(async () => {
       </span>
       <button @click="renameFromMenu">
         重命名为…（{{ compareMenu.side === "left" ? "左" : "右" }}侧）
+      </button>
+      <button @click="mkdirFromMenu">
+        {{ compareMenu.entry.is_dir ? "在此目录内新建文件夹…" : "在所在目录新建文件夹…" }}
       </button>
       <button
         v-if="dirAnchor && dirAnchor.rel !== compareMenu.entry.rel"
@@ -3301,6 +3396,13 @@ onMounted(async () => {
       <template v-else>
         <span class="dim">左右两侧同时有选中项，无法判断方向；请只选一侧，另一侧用 Ctrl 单击取消。</span>
       </template>
+      <button
+        v-if="selectionCount === 1"
+        title="选目录则建在它里面，选文件则建在同级"
+        @click="newFolderAtFocus"
+      >
+        新建文件夹
+      </button>
       <button
         v-if="selectionCount === 1"
         title="只重命名这一侧的同名项，目标已存在会拒绝"
@@ -3846,6 +3948,30 @@ onMounted(async () => {
         <span v-if="selectedEntry" class="selinfo">{{ selectedEntry.rel }}</span>
       </footer>
     </template>
+
+    <div v-if="mkdirBox" class="overlay" @click.self="mkdirBox = null">
+      <div class="dialog narrow">
+        <h3>新建文件夹</h3>
+        <p class="sub">
+          在{{ mkdirBox.side === "left" ? "左" : "右" }}侧 ·
+          {{ mkdirBox.parent || "根目录" }}
+        </p>
+        <input
+          ref="mkdirInput"
+          v-model="mkdirBox.name"
+          class="renameinput"
+          spellcheck="false"
+          @input="mkdirError = ''"
+          @keyup.enter.stop="runMkdir"
+        />
+        <p class="hint">只输入文件夹名；目标已存在会拒绝，不会覆盖。</p>
+        <p v-if="mkdirError" class="warn">{{ mkdirError }}</p>
+        <div class="buttons">
+          <button @click="mkdirBox = null">取消</button>
+          <button class="primary" @click="runMkdir">创建</button>
+        </div>
+      </div>
+    </div>
 
     <div v-if="renameBox" class="overlay" @click.self="renameBox = null">
       <div class="dialog narrow">
