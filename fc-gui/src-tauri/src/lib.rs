@@ -173,6 +173,7 @@ async fn run_archive_write(
     flag: Arc<AtomicBool>,
     path: PathBuf,
     writes: Vec<(String, Vec<u8>)>,
+    dirs: Vec<String>,
     remove: Vec<String>,
 ) -> std::io::Result<()> {
     let app_progress = app.clone();
@@ -188,8 +189,12 @@ async fn run_archive_write(
             );
             !flag.load(Ordering::SeqCst)
         };
-        fc_core::archive::update_archive_entries_with_progress(
-            &path, &writes, &remove, &mut progress,
+        fc_core::archive::update_archive_entries_with_dirs(
+            &path,
+            &writes,
+            &dirs,
+            &remove,
+            &mut progress,
         )
     });
     match task.await {
@@ -499,6 +504,7 @@ async fn save_text(
             PathBuf::from(&base),
             vec![(rel.to_string(), text.into_bytes())],
             Vec::new(),
+            Vec::new(),
         )
         .await
         {
@@ -554,6 +560,7 @@ async fn file_copy(
             guard.flag(),
             PathBuf::from(to_base),
             vec![(to_rel.to_string(), bytes.clone())],
+            Vec::new(),
             Vec::new(),
         )
         .await
@@ -1236,6 +1243,7 @@ async fn row_delete(
             guard.flag(),
             PathBuf::from(&base),
             Vec::new(),
+            Vec::new(),
             vec![rel.clone()],
         )
         .await
@@ -1299,6 +1307,7 @@ async fn row_move(
             guard.flag(),
             PathBuf::from(&from),
             Vec::new(),
+            Vec::new(),
             vec![rel.clone()],
         )
         .await
@@ -1328,7 +1337,7 @@ fn safe_rel(rel: &str) -> Result<(), String> {
 /// read through the same source abstraction folders and archives share.
 struct TreeContent {
     files: Vec<(String, Vec<u8>)>,
-    dirs: usize,
+    dirs: Vec<String>,
     bytes: u64,
 }
 
@@ -1340,7 +1349,7 @@ fn read_tree(base: &str, rel: &str) -> Result<TreeContent, String> {
     let prefix = format!("{}/", rel.trim_end_matches('/'));
     let mut content = TreeContent {
         files: Vec::new(),
-        dirs: 0,
+        dirs: Vec::new(),
         bytes: 0,
     };
     let mut found = false;
@@ -1351,7 +1360,7 @@ fn read_tree(base: &str, rel: &str) -> Result<TreeContent, String> {
         }
         found = true;
         if entry.is_dir {
-            content.dirs += 1;
+            content.dirs.push(entry.rel);
             continue;
         }
         use std::io::Read;
@@ -1414,7 +1423,13 @@ fn copy_into_archive(
     // Copy replaces the destination row: stale members below a copied
     // directory must not survive as a merged tree.
     let remove = vec![rel.to_string()];
-    fc_core::archive::update_archive_entries(Path::new(to), &content.files, &remove)
+    fc_core::archive::update_archive_entries_with_dirs(
+        Path::new(to),
+        &content.files,
+        &content.dirs,
+        &remove,
+        &mut |_| true,
+    )
         .map_err(|err| format!("{to}: {err}"))?;
     drop_archive_cache(app);
     if from != to && remove_source {
@@ -1431,7 +1446,7 @@ fn copy_into_archive(
     }
     Ok(fc_core::OpResult {
         copied_files: content.files.len(),
-        created_dirs: content.dirs,
+        created_dirs: content.dirs.len(),
         bytes: content.bytes,
         errors: Vec::new(),
     })
@@ -1457,6 +1472,7 @@ async fn copy_into_archive_job(
         guard.flag(),
         PathBuf::from(to),
         content.files,
+        content.dirs.clone(),
         remove,
     )
     .await
@@ -1471,6 +1487,7 @@ async fn copy_into_archive_job(
                 guard.flag(),
                 PathBuf::from(from),
                 Vec::new(),
+                Vec::new(),
                 vec![rel.to_string()],
             )
             .await
@@ -1482,7 +1499,7 @@ async fn copy_into_archive_job(
     }
     Ok(fc_core::OpResult {
         copied_files,
-        created_dirs: content.dirs,
+        created_dirs: content.dirs.len(),
         bytes: content.bytes,
         errors: Vec::new(),
     })
@@ -1495,6 +1512,11 @@ fn copy_out_of_archive(
 ) -> Result<fc_core::OpResult, String> {
     let content = read_tree(from, rel)?;
     let dest_root = Path::new(to);
+    for dir_rel in &content.dirs {
+        safe_rel(dir_rel)?;
+        let dest = dest_root.join(dir_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        std::fs::create_dir_all(&dest).map_err(|err| format!("{}: {err}", dest.display()))?;
+    }
     for (file_rel, bytes) in &content.files {
         safe_rel(file_rel)?;
         let dest = dest_root.join(file_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -1506,7 +1528,7 @@ fn copy_out_of_archive(
     }
     Ok(fc_core::OpResult {
         copied_files: content.files.len(),
-        created_dirs: content.dirs,
+        created_dirs: content.dirs.len(),
         bytes: content.bytes,
         errors: Vec::new(),
     })
@@ -2182,6 +2204,56 @@ mod queue_tests {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut reader.by_name("a.txt").unwrap(), &mut text).unwrap();
         assert_eq!(text, "from folder\n");
+    }
+
+    #[test]
+    fn a_folder_with_empty_subdirectories_keeps_them_in_a_zip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let left = dir.path().join("left");
+        std::fs::create_dir_all(left.join("tree/empty/nested")).unwrap();
+        std::fs::write(left.join("tree/file.txt"), b"body\n").unwrap();
+        let archive = dir.path().join("pack.zip");
+        zip_with(&archive, &[]);
+
+        let app = AppState::default();
+        let result = copy_into_archive(
+            &app,
+            &left.display().to_string(),
+            &archive.display().to_string(),
+            "tree",
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(result.copied_files, 1);
+        assert_eq!(result.created_dirs, 3);
+        let mut reader = zip::ZipArchive::new(std::fs::File::open(&archive).unwrap()).unwrap();
+        let dirs: Vec<String> = (0..reader.len())
+            .map(|index| {
+                let entry = reader.by_index(index).unwrap();
+                (entry.name().to_string(), entry.is_dir())
+            })
+            .filter(|(_, is_dir)| *is_dir)
+            .map(|(name, _)| name.trim_end_matches('/').to_string())
+            .collect();
+        assert!(dirs.iter().any(|name| name == "tree"), "{dirs:?}");
+        assert!(dirs.iter().any(|name| name == "tree/empty"));
+        assert!(dirs.iter().any(|name| name == "tree/empty/nested"));
+
+        // The reverse direction must materialize those empty folders too.
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        copy_out_of_archive(
+            &archive.display().to_string(),
+            &out.display().to_string(),
+            "tree",
+        )
+        .unwrap();
+        assert!(out.join("tree/empty/nested").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(out.join("tree/file.txt")).unwrap(),
+            "body\n"
+        );
     }
 
     #[test]

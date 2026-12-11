@@ -245,7 +245,6 @@ fn rar_is_rebuilt_with_replacements_and_subtree_removal() {
 #[test]
 fn sevenz_is_rebuilt_with_replacements_and_subtree_removal() {
     use sevenz_rust::{SevenZArchiveEntry, SevenZWriter};
-
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("x.7z");
     let mut writer = SevenZWriter::create(&path).unwrap();
@@ -285,4 +284,92 @@ fn sevenz_is_rebuilt_with_replacements_and_subtree_removal() {
     assert_eq!(text("added.txt").as_deref(), Some("added"));
     assert_eq!(text("drop.txt"), None);
     assert_eq!(text("tree/a.txt"), None);
+}
+
+#[test]
+fn empty_directories_survive_a_zip_rewrite() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("dirs.zip");
+    let file = std::fs::File::create(&path).unwrap();
+    let mut writer = zip::ZipWriter::new(file);
+    writer
+        .add_directory("seed", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    writer.finish().unwrap();
+
+    fc_core::archive::update_archive_entries_with_dirs(
+        &path,
+        &[],
+        &["empty".to_string(), "empty/nested".to_string()],
+        &["empty".to_string()],
+        &mut |_| true,
+    )
+    .unwrap();
+
+    let file = std::fs::File::open(&path).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    let names: Vec<(String, bool)> = (0..archive.len())
+        .map(|index| {
+            let entry = archive.by_index(index).unwrap();
+            (entry.name().to_string(), entry.is_dir())
+        })
+        .collect();
+    assert!(names
+        .iter()
+        .any(|(name, dir)| name.trim_end_matches('/') == "empty" && *dir));
+    assert!(names
+        .iter()
+        .any(|(name, dir)| name.trim_end_matches('/') == "empty/nested" && *dir));
+}
+
+#[test]
+fn empty_directories_survive_a_rar_rewrite() {
+    use rar_rs::ArchiveWriter;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("dirs.rar");
+    ArchiveWriter::create(&path).unwrap().finish().unwrap();
+
+    fc_core::archive::update_archive_entries_with_dirs(
+        &path,
+        &[],
+        &["empty".to_string(), "empty/nested".to_string()],
+        &["empty".to_string()],
+        &mut |_| true,
+    )
+    .unwrap();
+
+    let members = rar_members(&path);
+    assert!(members
+        .iter()
+        .any(|(name, body)| name == "empty" && body.is_none()));
+    assert!(members
+        .iter()
+        .any(|(name, body)| name == "empty/nested" && body.is_none()));
+}
+
+#[test]
+fn empty_directories_survive_a_sevenz_rewrite() {
+    use sevenz_rust::SevenZWriter;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("dirs.7z");
+    SevenZWriter::create(&path).unwrap().finish().unwrap();
+
+    fc_core::archive::update_archive_entries_with_dirs(
+        &path,
+        &[],
+        &["empty".to_string(), "empty/nested".to_string()],
+        &["empty".to_string()],
+        &mut |_| true,
+    )
+    .unwrap();
+
+    let members = sevenz_members(&path);
+    assert!(members
+        .iter()
+        .any(|(name, body)| name == "empty" && body.is_none()));
+    assert!(members
+        .iter()
+        .any(|(name, body)| name == "empty/nested" && body.is_none()));
 }

@@ -806,7 +806,7 @@ const emptyNote = computed(() => {
 const opNote = ref("");
 
 const confirmBox = ref<{
-  kind: "delete" | "move";
+  kind: "delete" | "move" | "copy";
   dir: "l2r" | "r2l";
   targets: { rel: string; sides: ("left" | "right")[] }[];
 } | null>(null);
@@ -819,6 +819,12 @@ const deleteTouchesArchive = computed(() => {
   return box.targets.some((target) =>
     target.sides.some((side) => TREE_ARCHIVE.test(side === "left" ? leftPath.value : rightPath.value)),
   );
+});
+
+const copyTouchesArchive = computed(() => {
+  const box = confirmBox.value;
+  if (!box || box.kind !== "copy") return false;
+  return TREE_ARCHIVE.test(box.dir === "l2r" ? rightPath.value : leftPath.value);
 });
 
 const canCompare = computed(() => {
@@ -2588,9 +2594,7 @@ async function runDelete() {
   }
 }
 
-async function doCopy(dir: "l2r" | "r2l") {
-  const rels = selectionRels(dir === "l2r" ? "left" : "right");
-  if (!rels.length) return;
+async function performCopy(dir: "l2r" | "r2l", rels: string[]) {
   error.value = "";
   const from = dir === "l2r" ? leftPath.value : rightPath.value;
   const to = dir === "l2r" ? rightPath.value : leftPath.value;
@@ -2614,6 +2618,32 @@ async function doCopy(dir: "l2r" | "r2l") {
   } catch (err) {
     error.value = String(err);
   }
+}
+
+function doCopy(dir: "l2r" | "r2l") {
+  const rels = selectionRels(dir === "l2r" ? "left" : "right");
+  if (!rels.length) return;
+  const overwritesDir = rels.some((rel) => {
+    const entry = dirRawRows.value.find((row) => row.rel === rel);
+    if (!entry?.is_dir) return false;
+    return dir === "l2r" ? entry.status !== "left_only" : entry.status !== "right_only";
+  });
+  if (overwritesDir) {
+    confirmBox.value = {
+      kind: "copy",
+      dir,
+      targets: rels.map((rel) => ({ rel, sides: [] })),
+    };
+    return;
+  }
+  void performCopy(dir, rels);
+}
+
+async function runCopy() {
+  const box = confirmBox.value;
+  if (!box) return;
+  confirmBox.value = null;
+  await performCopy(box.dir, box.targets.map((target) => target.rel));
 }
 
 function askMove(dir: "l2r" | "r2l") {
@@ -3733,7 +3763,7 @@ onMounted(async () => {
 
     <div v-if="confirmBox" class="overlay" @click.self="confirmBox = null">
       <div class="dialog narrow">
-        <h3>{{ confirmBox.kind === "delete" ? "确认删除" : "确认移动" }}</h3>
+        <h3>{{ confirmBox.kind === "delete" ? "确认删除" : confirmBox.kind === "move" ? "确认移动" : "确认复制" }}</h3>
         <p class="path">
           {{ confirmBox.targets.length === 1
             ? confirmBox.targets[0].rel
@@ -3751,6 +3781,14 @@ onMounted(async () => {
               将从 {{ confirmTargets() }} <b>永久删除</b>，不进入回收站，不可恢复。目录会连同整棵子树一起删除。
             </template>
           </template>
+          <template v-else-if="confirmBox.kind === 'copy'">
+            <template v-if="copyTouchesArchive">
+              目标归档里已有同名目录：会先移除这棵子树再写入，归档中独有的成员会丢失。
+            </template>
+            <template v-else>
+              目标里已有同名目录：会合并到现有目录并覆盖同名文件，目标中独有的文件会保留。
+            </template>
+          </template>
           <template v-else>
             将从 {{ confirmTargets() }}。移动等于复制后删除源侧，<b>不可恢复</b>。
           </template>
@@ -3764,7 +3802,16 @@ onMounted(async () => {
         </p>
         <div class="buttons">
           <button @click="confirmBox = null">取消</button>
-          <button class="danger" @click="confirmBox.kind === 'delete' ? runDelete() : runMove()">
+          <button
+            class="danger"
+            @click="
+              confirmBox.kind === 'delete'
+                ? runDelete()
+                : confirmBox.kind === 'move'
+                  ? runMove()
+                  : runCopy()
+            "
+          >
             确认
           </button>
         </div>

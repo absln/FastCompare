@@ -368,12 +368,24 @@ pub fn update_archive_entries_with_progress(
     remove: &[String],
     progress: &mut ArchiveProgressFn<'_>,
 ) -> std::io::Result<()> {
+    update_archive_entries_with_dirs(path, writes, &[], remove, progress)
+}
+
+/// [`update_archive_entries_with_progress`] plus explicit directory members.
+/// A folder copy cannot represent an empty subdirectory as a file write, so the
+/// caller passes those names separately and each backend writes a real
+/// directory header.
+pub fn update_archive_entries_with_dirs(
+    path: &Path,
+    writes: &[(String, Vec<u8>)],
+    dirs: &[String],
+    remove: &[String],
+    progress: &mut ArchiveProgressFn<'_>,
+) -> std::io::Result<()> {
     match archive_format(path) {
-        Some(ArchiveFormat::Zip) => {
-            update_zip_entries_with_progress(path, writes, remove, progress)
-        }
-        Some(ArchiveFormat::Rar) => update_rar_entries(path, writes, remove, progress),
-        Some(ArchiveFormat::SevenZ) => update_sevenz_entries(path, writes, remove, progress),
+        Some(ArchiveFormat::Zip) => update_zip_entries_full(path, writes, dirs, remove, progress),
+        Some(ArchiveFormat::Rar) => update_rar_entries(path, writes, dirs, remove, progress),
+        Some(ArchiveFormat::SevenZ) => update_sevenz_entries(path, writes, dirs, remove, progress),
         None => Err(archive_error(
             path,
             "只支持写入 zip / rar / 7z 归档".to_string(),
@@ -412,9 +424,19 @@ pub fn update_zip_entries_with_progress(
     remove: &[String],
     progress: &mut ArchiveProgressFn<'_>,
 ) -> std::io::Result<()> {
+    update_zip_entries_full(path, writes, &[], remove, progress)
+}
+
+fn update_zip_entries_full(
+    path: &Path,
+    writes: &[(String, Vec<u8>)],
+    dirs: &[String],
+    remove: &[String],
+    progress: &mut ArchiveProgressFn<'_>,
+) -> std::io::Result<()> {
     let file = File::open(path).map_err(|err| zip_io(path, err))?;
     let mut archive = ZipArchive::new(BufReader::new(file)).map_err(zip_err)?;
-    let total = archive.len() + writes.len();
+    let total = archive.len() + writes.len() + dirs.len();
     let mut done = 0usize;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temp = NamedTempFile::new_in(parent).map_err(|err| zip_io(parent, err))?;
@@ -446,6 +468,16 @@ pub fn update_zip_entries_with_progress(
                 writer.start_file(name, options).map_err(zip_err)?;
                 std::io::copy(&mut entry, &mut writer).map_err(|err| zip_io(path, err))?;
             }
+            done += 1;
+        }
+        for rel in dirs {
+            archive_step(progress, done, total, rel)?;
+            writer
+                .add_directory(
+                    rel.trim_end_matches('/'),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .map_err(zip_err)?;
             done += 1;
         }
         for (rel, data) in writes {
@@ -551,6 +583,7 @@ fn rar_mtime(secs: u32, nanos: Option<u32>, legacy: bool) -> Option<filetime::Fi
 fn update_rar_entries(
     path: &Path,
     writes: &[(String, Vec<u8>)],
+    dirs: &[String],
     remove: &[String],
     progress: &mut ArchiveProgressFn<'_>,
 ) -> std::io::Result<()> {
@@ -591,7 +624,8 @@ fn update_rar_entries(
         .iter()
         .filter(|(_, name, _, _, _)| !is_removed(name, remove) && !replacing(name))
         .count()
-        + writes.len();
+        + writes.len()
+        + dirs.len();
     let mut done = 0usize;
 
     let temp = sibling_temp(path)?;
@@ -643,6 +677,14 @@ fn update_rar_entries(
         done += 1;
     }
 
+    for rel in dirs {
+        archive_step(progress, done, total, rel)?;
+        writer
+            .add_directory(&scratch_dir, normalized(rel))
+            .map_err(|err| archive_error(path, format!("RAR 写入目录 {rel} 失败：{err}")))?;
+        done += 1;
+    }
+
     for (rel, data) in writes {
         archive_step(progress, done, total, rel)?;
         writer
@@ -665,6 +707,7 @@ fn update_rar_entries(
 fn update_sevenz_entries(
     path: &Path,
     writes: &[(String, Vec<u8>)],
+    dirs: &[String],
     remove: &[String],
     progress: &mut ArchiveProgressFn<'_>,
 ) -> std::io::Result<()> {
@@ -700,6 +743,17 @@ fn update_sevenz_entries(
         .filter(|entry| entry.is_directory && !entry.is_anti_item)
         .cloned()
         .collect();
+    // Explicit empty directories are new members unless the same header is
+    // already being copied through above.
+    let fresh_dirs: Vec<&String> = dirs
+        .iter()
+        .filter(|rel| {
+            !directories.iter().any(|entry| {
+                !is_removed(entry.name(), remove) && normalized(entry.name()) == normalized(rel)
+            })
+        })
+        .collect();
+    let total = total + fresh_dirs.len();
 
     reader
         .for_each_entries(|entry, data| {
@@ -753,6 +807,17 @@ fn update_sevenz_entries(
             .map_err(|err| {
                 archive_error(path, format!("7z 写入目录 {} 失败：{err}", entry.name))
             })?;
+        done += 1;
+    }
+
+    for rel in fresh_dirs {
+        archive_step(progress, done, total, rel)?;
+        let mut out = SevenZArchiveEntry::new();
+        out.name = rel.clone();
+        out.is_directory = true;
+        writer
+            .push_archive_entry::<Cursor<Vec<u8>>>(out, None)
+            .map_err(|err| archive_error(path, format!("7z 写入目录 {rel} 失败：{err}")))?;
         done += 1;
     }
 
