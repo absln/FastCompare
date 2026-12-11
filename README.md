@@ -152,16 +152,7 @@ powershell -File scripts/install-context-menu.ps1 -Uninstall # 移除
 
 ## 性能基准
 
-```powershell
-cargo build --release -p fcmp
-powershell -File scripts/bench.ps1 -SizeMB 200
-```
-
-脚本会生成一对日志文件（右侧在开头插入一行，导致后续所有行位移）并测量耗时与峰值内存。这是最坏情况：一行插入让整份文件的每一行都移位。
-
-另外还有两个对照工具：`scripts/gen_varied.ps1` 造"每行唯一"的日志对（可在中间每隔 N 行改写，测分散改写），`scripts/bench_pair.ps1` 对任意两个文件重复计时并采峰值内存（可加 `-Extra @('--mapped')` 走旧路径对照）。
-
-实测（本机，release，日志文本每行约 150 字节；差异形状是"右侧首行插入一行"，落在前后缀裁剪的最优路径上）：
+以下是早期 release 构建的历史实测结果。生成与压测脚本已随项目清理移除，数据仅作参考；差异形状是"右侧首行插入一行"，落在前后缀裁剪的最优路径上。
 
 | 场景 | 耗时 | 峰值内存 |
 | --- | --- | --- |
@@ -179,7 +170,7 @@ crates/fc-core     引擎：编码探测、行索引、差分、二进制比较�
 crates/fc-cli      fcmp 命令行
 fc-gui             Tauri 2 外壳 + Vue 3 前端
 fc-gui/src-tauri   命令层（compare_files / compare_docx / compare_xlsx / compare_hex / compare_merge / image_pair / get_rows / compare_dirs / row_delete / row_copy / row_move / copy_into_archive / copy_out_of_archive / save_text / load_text / file_stamp）
-scripts            语料生成、基准、右键菜单安装脚本
+scripts            图标生成、右键菜单安装脚本
 corpus             测试样本
 docs               功能说明书与截图
 ```
@@ -193,7 +184,7 @@ docs               功能说明书与截图
 - **时间只当参考，不当判定**：内容相同但时间戳差 2 秒以上才标「次要差异」，避免复制文件产生的毫秒噪声把整棵树染成紫色。rar / 7z 解包后时间信息丢失，这两列的修改时间留空，也永不参与判定。
 - **相同子树折叠**：内容完全一致的子目录在构建时就折叠成一行并记录条目数，大目录下界面行数不会爆炸。
 - **预览与操作共用同一个 `Source`**：Peek 读的是目录比较时用的同一套抽象，所以"文件夹里的文件"和"zip 里的文件"预览代码没有分叉；归档可写规则集中在 `archive` / `ops` 的入口检查一次。
-- **先裁掉相同的头尾**：两边开头/结尾连续相同的行直接合成一个 Equal 块，不进 Myers。基准脚本那种「首行插入一行」的最坏形状因此变成一次线性比较 + 极小 Myers；空白与大小写选项在裁剪时就生效，不会出现「看着相同却被判差异」。
+- **先裁掉相同的头尾**：两边开头/结尾连续相同的行直接合成一个 Equal 块，不进 Myers。「首行插入一行」这种最坏形状因此变成一次线性比较 + 极小 Myers；空白与大小写选项在裁剪时就生效，不会出现「看着相同却被判差异」。
 - **大文件不映射，走流式哈希**：命令行默认把两份文件各扫一遍，只留「每行一个 64 位哈希 + 每 4096 行一个字节偏移」，裁剪与 Myers 都跑在哈希序列上，要显示 / 打印差异时才用检查点 seek 回去取行；界面里超过 64 MiB 的一侧同样不再持有整份字节。1 GB 因此从 2.3 GB 内存降到 106 MB（界面 146 MB），还快了一秒（2.15 s → 1.65 s）。只对 UTF-8 生效；`--ignore-case`、`--ignore-blank`、GBK / UTF-16 自动退回映射路径，`--mapped` 可强制。
 - **合并先投影到基准坐标**：两侧的 diff hunk 都换算成「基准第几行到第几行被换成什么」，再按 `(start, end, side)` 扫一遍。只有区间真正重叠（或同一位置两个零长插入）才算冲突，边界相接的两处各落各的——所以「左右各改不同行」永远干净合并。渲染 `render(result, choices)` 是纯函数，界面反复改主意和 CLI 输出共用同一份代码。
 
