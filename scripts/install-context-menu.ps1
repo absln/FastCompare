@@ -26,8 +26,15 @@ param(
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
+$packageExe = Join-Path $PSScriptRoot "fcmp-gui.exe"
+$buildExe = Join-Path $root "fc-gui\src-tauri\target\release\fcmp-gui.exe"
 if (-not $Exe) {
-    $Exe = Join-Path $root "fc-gui\src-tauri\target\release\fcmp-gui.exe"
+    if (Test-Path -LiteralPath $packageExe) {
+        $Exe = $packageExe
+    }
+    else {
+        $Exe = $buildExe
+    }
 }
 
 $leftLabel = "选为左侧（fcmp）"
