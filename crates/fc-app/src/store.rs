@@ -1,9 +1,51 @@
-//! 会话记忆：把上一次比较的两侧路径写到 `%APPDATA%\fcmp\session.json`，
-//! 下次不带参数启动时直接恢复，和 Tauri 版的会话行为一致。
+//! 会话管理：把「比较过的路径对」持久化到 `%APPDATA%\fcmp\session.json`。
+//!
+//! 里面有两件事：
+//! - 上一次的比较（两侧路径 + 选中文件），不带参数启动时恢复；
+//! - 用户主动保存的会话列表，可以命名、重开、删除。
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+/// 一条保存下来的会话。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Session {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub left: String,
+    #[serde(default)]
+    pub right: String,
+    /// 最近一次打开 / 保存的时间（Unix 秒）。
+    #[serde(default)]
+    pub updated: i64,
+}
+
+impl Session {
+    pub fn title(&self) -> String {
+        if !self.name.trim().is_empty() {
+            return self.name.clone();
+        }
+        let left = short_name(&self.left);
+        let right = short_name(&self.right);
+        match (left.is_empty(), right.is_empty()) {
+            (false, false) => format!("{left} ↔ {right}"),
+            (false, true) => left,
+            (true, false) => right,
+            (true, true) => "未命名会话".to_string(),
+        }
+    }
+}
+
+fn short_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Saved {
@@ -14,6 +56,32 @@ pub struct Saved {
     /// 上次选中的相对路径，恢复后自动打开。
     #[serde(default)]
     pub selected: String,
+    /// 用户保存的会话，最近更新的排前面。
+    #[serde(default)]
+    pub sessions: Vec<Session>,
+}
+
+impl Saved {
+    /// 把一条会话写进去：同 id 覆盖，否则插到最前；列表按更新时间倒序。
+    pub fn upsert_session(&mut self, session: Session) {
+        if let Some(existing) = self.sessions.iter_mut().find(|item| item.id == session.id) {
+            *existing = session;
+        } else {
+            self.sessions.insert(0, session);
+        }
+        self.sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
+    }
+
+    pub fn remove_session(&mut self, id: &str) {
+        self.sessions.retain(|item| item.id != id);
+    }
+
+    /// 同一对路径已经保存过，返回它，免得重复添加。
+    pub fn find_pair(&self, left: &str, right: &str) -> Option<&Session> {
+        self.sessions
+            .iter()
+            .find(|item| item.left == left && item.right == right)
+    }
 }
 
 fn file() -> Option<PathBuf> {
@@ -45,9 +113,35 @@ pub fn save(saved: &Saved) {
     }
 }
 
+/// 会话 id：时间戳足够区分，不必引入 uuid 依赖。
+pub fn new_id() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("s{now}")
+}
+
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session(id: &str, left: &str, right: &str, updated: i64) -> Session {
+        Session {
+            id: id.to_string(),
+            name: String::new(),
+            left: left.to_string(),
+            right: right.to_string(),
+            updated,
+        }
+    }
 
     #[test]
     fn round_trips_through_json() {
@@ -55,10 +149,52 @@ mod tests {
             left: "C:\\a".to_string(),
             right: "C:\\b".to_string(),
             selected: "sub\\x.txt".to_string(),
+            sessions: vec![session("s1", "C:\\a", "C:\\b", 5)],
         };
         let text = serde_json::to_string(&saved).unwrap();
         let back: Saved = serde_json::from_str(&text).unwrap();
         assert_eq!(back.left, "C:\\a");
         assert_eq!(back.selected, "sub\\x.txt");
+        assert_eq!(back.sessions.len(), 1);
+        assert_eq!(back.sessions[0].id, "s1");
+    }
+
+    #[test]
+    fn old_file_without_sessions_still_loads() {
+        let back: Saved = serde_json::from_str(r#"{"left":"a","right":"b","selected":"c"}"#).unwrap();
+        assert_eq!(back.left, "a");
+        assert!(back.sessions.is_empty());
+    }
+
+    #[test]
+    fn upsert_replaces_and_sorts() {
+        let mut saved = Saved::default();
+        saved.upsert_session(session("s1", "a", "b", 10));
+        saved.upsert_session(session("s2", "c", "d", 20));
+        assert_eq!(saved.sessions[0].id, "s2", "最近更新的排前面");
+
+        let mut updated = session("s1", "a2", "b2", 30);
+        updated.name = "改过".to_string();
+        saved.upsert_session(updated);
+        assert_eq!(saved.sessions.len(), 2, "同 id 覆盖，不新增");
+        assert_eq!(saved.sessions[0].id, "s1");
+        assert_eq!(saved.sessions[0].name, "改过");
+    }
+
+    #[test]
+    fn remove_and_find_pair() {
+        let mut saved = Saved::default();
+        saved.upsert_session(session("s1", "a", "b", 10));
+        assert!(saved.find_pair("a", "b").is_some());
+        saved.remove_session("s1");
+        assert!(saved.find_pair("a", "b").is_none());
+    }
+
+    #[test]
+    fn title_falls_back_to_folder_names() {
+        let mut item = session("s1", "C:\\work\\left", "C:\\work\\right", 1);
+        assert_eq!(item.title(), "left ↔ right");
+        item.name = "发布对比".to_string();
+        assert_eq!(item.title(), "发布对比");
     }
 }

@@ -208,6 +208,13 @@ struct Fcmp {
     menu: Option<Menu>,
     /// 「选为左侧比较」选中的绝对路径，等待与另一行配对。
     pending_left: Option<String>,
+    /// 会话列表与最近一次比较，整体对应 `%APPDATA%\fcmp\session.json`。
+    saved: store::Saved,
+    /// 会话面板是否打开。
+    show_sessions: bool,
+    /// 会话面板里正在给当前比较起名字。
+    naming: bool,
+    name_text: String,
 }
 
 impl Focusable for Fcmp {
@@ -247,27 +254,40 @@ impl Fcmp {
             syntax: true,
             menu: None,
             pending_left: None,
+            saved: store::Saved::default(),
+            show_sessions: false,
+            naming: false,
+            name_text: String::new(),
         };
+        // 会话列表和上次的路径一起读进来。
+        app.saved = store::load();
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.len() >= 2 {
             app.left_path = args[0].clone();
             app.right_path = args[1].clone();
             app.preselect = args.get(2).cloned();
             app.start_scan(cx);
-        } else {
+        } else if !app.saved.left.trim().is_empty() && !app.saved.right.trim().is_empty() {
             // 没有参数时恢复上一次的比较，和 Tauri 版一样接着干。
-            let saved = store::load();
-            if !saved.left.trim().is_empty() && !saved.right.trim().is_empty() {
-                app.left_path = saved.left;
-                app.right_path = saved.right;
-                if !saved.selected.trim().is_empty() {
-                    app.preselect = Some(saved.selected);
-                }
-                app.start_scan(cx);
+            app.left_path = app.saved.left.clone();
+            app.right_path = app.saved.right.clone();
+            if !app.saved.selected.trim().is_empty() {
+                app.preselect = Some(app.saved.selected.clone());
             }
+            app.start_scan(cx);
         }
         app.sync_tab();
         app
+    }
+
+    /// 把「上次比较 + 会话列表」写回磁盘。
+    fn persist(&self) {
+        store::save(&store::Saved {
+            left: self.left_path.clone(),
+            right: self.right_path.clone(),
+            selected: self.selected.clone().unwrap_or_default(),
+            sessions: self.saved.sessions.clone(),
+        });
     }
 
     /// 把当前两侧路径和选中项写回活动标签页。
@@ -694,11 +714,11 @@ impl Fcmp {
                         this.rebuild_rows();
                         this.apply_preselect(cx);
                         this.sync_tab();
-                        store::save(&store::Saved {
-                            left: this.left_path.clone(),
-                            right: this.right_path.clone(),
-                            selected: this.selected.clone().unwrap_or_default(),
-                        });
+                        this.persist();
+                        // 截图 / 验收用：`FCMP_DEBUG_SESSIONS=1` 时直接把会话面板打开。
+                        if std::env::var("FCMP_DEBUG_SESSIONS").is_ok() {
+                            this.show_sessions = true;
+                        }
                     }
                     Err(err) => this.status = format!("扫描失败：{err}").into(),
                 }
@@ -813,11 +833,7 @@ impl Fcmp {
         let right = PathBuf::from(&session.right_label).join(&rel);
         self.status = format!("读取 {rel} …").into();
         self.file = None;
-        store::save(&store::Saved {
-            left: self.left_path.clone(),
-            right: self.right_path.clone(),
-            selected: rel.clone(),
-        });
+        self.persist();
         cx.notify();
 
         let token = self.token;
@@ -1144,6 +1160,82 @@ impl Fcmp {
         cx.notify();
     }
 
+    /// 把当前两侧路径存成一条会话；同一对路径重复保存就更新它。
+    fn save_current_session(&mut self, name: String, cx: &mut Context<Self>) {
+        let left = self.left_path.trim().to_string();
+        let right = self.right_path.trim().to_string();
+        if left.is_empty() || right.is_empty() {
+            self.status = "两侧路径都填好才能保存会话".into();
+            cx.notify();
+            return;
+        }
+        let id = self
+            .saved
+            .find_pair(&left, &right)
+            .map(|item| item.id.clone())
+            .unwrap_or_else(store::new_id);
+        let session = store::Session {
+            id,
+            name: name.trim().to_string(),
+            left,
+            right,
+            updated: store::now_secs(),
+        };
+        let title = session.title();
+        self.saved.upsert_session(session);
+        self.persist();
+        self.naming = false;
+        self.name_text.clear();
+        self.status = format!("已保存会话「{title}」").into();
+        cx.notify();
+    }
+
+    /// 打开一条会话：在新标签里比较它的两侧路径。
+    fn open_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(mut session) = self
+            .saved
+            .sessions
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        session.updated = store::now_secs();
+        self.saved.upsert_session(session.clone());
+
+        self.show_sessions = false;
+        self.naming = false;
+        self.sync_tab();
+        self.tabs.push(Tab {
+            left: session.left.clone(),
+            right: session.right.clone(),
+            selected: None,
+            blank: false,
+        });
+        self.active = self.tabs.len() - 1;
+        self.reset_compare();
+        self.left_path = session.left;
+        self.right_path = session.right;
+        self.preselect = None;
+        self.persist();
+        self.start_scan(cx);
+    }
+
+    fn delete_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        let name = self
+            .saved
+            .sessions
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.title())
+            .unwrap_or_default();
+        self.saved.remove_session(id);
+        self.persist();
+        self.status = format!("已删除会话「{name}」").into();
+        cx.notify();
+    }
+
     /// 键盘选择：上下移动光标，回车展开目录或打开文件。
     fn move_cursor(&mut self, step: isize, cx: &mut Context<Self>) {
         if self.rows.is_empty() {
@@ -1183,6 +1275,46 @@ impl Fcmp {
         if self.menu.is_some() {
             if keystroke.key == "escape" {
                 return self.close_menu(cx);
+            }
+            return;
+        }
+
+        // 会话面板：起名字的时候按键归输入框，否则只接 Esc 关闭。
+        if self.show_sessions {
+            if self.naming {
+                match keystroke.key.as_str() {
+                    "enter" => {
+                        let name = self.name_text.clone();
+                        return self.save_current_session(name, cx);
+                    }
+                    "escape" => {
+                        self.naming = false;
+                        self.name_text.clear();
+                        cx.notify();
+                        return;
+                    }
+                    "backspace" => {
+                        self.name_text.pop();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {
+                        if let Some(text) = keystroke.key_char.clone() {
+                            if !text.is_empty()
+                                && !keystroke.modifiers.control
+                                && !keystroke.modifiers.platform
+                            {
+                                self.name_text.push_str(&text);
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            if keystroke.key == "escape" {
+                self.show_sessions = false;
+                cx.notify();
             }
             return;
         }
@@ -1601,6 +1733,33 @@ impl Fcmp {
         .child(div().flex_1())
         .child(
             div()
+                .id("sessions-open")
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(if self.show_sessions { ACCENT } else { BORDER }))
+                .text_xs()
+                .text_color(rgb(if self.show_sessions { FG } else { DIM }))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x1f232b)).text_color(rgb(FG)))
+                .child(SharedString::from(format!(
+                    "会话 {}",
+                    self.saved.sessions.len()
+                )))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        this.show_sessions = !this.show_sessions;
+                        this.naming = false;
+                        this.name_text.clear();
+                        cx.notify();
+                    }),
+                ),
+        )
+        .child(
+            div()
                 .pr_1()
                 .text_xs()
                 .text_color(rgb(DIM))
@@ -1610,6 +1769,241 @@ impl Fcmp {
                 ))),
         )
         .into_any_element()
+    }
+
+    /// 会话面板：保存当前比较、列出已保存的会话、点击重开、× 删除。
+    fn sessions_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for session in self.saved.sessions.iter().take(14) {
+            let id = session.id.clone();
+            let title = SharedString::from(session.title());
+            let paths = SharedString::from(format!(
+                "{}  →  {}",
+                session.left, session.right
+            ));
+            let when = SharedString::from(if session.updated > 0 {
+                fc_core::fsutil::fmt_mtime(session.updated * 1000)
+            } else {
+                String::new()
+            });
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("session-{id}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(0x22262e))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x1f232b)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            let id = id.clone();
+                            move |this, _event, _window, cx| this.open_session(&id, cx)
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(FG))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(paths),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(when),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("session-del-{id}")))
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded_sm()
+                            .text_color(rgb(DIM))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                            .child("×")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener({
+                                    let id = id.clone();
+                                    move |this, _event, _window, cx| this.delete_session(&id, cx)
+                                }),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let head = {
+            let mut head = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .child(div().flex_1().text_sm().text_color(rgb(FG)).child("会话"));
+            if !self.naming {
+                head = head.child(
+                    div()
+                        .id("session-save")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(rgb(ACCENT))
+                        .text_xs()
+                        .text_color(rgb(FG))
+                        .cursor_pointer()
+                        .child("保存当前比较")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.naming = true;
+                                this.name_text.clear();
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+            head = head.child(
+                div()
+                    .id("session-close")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_color(rgb(DIM))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                    .child("关闭")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.show_sessions = false;
+                            this.naming = false;
+                            cx.notify();
+                        }),
+                    ),
+            );
+            head
+        };
+
+        let editing = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(0x181c22))
+            .child(
+                div()
+                    .flex_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(ACCENT))
+                    .bg(rgb(FIELD_ACTIVE))
+                    .text_xs()
+                    .text_color(if self.name_text.is_empty() { rgb(DIM) } else { rgb(FG) })
+                    .child(SharedString::from(if self.name_text.is_empty() {
+                        "给这次比较起个名字，回车保存".to_string()
+                    } else {
+                        self.name_text.clone()
+                    })),
+            )
+            .child(
+                div()
+                    .id("session-save-confirm")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(rgb(ACCENT))
+                    .text_xs()
+                    .text_color(rgb(FG))
+                    .cursor_pointer()
+                    .child("保存")
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
+                        let name = this.name_text.clone();
+                        this.save_current_session(name, cx);
+                    })),
+            );
+
+        div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.show_sessions = false;
+                    this.naming = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(64.0))
+                    .right(px(16.0))
+                    .w(px(620.0))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .child(head)
+                    .when(self.naming, |panel| panel.child(editing))
+                    .child(if rows.is_empty() {
+                        div()
+                            .px_3()
+                            .py_4()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child("还没有保存过会话。比较一对路径后点「保存当前比较」。")
+                            .into_any_element()
+                    } else {
+                        div().flex().flex_col().children(rows).into_any_element()
+                    })
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child("点任意会话在新标签里重开；× 删除。数据在 %APPDATA%\\fcmp\\session.json"),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// 目录行的右键菜单：整屏一个透明接收层负责关掉，菜单本体按坐标弹出。
@@ -2624,6 +3018,9 @@ impl Render for Fcmp {
         }
         if self.menu.is_some() {
             root = root.child(self.menu_overlay(cx));
+        }
+        if self.show_sessions {
+            root = root.child(self.sessions_panel(cx));
         }
 
         root.into_any_element()
