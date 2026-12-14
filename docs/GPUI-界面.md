@@ -33,6 +33,7 @@ cargo build --release -p fcmp-gpui
 
 ## 已实现
 
+- 应用图标：`crates/fc-app/assets/fcmp.ico`（16–256 共 9 档）由 `build.rs` 编进 exe 资源，任务栏、Alt-Tab、资源管理器、快捷方式都显示它；与 Tauri 版共用同一张 `fc-gui/app-icon.png`（见「应用图标」）
 - 标题栏：自绘 32px 标题行（◆ + 「fcmp · 文件与目录比较」+ 最小化 / 最大化 / 关闭），拖动与双击最大化跟原生一致，明色主题下不再有深色系统标题条（见「自绘标题栏」）
 - 比较标签页：顶部一行标签，可同时开多个比较（`+` 新建，`×` 或鼠标中键点标签关闭，点标签切换）；标题取两侧目录名，如「a ↔ b」
 - 会话管理：右上「会话 N」打开面板，可「保存当前比较」（起个名字，回车即存；同一对路径重复保存视为更新），列表按最近使用排序，点条目在新标签里重开，`×` 删除；全部存在 `%APPDATA%\fcmp\session.json`，和「上次比较」共用一份文件
@@ -270,6 +271,24 @@ Word 段落对齐：
 第二个动词在没有左侧时没意义，所以默认用 `LegacyDisable` 藏着，埋下左侧（界面里「选为左侧比较」也算）才出现。窗口在跑的时候这两下都变成一次转发，不新开窗口。
 
 ![GPUI 右键菜单已装 + 第二个实例把比较递进新标签](images/gpui-desktop-integration.png)
+
+## 应用图标
+
+![fcmp 应用图标](images/fcmp-icon.png)
+
+图标沿用 Tauri 版那张（`fc-gui/app-icon.png`：深色圆角底，左绿右红两块行条），由它派生 `crates/fc-app/assets/fcmp.ico`（16 / 20 / 24 / 32 / 40 / 48 / 64 / 128 / 256，PNG 压缩条目）与 `fcmp.png`。
+
+编进去的方式是在 `crates/fc-app/build.rs` 里用 `winresource` 加图标资源：
+
+```rust
+let mut res = winresource::WindowsResource::new();
+res.set_icon("assets/fcmp.ico");
+res.compile();
+```
+
+选资源而不是运行时设窗口图标，是因为 gpui 的 Windows 后端建窗口类时就用 `LoadImageW(GetModuleHandleW(None), 1, ...)` 取模块里的第一个图标组（`platform/windows/platform.rs` 的 `load_icon`），任务栏与 Alt-Tab 也读窗口类图标。资源在，窗口和任务栏就自动有图标，不用额外代码。`build.rs` 里编译失败只打一条 `cargo:warning`，不会让构建整体挂掉（没有 rc.exe 的机器仍能出无图标的 exe）。
+
+标题栏里那个 ◆ 是刻意留的文字标记，和图标里的双面板不是同一套图形：32px 高的标题行里塞位图要么模糊要么占位，◆ 用强调色反而更干净。
 
 ## 自绘标题栏
 

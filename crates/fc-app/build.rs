@@ -1,0 +1,24 @@
+//! 把 `assets/fcmp.ico` 编进 exe 的图标资源。
+//!
+//! 为什么放在资源里而不是运行时设置窗口图标：gpui 的 Windows 后端建窗口类时
+//! 用 `LoadImageW(GetModuleHandleW(None), 1, ...)` 取模块里的第一个图标组
+//! （`platform/windows/platform.rs` 的 `load_icon`），任务栏、Alt-Tab、资源管理器
+//! 也都是读 exe 资源。所以只要资源在，窗口和任务栏就一起有图标。
+
+fn main() {
+    println!("cargo:rerun-if-changed=assets/fcmp.ico");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon("assets/fcmp.ico");
+        res.set("ProductName", "fcmp");
+        res.set("FileDescription", "fcmp · 文件与目录比较");
+        res.set("OriginalFilename", "fcmp-gpui.exe");
+        res.set("LegalCopyright", "MIT");
+        if let Err(err) = res.compile() {
+            // 没有 rc.exe / Windows SDK 时不至于让整个构建失败：先出无图标的 exe，
+            // 让调用方自己决定要不要补工具链。
+            println!("cargo:warning=图标资源编译失败（{err}），本次产物将没有图标");
+        }
+    }
+}
