@@ -93,6 +93,32 @@ impl Filter {
     }
 }
 
+/// 文件视图的行过滤：全部 / 只看差异 / 只看相同，对应 Tauri 版文件工具栏。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineFilter {
+    All,
+    Diff,
+    Same,
+}
+
+impl LineFilter {
+    fn label(self) -> &'static str {
+        match self {
+            LineFilter::All => "全部",
+            LineFilter::Diff => "仅差异",
+            LineFilter::Same => "仅相同",
+        }
+    }
+
+    fn matches(self, kind: LineKind) -> bool {
+        match self {
+            LineFilter::All => true,
+            LineFilter::Diff => kind != LineKind::Same,
+            LineFilter::Same => kind == LineKind::Same,
+        }
+    }
+}
+
 /// 目录行上的操作，对应 Tauri 版操作条上的按钮。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -215,6 +241,12 @@ struct Fcmp {
     /// 会话面板里正在给当前比较起名字。
     naming: bool,
     name_text: String,
+    /// 文件视图的行过滤与行号开关。
+    line_filter: LineFilter,
+    show_numbers: bool,
+    /// 差异跳转记住的位置（过滤后列表里的下标）。
+    line_focus: usize,
+    line_scroll: UniformListScrollHandle,
 }
 
 impl Focusable for Fcmp {
@@ -258,6 +290,10 @@ impl Fcmp {
             show_sessions: false,
             naming: false,
             name_text: String::new(),
+            line_filter: LineFilter::All,
+            show_numbers: true,
+            line_focus: 0,
+            line_scroll: UniformListScrollHandle::new(),
         };
         // 会话列表和上次的路径一起读进来。
         app.saved = store::load();
@@ -759,6 +795,15 @@ impl Fcmp {
             if std::env::var("FCMP_DEBUG_MENU").is_ok() && self.menu.is_none() {
                 self.open_menu(ix, 620.0, 300.0, cx);
             }
+            // 同理 `FCMP_DEBUG_LINES=diff|same|jump` 用来验收文件工具栏。
+            if let Ok(mode) = std::env::var("FCMP_DEBUG_LINES") {
+                match mode.as_str() {
+                    "diff" => self.line_filter = LineFilter::Diff,
+                    "same" => self.line_filter = LineFilter::Same,
+                    "jump" => self.jump_line(true, cx),
+                    _ => {}
+                }
+            }
         } else {
             self.status = format!("{want} 不在两侧的结果里").into();
             cx.notify();
@@ -826,6 +871,8 @@ impl Fcmp {
         self.selected = Some(row.rel.clone());
         self.view = View::File;
         self.hex_start = 0;
+        self.line_focus = 0;
+        self.line_filter = LineFilter::All;
         let (Some(session), rel) = (self.session.as_ref(), row.rel.clone()) else {
             return;
         };
@@ -856,9 +903,268 @@ impl Fcmp {
         .detach();
     }
 
-    /// 十六进制视图换一段行（翻页 / 跳到下一处差异）。
-    fn seek_hex(&mut self, start: usize, cx: &mut Context<Self>) {
+    /// 当前过滤条件下要显示的行下标（对应 `FileView::Lines` 的原始行号）。
+    fn visible_lines(&self) -> Vec<usize> {
+        let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+            return Vec::new();
+        };
+        diff.lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| self.line_filter.matches(line.kind))
+            .map(|(ix, _)| ix)
+            .collect()
+    }
+
+    /// 跳上一处 / 下一处差异（在过滤后的列表里找），并把它滚进视野。
+    fn jump_line(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let visible = self.visible_lines();
+        if visible.is_empty() {
+            return;
+        }
+        let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+            return;
+        };
+        let is_diff = |ix: usize| diff.lines.get(ix).is_some_and(|l| l.kind != LineKind::Same);
+        let from = self.line_focus.min(visible.len().saturating_sub(1));
+        let hit = if forward {
+            (from + 1..visible.len()).find(|pos| is_diff(visible[*pos]))
+                .or_else(|| (0..visible.len()).find(|pos| is_diff(visible[*pos])))
+        } else {
+            (0..from).rev().find(|pos| is_diff(visible[*pos]))
+                .or_else(|| (0..visible.len()).rev().find(|pos| is_diff(visible[*pos])))
+        };
+        match hit {
+            Some(pos) => {
+                self.line_focus = pos;
+                self.line_scroll.scroll_to_item(pos, ScrollStrategy::Center);
+                self.status = format!("第 {} 处差异", visible[pos] + 1).into();
+                cx.notify();
+            }
+            None => {
+                self.status = "这个视图里没有差异行".into();
+                cx.notify();
+            }
+        }
+    }
+
+    /// 整份文件复制到对侧（Tauri 版文件工具栏的「整文件左右复制」）。
+    fn copy_whole(&mut self, to_right: bool, cx: &mut Context<Self>) {
         let Some(rel) = self.selected.clone() else {
+            return;
+        };
+        let from = self.base(if to_right { Side::Left } else { Side::Right });
+        let to = self.base(if to_right { Side::Right } else { Side::Left });
+        let (Some(from), Some(to)) = (from, to) else {
+            self.status = "还没有扫描结果".into();
+            cx.notify();
+            return;
+        };
+        let label = if to_right { "复制到右侧" } else { "复制到左侧" };
+        match self.ops.copy(&from, &to, &rel, label) {
+            Ok(message) => {
+                self.status = message.into();
+                self.preselect = Some(rel);
+                self.start_scan(cx);
+            }
+            Err(err) => {
+                self.status = format!("复制失败：{err}").into();
+                cx.notify();
+            }
+        }
+    }
+
+    /// 重新读取当前文件（外部改动后手动刷新）。
+    fn refresh_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self.cursor_index() {
+            self.open_diff(index, cx);
+        }
+    }
+
+    /// 文件视图的工具栏，对应 Tauri 版：行过滤、行号、着色、跳差异、整文件复制、刷新。
+    fn file_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let lines_view = matches!(self.file, Some(FileView::Lines { .. }));
+
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(0x181b21));
+
+        if lines_view {
+            for filter in [LineFilter::All, LineFilter::Diff, LineFilter::Same] {
+                let active = self.line_filter == filter;
+                bar = bar.child(
+                    div()
+                        .id(SharedString::from(format!("line-filter-{}", filter.label())))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .bg(if active { rgb(ACCENT) } else { rgb(0x00000000) })
+                        .text_color(rgb(if active { FG } else { DIM }))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                        .child(filter.label())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, _window, cx| {
+                                this.line_filter = filter;
+                                this.line_focus = 0;
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+            let count = self.visible_lines().len();
+            bar = bar.child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(format!("{count} 行"))),
+            );
+            bar = bar.child(div().w(px(8.0)));
+
+            // 行号开关
+            let numbers = self.show_numbers;
+            bar = bar.child(
+                div()
+                    .id("line-numbers")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if numbers { ACCENT } else { BORDER }))
+                    .text_xs()
+                    .text_color(rgb(if numbers { FG } else { DIM }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child("行号")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.show_numbers = !this.show_numbers;
+                            cx.notify();
+                        }),
+                    ),
+            );
+
+            // 上一处 / 下一处差异
+            bar = bar.child(
+                div()
+                    .id("prev-diff")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(rgb(FG))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child("↑ 上一处")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| this.jump_line(false, cx)),
+                    ),
+            );
+            bar = bar.child(
+                div()
+                    .id("next-diff")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(rgb(FG))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child("↓ 下一处")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| this.jump_line(true, cx)),
+                    ),
+            );
+        }
+
+        bar = bar.child(div().flex_1());
+
+        // 整文件复制：只有对侧确实存在相反方向时才给出对应按钮。
+        let row = self.selected_row();
+        if self.selected.is_some() {
+            let in_left = row.as_ref().is_some_and(|row| row.verdict != Verdict::RightOnly);
+            let in_right = row.as_ref().is_some_and(|row| row.verdict != Verdict::LeftOnly);
+            if in_left && !matches!(self.file, Some(FileView::Note(_))) {
+                bar = bar.child(
+                    div()
+                        .id("copy-whole-right")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .text_xs()
+                        .text_color(rgb(FG))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                        .child("整份 → 右")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| this.copy_whole(true, cx)),
+                        ),
+                );
+            }
+            if in_right && !matches!(self.file, Some(FileView::Note(_))) {
+                bar = bar.child(
+                    div()
+                        .id("copy-whole-left")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .text_xs()
+                        .text_color(rgb(FG))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                        .child("整份 ← 左")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| this.copy_whole(false, cx)),
+                        ),
+                );
+            }
+            bar = bar.child(
+                div()
+                    .id("file-refresh")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child("刷新")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| this.refresh_file(cx)),
+                    ),
+            );
+        }
+
+        bar.into_any_element()
+    }
+
+    /// 十六进制视图换一段行（翻页 / 跳到下一处差异）。
+    fn seek_hex(&mut self, start: usize, cx: &mut Context<Self>) {        let Some(rel) = self.selected.clone() else {
             return;
         };
         let Some(session) = self.session.as_ref() else {
@@ -2279,25 +2585,45 @@ impl Fcmp {
                 .text_color(rgb(DIM))
                 .child("空文件")
                 .into_any_element(),
-            Some(FileView::Lines { diff, .. }) => {
+            Some(FileView::Lines { .. }) => {
                 let lang = self.current_lang();
                 let syntax = self.syntax;
-                uniform_list("lines", diff.lines.len(), cx.processor(
-                    move |this, range: Range<usize>, _window, _cx| {
-                        let mut items = Vec::with_capacity(range.len());
-                        let Some(FileView::Lines { diff, .. }) = this.file.as_ref() else {
-                            return items;
-                        };
-                        for ix in range {
-                            if let Some(line) = diff.lines.get(ix) {
-                                items.push(diff_row(ix, line, lang, syntax));
+                let numbers = self.show_numbers;
+                let visible = self.visible_lines();
+                if visible.is_empty() {
+                    div()
+                        .p_4()
+                        .text_sm()
+                        .text_color(rgb(DIM))
+                        .child(SharedString::from(format!(
+                            "当前筛选（{}）下没有行",
+                            self.line_filter.label()
+                        )))
+                        .into_any_element()
+                } else {
+                    uniform_list("lines", visible.len(), cx.processor(
+                        move |this, range: Range<usize>, _window, _cx| {
+                            let mut items = Vec::with_capacity(range.len());
+                            let visible = this.visible_lines();
+                            let Some(FileView::Lines { diff, .. }) = this.file.as_ref() else {
+                                return items;
+                            };
+                            for pos in range {
+                                let Some(ix) = visible.get(pos).copied() else {
+                                    continue;
+                                };
+                                if let Some(line) = diff.lines.get(ix) {
+                                    items.push(diff_row(pos, line, lang, syntax, numbers));
+                                }
                             }
-                        }
-                        items
-                    },
-                ))
+                            items
+                        },
+                    ))
+                    .track_scroll(self.line_scroll.clone())
+                    .h_full()
+                    .into_any_element()
+                }
             }
-            .h_full()
             .into_any_element(),
             Some(FileView::Sheet(sheet)) if sheet.cells.is_empty() => div()
                 .p_4()
@@ -2422,6 +2748,7 @@ impl Fcmp {
                             .child(SharedString::from(summary)),
                     ),
             )
+            .child(self.file_toolbar(cx))
             .child(div().flex_1().min_h_0().min_w_0().child(body))
             .into_any_element()
     }
@@ -2866,7 +3193,7 @@ fn tree_row(index: usize, row: &TreeRow, selected: bool, cx: &mut Context<Fcmp>)
         .into_any_element()
 }
 /// 文件视图的一行：左栏一行、右栏一行，行号各自独立，样式对齐 Tauri 版。
-fn diff_row(index: usize, line: &model::DiffLine, lang: Lang, syntax: bool) -> AnyElement {
+fn diff_row(index: usize, line: &model::DiffLine, lang: Lang, syntax: bool, numbers: bool) -> AnyElement {
     let (left_bg, right_bg, symbol, fg) = match line.kind {
         LineKind::Same => (None, None, " ", FG),
         LineKind::Removed => (Some(0x3a2024), None, "-", 0xffb3b3),
@@ -2923,8 +3250,9 @@ fn diff_row(index: usize, line: &model::DiffLine, lang: Lang, syntax: bool) -> A
             .pl_1()
             .pr_2()
             .font_family("Consolas")
-            .text_sm()
-            .child(
+            .text_sm();
+        if numbers {
+            cell = cell.child(
                 div()
                     .w(px(48.0))
                     .flex_shrink_0()
@@ -2932,7 +3260,9 @@ fn diff_row(index: usize, line: &model::DiffLine, lang: Lang, syntax: bool) -> A
                     .text_xs()
                     .text_color(rgb(DIM))
                     .child(SharedString::from(no.to_string())),
-            )
+            );
+        }
+        cell = cell
             .child(
                 div()
                     .w(px(8.0))
