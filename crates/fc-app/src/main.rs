@@ -250,6 +250,9 @@ struct Fcmp {
     filter: Filter,
     /// 筛选下拉的弹出位置（窗口坐标），`None` 表示收着。
     filter_menu: Option<(f32, f32)>,
+    /// 手动指定的着色语言；`None` 表示按扩展名自动判定。
+    lang_override: Option<Lang>,
+    lang_menu: Option<(f32, f32)>,
     /// 名称过滤框是否处于输入状态。
     filtering: bool,
     /// 名称过滤框的内容（大小写不敏感的子串匹配）。
@@ -316,6 +319,8 @@ impl Fcmp {
             view: View::Dir,
             filter: Filter::All,
             filter_menu: None,
+            lang_override: None,
+            lang_menu: None,
             filtering: false,
             filter_text: String::new(),
             ops: Ops::new(),
@@ -558,20 +563,33 @@ impl Fcmp {
             .border_b_1()
             .border_color(rgb(BORDER))
             .bg(rgb(BG));
-        if in_left && toward_right {
+        // 归档里只能读：写操作一律不出现。
+        let archive = self.archive_mode();
+        if !archive {
+            if in_left && toward_right {
+                bar = bar
+                    .child(button("复制 →", Action::CopyToRight))
+                    .child(button("移动 →", Action::MoveToRight));
+            } else if in_right && !toward_right {
+                bar = bar
+                    .child(button("← 复制", Action::CopyToLeft))
+                    .child(button("← 移动", Action::MoveToLeft));
+            }
             bar = bar
-                .child(button("复制 →", Action::CopyToRight))
-                .child(button("移动 →", Action::MoveToRight));
-        } else if in_right && !toward_right {
-            bar = bar
-                .child(button("← 复制", Action::CopyToLeft))
-                .child(button("← 移动", Action::MoveToLeft));
+                .child(button("删除", Action::Delete))
+                .child(button("预览", Action::Preview))
+                .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(BORDER)))
+                .child(undo);
+        } else {
+            bar = bar.child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child("归档只读 · 可展开、看内容，写操作不可用"),
+            );
         }
-        bar.child(button("删除", Action::Delete))
-            .child(button("预览", Action::Preview))
-            .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(BORDER)))
-            .child(undo)
-            .child(div().flex_1())
+        bar.child(div().flex_1())
             .child(
                 div()
                     .text_xs()
@@ -886,6 +904,10 @@ impl Fcmp {
                         if std::env::var("FCMP_DEBUG_FILTER").is_ok() {
                             this.filter_menu = Some((30.0, 300.0));
                         }
+                        // `FCMP_DEBUG_LANG=1` 直接把着色语言下拉摆出来。
+                        if std::env::var("FCMP_DEBUG_LANG").is_ok() {
+                            this.lang_menu = Some((1010.0, 700.0));
+                        }
                     }
                     Err(err) => this.status = format!("扫描失败：{err}").into(),
                 }
@@ -1010,8 +1032,20 @@ impl Fcmp {
         let (Some(session), rel) = (self.session.as_ref(), row.rel.clone()) else {
             return;
         };
-        let left = PathBuf::from(&session.left_label).join(&rel);
-        let right = PathBuf::from(&session.right_label).join(&rel);
+        // 一侧是归档（zip / rar / 7z）时，成员要从归档里读字节，不能当磁盘路径拼。
+        let side_of = |label: &str| -> fileview::SideInput {
+            let root = PathBuf::from(label);
+            if root.is_file() {
+                fileview::SideInput::Member {
+                    archive: root,
+                    rel: rel.clone(),
+                }
+            } else {
+                fileview::SideInput::Local(root.join(&rel))
+            }
+        };
+        let left = side_of(&session.left_label);
+        let right = side_of(&session.right_label);
         self.status = format!("读取 {rel} …").into();
         self.file = None;
         self.persist();
@@ -1020,7 +1054,7 @@ impl Fcmp {
         let token = self.token;
         let task = cx
             .background_executor()
-            .spawn(async move { fileview::build(&left, &right) });
+            .spawn(async move { fileview::build_sides(left, right) });
 
         cx.spawn(async move |this, cx| {
             let view = task.await;
@@ -1035,6 +1069,13 @@ impl Fcmp {
             .ok();
         })
         .detach();
+    }
+
+    /// 任意一侧是归档（zip / rar / 7z）时，写操作与「整份复制」都不适用。
+    fn archive_mode(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| Path::new(&s.left_label).is_file() || Path::new(&s.right_label).is_file())
     }
 
     /// 当前要显示的行：分段视图下是「差异行 + 折叠段」，只看某类时就是纯行下标。
@@ -1342,7 +1383,7 @@ impl Fcmp {
                 Some(Side::Left) => true,
                 None => in_left,
             };
-            let copyable = !matches!(self.file, Some(FileView::Note(_)));
+            let copyable = !matches!(self.file, Some(FileView::Note(_))) && !self.archive_mode();
             if copyable && in_left && toward_right {
                 bar = bar.child(
                     div()
@@ -1718,6 +1759,47 @@ impl Fcmp {
         cx.notify();
     }
 
+    /// 空格键 = Compare to：第一次按记住这一行，第二次按就和它开一个新比较标签。
+    fn space_compare(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(index).cloned() else {
+            return;
+        };
+        let Some(path) = self.abs_path(&row.rel) else {
+            self.status = "找不到这一行的路径".into();
+            cx.notify();
+            return;
+        };
+        let text = path.to_string_lossy().to_string();
+        match self.pending_left.clone() {
+            Some(left) if left == text => {
+                self.pending_left = None;
+                self.status = "已取消左侧选择".into();
+            }
+            Some(left) => {
+                self.sync_tab();
+                self.tabs.push(Tab {
+                    left: left.clone(),
+                    right: text.clone(),
+                    selected: None,
+                    blank: false,
+                });
+                self.active = self.tabs.len() - 1;
+                self.reset_compare();
+                self.left_path = left;
+                self.right_path = text;
+                self.preselect = None;
+                self.pending_left = None;
+                self.start_scan(cx);
+                return;
+            }
+            None => {
+                self.status = format!("已选为左侧：{text} · 再按空格选右侧，或右键「与此比较」").into();
+                self.pending_left = Some(text);
+            }
+        }
+        cx.notify();
+    }
+
     /// 目录行展开 / 收起（菜单里的「打开」复用）。
     fn toggle_dir(&mut self, rel: &str, cx: &mut Context<Self>) {
         if !self.expanded.remove(rel) {
@@ -1862,6 +1944,15 @@ impl Fcmp {
             return;
         }
 
+        // 语言下拉开着时同上。
+        if self.lang_menu.is_some() {
+            if keystroke.key == "escape" {
+                self.lang_menu = None;
+                cx.notify();
+            }
+            return;
+        }
+
         // 会话面板：起名字的时候按键归输入框，否则只接 Esc 关闭。
         if self.show_sessions {
             if self.naming {
@@ -1934,7 +2025,13 @@ impl Fcmp {
             match keystroke.key.as_str() {
                 "down" => return self.move_cursor(1, cx),
                 "up" => return self.move_cursor(-1, cx),
-                "enter" | "space" => {
+                // 空格 = Compare to：第一次记住当前行，第二次和它开一个新比较标签。
+                "space" => {
+                    if let Some(ix) = self.cursor_index() {
+                        return self.space_compare(ix, cx);
+                    }
+                }
+                "enter" => {
                     if let Some(ix) = self.cursor_index() {
                         let side = self.selected_side.unwrap_or(Side::Left);
                         return self.on_row_click(ix, side, cx);
@@ -2124,6 +2221,34 @@ impl Fcmp {
         self.after_path_change(cx);
     }
 
+    /// 选一个归档（zip / rar / 7z）当目录一侧来比。
+    fn pick_archive(&mut self, side: Side, cx: &mut Context<Self>) {
+        let current = match side {
+            Side::Left => self.left_path.clone(),
+            Side::Right => self.right_path.clone(),
+        };
+        let trimmed = current.trim();
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("选择归档（zip / rar / 7z）")
+            .add_filter("归档", &["zip", "rar", "7z", "jar", "apk", "war", "docx", "xlsx", "pptx"]);
+        let start = Path::new(trimmed);
+        if start.is_dir() {
+            dialog = dialog.set_directory(start);
+        } else if let Some(parent) = start.parent().filter(|p| p.is_dir()) {
+            dialog = dialog.set_directory(parent);
+        }
+        let Some(picked) = dialog.pick_file() else {
+            return;
+        };
+        let picked = picked.to_string_lossy().to_string();
+        match side {
+            Side::Left => self.left_path = picked.clone(),
+            Side::Right => self.right_path = picked.clone(),
+        }
+        self.status = format!("归档 {picked}").into();
+        self.after_path_change(cx);
+    }
+
     /// 改完一侧路径后：另一侧也有路径就直接比较，否则只更新界面。
     fn after_path_change(&mut self, cx: &mut Context<Self>) {
         self.selected = None;
@@ -2205,6 +2330,13 @@ impl Fcmp {
                         true,
                         move |this, cx| this.pick_dir(side, cx),
                         cx,
+                    ))
+                    .child(icon_button(
+                        "🗜",
+                        if side == Side::Left { "left-archive" } else { "right-archive" },
+                        true,
+                        move |this, cx| this.pick_archive(side, cx),
+                        cx,
                     )),
             )
             .into_any_element()
@@ -2274,38 +2406,75 @@ impl Fcmp {
                     .child(SharedString::from(self.status.clone()))
                     .child(div().flex_1())
                     .child({
-                        let lang = self.current_lang();
-                        let label = if self.syntax {
-                            format!("着色开 · {}", lang.label())
-                        } else {
-                            "着色关".to_string()
+                        let label = if self.syntax { "着色开" } else { "着色关" };
+                        let auto = self.lang_override.is_none();
+                        let auto_label = match self.selected.as_deref() {
+                            Some(rel) => format!("自动（{}）", highlight::lang_of(Path::new(rel)).label()),
+                            None => "自动".to_string(),
                         };
+                        let lang_label = self
+                            .lang_override
+                            .map(|lang| lang.label().to_string())
+                            .unwrap_or(auto_label);
                         div()
-                            .id("syntax-toggle")
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(if self.syntax { BORDER } else { 0x00000000 }))
-                            .bg(if self.syntax { rgb(FIELD) } else { rgb(0x00000000) })
-                            .text_color(rgb(if self.syntax { FG } else { DIM }))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                            .child(SharedString::from(label))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _event, _window, cx| {
-                                    this.syntax = !this.syntax;
-                                    cx.notify();
-                                }),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("syntax-toggle")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(if self.syntax { BORDER } else { 0x00000000 }))
+                                    .bg(if self.syntax { rgb(FIELD) } else { rgb(0x00000000) })
+                                    .text_color(rgb(if self.syntax { FG } else { DIM }))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                                    .child(label)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            this.syntax = !this.syntax;
+                                            this.lang_menu = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("lang-menu-button")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(if self.lang_menu.is_some() { ACCENT } else { BORDER }))
+                                    .bg(rgb(FIELD))
+                                    .text_color(rgb(if auto && self.syntax { DIM } else { FG }))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                                    .child(SharedString::from(format!("{lang_label} ▾")))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                                            this.lang_menu =
+                                                Some((event.position.x.into(), event.position.y.into()));
+                                            cx.notify();
+                                        }),
+                                    ),
                             )
                     })
             )
             .into_any_element()
     }
 
-    /// 当前选中文件的语言，工具栏和行内渲染共用。
+    /// 当前选中文件的语言，工具栏和行内渲染共用。手动指定优先于扩展名判定。
     fn current_lang(&self) -> Lang {
+        if let Some(lang) = self.lang_override {
+            return lang;
+        }
         match self.selected.as_deref() {
             Some(rel) => highlight::lang_of(Path::new(rel)),
             None => Lang::Plain,
@@ -2816,6 +2985,98 @@ impl Fcmp {
                     .absolute()
                     .left(px(x))
                     .top(px(y + 4.0))
+                    .w(px(190.0))
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .shadow_lg()
+                    .children(items),
+            )
+            .into_any_element()
+    }
+
+    /// 着色语言下拉：第一项「自动」按扩展名，其余是手动指定。
+    fn lang_menu_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((x, y)) = self.lang_menu else {
+            return div().into_any_element();
+        };
+        let mut items: Vec<AnyElement> = Vec::with_capacity(Lang::ALL.len() + 1);
+        let auto_active = self.lang_override.is_none();
+        items.push(
+            div()
+                .id("lang-auto")
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_1()
+                .text_sm()
+                .text_color(rgb(if auto_active { ACCENT } else { FG }))
+                .when(auto_active, |style| style.bg(rgb(FIELD_ACTIVE)))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                .child("自动（按扩展名）")
+                .child(if auto_active { "✓" } else { "" })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        this.lang_override = None;
+                        this.lang_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+        );
+        for lang in Lang::ALL {
+            if lang == Lang::Plain {
+                continue;
+            }
+            let active = self.lang_override == Some(lang);
+            items.push(
+                div()
+                    .id(SharedString::from(format!("lang-{}", lang.label())))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_1()
+                    .text_sm()
+                    .text_color(rgb(if active { ACCENT } else { FG }))
+                    .when(active, |style| style.bg(rgb(FIELD_ACTIVE)))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child(lang.label())
+                    .child(if active { "✓" } else { "" })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.lang_override = Some(lang);
+                            this.lang_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        // 贴着按钮往上弹：按钮在底部状态栏，往下会出窗口。13 项 ≈ 360px。
+        div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.lang_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px((x - 190.0).max(8.0)))
+                    .top(px((y - 372.0).max(8.0)))
                     .w(px(190.0))
                     .py_1()
                     .rounded_md()
@@ -3346,7 +3607,7 @@ fn parent_of_dir(value: &str) -> Option<String> {
     Some(parent.to_string_lossy().to_string())
 }
 
-/// 路径框旁边的小方按钮（↑ 上一层、📁 选目录）。
+/// 路径框旁边的小方按钮（↑ 上一层、📁 选目录、🗜 选归档）。
 fn icon_button(
     label: &'static str,
     id: &'static str,
@@ -3842,6 +4103,9 @@ impl Render for Fcmp {
         }
         if self.filter_menu.is_some() {
             root = root.child(self.filter_menu_overlay(cx));
+        }
+        if self.lang_menu.is_some() {
+            root = root.child(self.lang_menu_overlay(cx));
         }
         if self.show_sessions {
             root = root.child(self.sessions_panel(cx));

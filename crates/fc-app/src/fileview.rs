@@ -3,6 +3,7 @@
 //! Tauri 版把这件事放在前端做（文本 / Word / 表格 / 图片 / 十六进制各一套组件），
 //! 这里做同样的事，但决定权在 Rust 侧，界面只负责画。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use fc_core::hexdiff::{self, HexRow, HexSummary};
@@ -112,6 +113,84 @@ fn image_side(path: &Path) -> ImageSide {
         path: path.to_path_buf(),
         info: if exists { image_info::info(path).ok() } else { None },
         missing: !exists,
+    }
+}
+
+/// 一侧文件从哪来：磁盘上的文件，或归档里的一个成员。
+#[derive(Clone, Debug)]
+pub enum SideInput {
+    Local(PathBuf),
+    Member { archive: PathBuf, rel: String },
+}
+
+impl SideInput {
+    /// 用来当标签 / 报错里显示的名字。
+    pub fn label(&self) -> String {
+        match self {
+            SideInput::Local(path) => path.display().to_string(),
+            SideInput::Member { archive, rel } => {
+                format!("{} :: {rel}", archive.file_name().unwrap_or_default().to_string_lossy())
+            }
+        }
+    }
+
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        match self {
+            SideInput::Local(path) => std::fs::read(path).ok(),
+            SideInput::Member { archive, rel } => {
+                let mut source = fc_core::dirdiff::open_source(archive).ok()?;
+                let mut reader = source.open(rel).ok()?;
+                let mut out = Vec::new();
+                reader.read_to_end(&mut out).ok()?;
+                Some(out)
+            }
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        matches!(self, SideInput::Local(_))
+    }
+}
+
+/// 两侧都从磁盘来就直接走 `build`；只要有一侧在归档里，就按字节取出来再比较。
+pub fn build_sides(left: SideInput, right: SideInput) -> FileView {
+    if let (SideInput::Local(left), SideInput::Local(right)) = (&left, &right) {
+        return build(left, right);
+    }
+
+    let left_bytes = left.bytes();
+    let right_bytes = right.bytes();
+    if left_bytes.is_none() && right_bytes.is_none() {
+        return FileView::Note("两侧都读不到这个文件".to_string());
+    }
+
+    let lines_of = |input: &SideInput, bytes: &Option<Vec<u8>>| -> Option<Vec<String>> {
+        let bytes = bytes.clone()?;
+        let file = fc_core::TextFile::from_bytes(PathBuf::from(input.label()), bytes).ok()?;
+        Some(
+            (0..file.line_count())
+                .map(|ix| file.line(ix).to_string())
+                .collect(),
+        )
+    };
+    let left_lines = lines_of(&left, &left_bytes);
+    let right_lines = lines_of(&right, &right_bytes);
+
+    if left_lines.is_none() && right_lines.is_none() {
+        return FileView::Note(format!(
+            "归档内的非文本文件暂不支持并排比较（{} / {}）",
+            left.label(),
+            right.label()
+        ));
+    }
+
+    let left_lines = left_lines.unwrap_or_default();
+    let right_lines = right_lines.unwrap_or_default();
+    let truncated = left_lines.len() > crate::model::ALIGN_LIMIT
+        || right_lines.len() > crate::model::ALIGN_LIMIT;
+    FileView::Lines {
+        kind: "归档内文本",
+        diff: diff_from_lines(left_lines, right_lines, truncated),
     }
 }
 

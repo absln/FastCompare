@@ -66,6 +66,23 @@ pub enum Lang {
 }
 
 impl Lang {
+    /// 手动指定时下拉里列出的全部语言（顺序按常用度）。
+    pub const ALL: [Lang; 13] = [
+        Lang::Plain,
+        Lang::Rust,
+        Lang::C,
+        Lang::Js,
+        Lang::Python,
+        Lang::Shell,
+        Lang::Json,
+        Lang::Toml,
+        Lang::Yaml,
+        Lang::Html,
+        Lang::Css,
+        Lang::Markdown,
+        Lang::Sql,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Lang::Plain => "纯文本",
