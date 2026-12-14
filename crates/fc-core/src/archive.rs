@@ -132,17 +132,32 @@ pub fn open_rar(path: &Path) -> std::io::Result<Box<dyn Source>> {
     let mut archive = rar_reader::Archive::open_path(path, rar_reader::Limits::default())
         .map_err(|err| archive_error(path, format!("RAR 解析失败：{err}")))?;
 
+    // `sanitized_path` rejects `..`, absolute paths, drive letters and device
+    // names, so nothing can escape the temp directory.
     let files: Vec<(usize, String)> = archive
         .entries()
         .iter()
         .enumerate()
         .filter(|(_, entry)| entry.is_file())
         .filter_map(|(index, entry)| {
-            // `sanitized_path` rejects `..`, absolute paths, drive letters and
-            // device names, so nothing can escape the temp directory.
             entry.sanitized_path().ok().map(|rel| (index, rel))
         })
         .collect();
+    // Explicit directory members have no bytes, so they would otherwise be
+    // lost: an empty folder inside the archive has to exist on disk or it never
+    // reaches the manifest.
+    let dirs: Vec<String> = archive
+        .entries()
+        .iter()
+        .filter(|entry| entry.is_dir())
+        .filter_map(|entry| entry.sanitized_path().ok())
+        .collect();
+
+    for rel in dirs {
+        if !rel.is_empty() {
+            fs::create_dir_all(temp.path().join(&rel))?;
+        }
+    }
 
     for (index, rel) in files {
         let dest = temp.path().join(&rel);
@@ -723,12 +738,18 @@ fn update_sevenz_entries(
             .iter()
             .any(|(rel, _)| normalized(rel) == normalized(name))
     };
+    // `sevenz-rust` 0.6 writes the "anti item" bit set inverted (it records the
+    // entries that are *not* anti), so reading back its own output flags every
+    // streamless non-anti entry -- directories included -- as anti. Trust
+    // `is_directory` instead: it comes from the empty-file bit set and survives
+    // the round trip. Genuine anti items are rare in files the app opens, and
+    // copying one as an empty row is harmless compared to losing every folder.
     let total = reader
         .archive()
         .files
         .iter()
         .filter(|entry| {
-            !entry.is_anti_item && !is_removed(entry.name(), remove) && !replacing(entry.name())
+            !is_removed(entry.name(), remove) && !replacing(entry.name())
         })
         .count()
         + writes.len();
@@ -740,7 +761,7 @@ fn update_sevenz_entries(
         .archive()
         .files
         .iter()
-        .filter(|entry| entry.is_directory && !entry.is_anti_item)
+        .filter(|entry| entry.is_directory)
         .cloned()
         .collect();
     // Explicit empty directories are new members unless the same header is
@@ -758,7 +779,7 @@ fn update_sevenz_entries(
     reader
         .for_each_entries(|entry, data| {
             let name = entry.name().to_string();
-            if is_removed(&name, remove) || replacing(&name) || entry.is_anti_item {
+            if is_removed(&name, remove) || replacing(&name) {
                 return Ok(true);
             }
             archive_step(progress, done, total, &name)?;

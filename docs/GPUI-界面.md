@@ -219,6 +219,14 @@ Word 段落对齐：
 
 ![GPUI 归档写入完成](images/gpui-archive-write.png)
 
+三种容器都实测过：zip 用系统里现成的样本；rar 与 7z 用 `cargo run -p fc-core --example archive_fixture -- <目录> rar|7z` 现造一对样本（两边 README.md 与 src/main.rs 不同、docs 下各有独有文件、外加一个空目录 `empty/`），然后在窗口里跑「成员编辑保存」与「新建目录」，再关掉重开确认内容真的进了容器。
+
+顺带修掉两个只有拿真样本跑才会露出来的问题：rar 里的空目录成员原先读不出来（解包时只处理文件，新建的空目录看着像没写进去），7z 重写时会把原有的空目录丢掉（`sevenz-rust` 0.6 写回时把「非反项」位集写反，读回来把目录当成 anti 项过滤了）。
+
+![rar 归档里新建目录](images/gpui-archive-rar.png)
+
+![7z 归档里的文本成员改完保存，重开仍在](images/gpui-archive-7z.png)
+
 ## 行级增删（插行 / 删行）
 
 编辑某一行时，除了 `Enter` 确认、`Esc` 取消，还能改行数：

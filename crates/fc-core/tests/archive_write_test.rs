@@ -348,6 +348,38 @@ fn empty_directories_survive_a_rar_rewrite() {
         .any(|(name, body)| name == "empty/nested" && body.is_none()));
 }
 
+/// A directory member holds no bytes, so reading a `.rar` back as a tree used
+/// to drop it: a freshly created folder looked like the write had failed.
+#[test]
+fn rar_tree_source_lists_empty_directories() {
+    use fc_core::archive::open_rar;
+    use rar_rs::ArchiveWriter;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("tree.rar");
+    let scratch = temp.path().join("scratch");
+    std::fs::create_dir_all(scratch.join("nested")).unwrap();
+    let mut writer = ArchiveWriter::create(&path).unwrap();
+    writer
+        .add_bytes("keep.txt", b"keep", rar_rs::EntryWriteOptions::default())
+        .unwrap();
+    writer.add_directory(&scratch, "empty").unwrap();
+    writer.add_directory(&scratch, "outer").unwrap();
+    writer.finish().unwrap();
+
+    let mut source = open_rar(&path).unwrap();
+    let manifest = source.scan().unwrap();
+    let dir = |rel: &str| {
+        manifest
+            .iter()
+            .find(|entry| entry.rel == rel)
+            .map(|entry| entry.is_dir)
+    };
+    assert_eq!(dir("keep.txt"), Some(false));
+    assert_eq!(dir("empty"), Some(true), "空的目录成员应该出现在结果里");
+    assert_eq!(dir("outer"), Some(true));
+}
+
 #[test]
 fn empty_directories_survive_a_sevenz_rewrite() {
     use sevenz_rust::SevenZWriter;
@@ -372,4 +404,49 @@ fn empty_directories_survive_a_sevenz_rewrite() {
     assert!(members
         .iter()
         .any(|(name, body)| name == "empty/nested" && body.is_none()));
+}
+
+/// Rewriting a container must carry forward the directory members it already
+/// had, not only the ones the caller asks for.
+#[test]
+fn sevenz_rewrite_keeps_an_existing_empty_directory() {
+    use sevenz_rust::{SevenZArchiveEntry, SevenZWriter};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("keep-dirs.7z");
+    let mut writer = SevenZWriter::create(&path).unwrap();
+    let mut dir = SevenZArchiveEntry::new();
+    dir.name = "empty".to_string();
+    dir.is_directory = true;
+    dir.has_stream = false;
+    writer
+        .push_archive_entry::<Cursor<Vec<u8>>>(dir, None)
+        .unwrap();
+    let mut file = SevenZArchiveEntry::new();
+    file.name = "keep.txt".to_string();
+    file.has_stream = true;
+    writer
+        .push_archive_entry(file, Some(Cursor::new(b"keep".to_vec())))
+        .unwrap();
+    writer.finish().unwrap();
+
+    fc_core::archive::update_archive_entries_with_dirs(
+        &path,
+        &[("added.txt".to_string(), b"added".to_vec())],
+        &[],
+        &[],
+        &mut |_| true,
+    )
+    .unwrap();
+
+    let members = sevenz_members(&path);
+    let body = |name: &str| {
+        members
+            .iter()
+            .find(|(member, _)| member == name)
+            .map(|(_, body)| body.clone())
+    };
+    assert_eq!(body("keep.txt"), Some(Some(b"keep".to_vec())));
+    assert_eq!(body("added.txt"), Some(Some(b"added".to_vec())));
+    assert_eq!(body("empty"), Some(None), "原有的空目录不应该在重写时丢掉");
 }
