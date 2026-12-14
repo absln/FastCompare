@@ -71,3 +71,11 @@ mod tests {
         assert_eq!(for_display(&prefixed), deep);
     }
 }
+/// 毫秒时间戳 → `2026-12-09 18:40`，目录视图的「修改时间」列用。
+pub fn fmt_mtime(ms: i64) -> String {
+    match chrono::DateTime::from_timestamp_millis(ms) {
+        Some(at) => at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string(),
+        None => String::new(),
+    }
+}
+

@@ -61,6 +61,9 @@ pub struct TreeRow {
     pub verdict: Verdict,
     pub left_size: Option<u64>,
     pub right_size: Option<u64>,
+    /// 修改时间（毫秒），目录视图的「修改时间」列用。
+    pub left_mtime: Option<i64>,
+    pub right_mtime: Option<i64>,
     /// A folder that is currently expanded.
     pub open: bool,
     /// Direct children on either side, used as the "N 项" hint.
@@ -104,6 +107,8 @@ fn walk(
             verdict,
             left_size: node.left_size,
             right_size: node.right_size,
+            left_mtime: node.left_mtime,
+            right_mtime: node.right_mtime,
             open,
             children: node.children,
             collapsed: node.collapsed,

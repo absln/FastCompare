@@ -46,6 +46,45 @@ const MINOR: u32 = 0x6fa8dc;
 /// rows, so this only bounds how much of a huge tree is indexed at all.
 const SCAN_LIMIT: usize = 200_000;
 
+/// 主区域显示目录表还是文件差异。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Dir,
+    File,
+}
+
+/// 目录表的筛选：只看差异、只看某一侧等，对应 Tauri 版顶部的筛选条。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    All,
+    Diff,
+    LeftOnly,
+    RightOnly,
+    Same,
+}
+
+impl Filter {
+    fn matches(self, verdict: Verdict) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Diff => matches!(verdict, Verdict::Different | Verdict::Minor),
+            Filter::LeftOnly => verdict == Verdict::LeftOnly,
+            Filter::RightOnly => verdict == Verdict::RightOnly,
+            Filter::Same => verdict == Verdict::Same,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Filter::All => "全部",
+            Filter::Diff => "差异",
+            Filter::LeftOnly => "仅左",
+            Filter::RightOnly => "仅右",
+            Filter::Same => "相同",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
     Left,
@@ -66,10 +105,16 @@ struct Fcmp {
     busy: bool,
     /// 键盘上下移动时把选中的行滚进视野。
     tree_scroll: UniformListScrollHandle,
+    /// 同一次物理点击会被分发多次（GPUI 的重复投递），记下上一次按下用于去重。
+    last_press: Option<(std::time::Instant, usize, f32, f32)>,
     /// Bumped for every new scan so a slow reply from an older one is ignored.
     token: u64,
     /// 命令行第三个参数：扫描完成后直接选中这个相对路径。
     preselect: Option<String>,
+    /// 目录表 / 文件差异视图。
+    view: View,
+    /// 目录表的筛选条件。
+    filter: Filter,
 }
 
 impl Focusable for Fcmp {
@@ -94,8 +139,11 @@ impl Fcmp {
             status: "填写左右路径后按回车或点「比较」".into(),
             busy: false,
             tree_scroll: UniformListScrollHandle::new(),
+            last_press: None,
             token: 0,
             preselect: None,
+            view: View::Dir,
+            filter: Filter::All,
         };
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.len() >= 2 {
@@ -116,9 +164,70 @@ impl Fcmp {
 
     fn rebuild_rows(&mut self) {
         match self.session.as_mut() {
-            Some(session) => build_rows(session, &self.expanded, &mut self.rows),
+            Some(session) => {
+                build_rows(session, &self.expanded, &mut self.rows);
+                let filter = self.filter;
+                self.rows.retain(|row| filter.matches(row.verdict));
+            }
             None => self.rows.clear(),
         }
+    }
+
+    /// 「全部 / 差异 / 仅左 / 仅右 / 相同」筛选条。
+    fn filter_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let chip = |target: Filter| -> AnyElement {
+            let active = self.filter == target;
+            let mut item = div()
+                .id(SharedString::from(format!("filter-{}", target.label())))
+                .flex()
+                .items_center()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .text_xs()
+                .text_color(rgb(if active { FG } else { DIM }))
+                .cursor_pointer();
+            if active {
+                item = item.bg(rgb(0x2a3140));
+            } else {
+                item = item.hover(|style| style.bg(rgb(0x22262e)).text_color(rgb(FG)));
+            }
+            item.child(target.label())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        if this.filter != target {
+                            this.filter = target;
+                            this.rebuild_rows();
+                            cx.notify();
+                        }
+                    }),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(BG))
+            .child(chip(Filter::All))
+            .child(chip(Filter::Diff))
+            .child(chip(Filter::LeftOnly))
+            .child(chip(Filter::RightOnly))
+            .child(chip(Filter::Same))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(format!("显示 {} 行", self.rows.len()))),
+            )
+            .into_any_element()
     }
 
     /// Shallow scan first so rows appear immediately, then the full scan in the
@@ -259,17 +368,51 @@ impl Fcmp {
         }
     }
 
+    /// 过滤掉同一次点击被重复投递的事件，否则目录会展开又立刻收起。
+    fn row_pressed(&mut self, index: usize, x: f32, y: f32, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        if let Some((at, last_index, last_x, last_y)) = self.last_press {
+            let same_row = last_index == index;
+            let close = (last_x - x).abs() + (last_y - y).abs() < 8.0;
+            if same_row && close && now.duration_since(at).as_millis() < 400 {
+                debug_event(&format!("row_pressed: duplicate for {index}, ignored"));
+                return;
+            }
+        }
+        self.last_press = Some((now, index, x, y));
+        self.on_row_click(index, cx);
+    }
+
     fn on_row_click(&mut self, index: usize, cx: &mut Context<Self>) {
+        debug_event(&format!(
+            "on_row_click index={index} rows={} selected={:?}",
+            self.rows.len(),
+            self.selected
+        ));
         let Some(row) = self.rows.get(index).cloned() else {
+            debug_event("on_row_click: no row at index");
             return;
         };
+        debug_event(&format!(
+            "on_row_click rel={} is_dir={} verdict={:?}",
+            row.rel, row.is_dir, row.verdict
+        ));
         if row.is_dir {
-            if self.expanded.contains(&row.rel) {
+            let opened = if self.expanded.contains(&row.rel) {
                 self.expanded.remove(&row.rel);
+                false
             } else {
                 self.expanded.insert(row.rel.clone());
-            }
+                true
+            };
             self.rebuild_rows();
+            self.status = format!(
+                "{} · {}（{} 项）",
+                row.rel,
+                if opened { "已展开" } else { "已收起" },
+                row.children
+            )
+            .into();
             cx.notify();
             return;
         }
@@ -284,6 +427,7 @@ impl Fcmp {
             return;
         };
         self.selected = Some(row.rel.clone());
+        self.view = View::File;
         let (Some(session), rel) = (self.session.as_ref(), row.rel.clone()) else {
             return;
         };
@@ -326,6 +470,7 @@ impl Fcmp {
         self.selected = Some(self.rows[next].rel.clone());
         if self.rows[next].is_dir {
             self.diff = None;
+            self.view = View::Dir;
             self.status = format!("{} · 回车展开或收起", self.rows[next].rel).into();
             cx.notify();
             return;
@@ -355,7 +500,11 @@ impl Fcmp {
         match keystroke.key.as_str() {
             "enter" => self.start_scan(cx),
             "escape" => {
-                self.editing = None;
+                if self.editing.is_some() {
+                    self.editing = None;
+                } else if self.view == View::File {
+                    self.view = View::Dir;
+                }
                 cx.notify();
             }
             "backspace" => {
@@ -501,9 +650,106 @@ impl Fcmp {
             .into_any_element()
     }
 
-    fn tree_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let empty = self.rows.is_empty();
-        let body = if empty {
+    /// 顶部标签栏：目录 / 文件，和 Tauri 版一样用标签切换主区域。
+    fn view_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let has_file = self.diff.is_some();
+        let tab = |label: &'static str, target: View, enabled: bool| -> AnyElement {
+            let active = self.view == target;
+            let color = if active {
+                FG
+            } else if enabled {
+                DIM
+            } else {
+                0x4a505a
+            };
+            let mut item = div()
+                .id(SharedString::from(format!("tab-{label}")))
+                .flex()
+                .items_center()
+                .px_3()
+                .py_1()
+                .text_sm()
+                .text_color(rgb(color))
+                .border_b_1()
+                .border_color(if active { rgb(ACCENT) } else { rgb(0x00000000) });
+            if active {
+                item = item.bg(rgb(0x1f232b));
+            } else if enabled {
+                item = item
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x1f232b)));
+            }
+            if enabled && !active {
+                item = item.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        this.view = target;
+                        cx.notify();
+                    }),
+                );
+            }
+            item.child(label).into_any_element()
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .child(tab("目录", View::Dir, true))
+            .child(tab("文件", View::File, has_file))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .pr_2()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(
+                        self.selected.clone().unwrap_or_else(|| "未选中文件".to_string()),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// 目录视图：左右两栏对齐的表格，和 Tauri 版一致（名称 / 大小 / 修改时间 ×2）。
+    fn dir_table(&self, cx: &mut Context<Self>) -> AnyElement {
+        let header_half = |title: &str| -> AnyElement {
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(rgb(DIM))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(SharedString::from(format!("{title} · 名称"))),
+                )
+                .child(div().w(px(76.0)).text_right().child("大小"))
+                .child(div().w(px(140.0)).text_right().child("修改时间"))
+                .into_any_element()
+        };
+
+        let header = div()
+            .flex()
+            .items_center()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .child(header_half("左侧"))
+            .child(div().w(px(1.0)).h(px(26.0)).bg(rgb(BORDER)))
+            .child(header_half("右侧"))
+            .into_any_element();
+
+        let body = if self.rows.is_empty() {
             div()
                 .p_4()
                 .text_sm()
@@ -539,35 +785,38 @@ impl Fcmp {
         div()
             .flex()
             .flex_col()
-            .w(px(520.0))
-            .min_w_0()
+            .w_full()
             .h_full()
+            .min_w_0()
             .overflow_hidden()
-            .border_r_1()
-            .border_color(rgb(BORDER))
+            .child(self.filter_bar(cx))
+            .child(header)
             .child(
                 div()
-                    .px_3()
-                    .py_1()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child("目录"),
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(body),
             )
-            .child(div().flex_1().min_h_0().child(body)).into_any_element()
+            .into_any_element()
     }
 
-    fn diff_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let title = match (&self.selected, &self.diff) {
-            (Some(rel), _) => rel.clone(),
-            _ => "选择一个文件查看内容".to_string(),
-        };
+    /// 文件视图：整宽显示一个文件的逐行差异，带返回目录的按钮。
+    fn file_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let title = self.selected.clone().unwrap_or_else(|| "文件".to_string());
+        let summary = self
+            .diff
+            .as_ref()
+            .map(|diff| diff.summary.clone())
+            .unwrap_or_default();
 
         let body = match &self.diff {
             None => div()
                 .p_4()
                 .text_sm()
                 .text_color(rgb(DIM))
-                .child("点击左侧文件行")
+                .child("还没有选中文件")
                 .into_any_element(),
             Some(diff) if diff.lines.is_empty() => div()
                 .p_4()
@@ -596,37 +845,82 @@ impl Fcmp {
             .into_any_element(),
         };
 
+        let back = div()
+            .id("back-to-dir")
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_xs()
+            .text_color(rgb(FG))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+            .child("← 返回目录")
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
+                this.view = View::Dir;
+                cx.notify();
+            }));
+
         div()
             .flex()
             .flex_col()
             .flex_1()
+            .w_full()
             .min_w_0()
             .h_full()
             .overflow_hidden()
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
                     .px_3()
                     .py_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(SharedString::from(title)),
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(back)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_sm()
+                            .text_color(rgb(FG))
+                            .child(SharedString::from(title)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(SharedString::from(summary)),
+                    ),
             )
-            .child(div().flex_1().min_h_0().child(body)).into_any_element()
+            .child(div().flex_1().min_h_0().min_w_0().child(body))
+            .into_any_element()
     }
 }
 
-/// `FCMP_DEBUG_EVENTS=1` 时把鼠标事件追加到 `%TEMP%\fcmp-gpui-events.log`，
-/// 用来判断「点了没反应」是事件没到窗口，还是行没收到。
+/// 只有设置了环境变量 `FCMP_DEBUG_EVENTS=1` 时才把鼠标/键盘事件追加到
+/// `%TEMP%\fcmp-gpui-events.log`，平时不产生任何 IO。
+fn debug_enabled() -> bool {
+    std::env::var_os("FCMP_DEBUG_EVENTS").is_some()
+}
+
 fn debug_event(line: &str) {
-    if std::env::var_os("FCMP_DEBUG_EVENTS").is_none() {
+    if !debug_enabled() {
         return;
     }
     use std::io::Write as _;
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
     let path = std::env::temp_dir().join("fcmp-gpui-events.log");
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{line}");
+        let _ = writeln!(file, "[{:>6} ms] {line}", start.elapsed().as_millis());
     }
 }
 
@@ -661,117 +955,171 @@ fn verdict_color(verdict: Verdict) -> u32 {
     }
 }
 
+/// 目录视图的一行：左栏一格 + 右栏一格，两侧列宽一致（名称 / 大小 / 修改时间）。
 fn tree_row(index: usize, row: &TreeRow, selected: bool, cx: &mut Context<Fcmp>) -> AnyElement {
     let marker = if row.is_dir {
         if row.open { "▾" } else { "▸" }
     } else {
         "·"
     };
-    let hint = if row.kind_mismatch {
-        "类型不同".to_string()
-    } else if row.is_dir {
-        if !row.open && row.children > 0 {
-            format!("{} 项", row.children)
-        } else if !row.open && row.collapsed > 0 {
-            format!("{} 项", row.collapsed)
-        } else {
-            row.verdict.label().to_string()
-        }
-    } else if row.verdict == Verdict::Same {
-        human_size(row.left_size.or(row.right_size))
-    } else {
-        format!("{} · {}", row.verdict.label(), human_size(row.left_size.or(row.right_size)))
-    };
-    let name_color = verdict_color(row.verdict);
+    let color = verdict_color(row.verdict);
     let indent = px(6.0 + row.depth as f32 * 14.0);
-    let name = row.name.clone();
+    let name = SharedString::from(if row.is_dir && !row.open && row.children > 0 {
+        format!("{} （{} 项）", row.name, row.children)
+    } else {
+        row.name.clone()
+    });
+    let left_size = SharedString::from(human_size(row.left_size));
+    let right_size = SharedString::from(human_size(row.right_size));
+    let left_time = SharedString::from(row.left_mtime.map(fc_core::fsutil::fmt_mtime).unwrap_or_default());
+    let right_time = SharedString::from(row.right_mtime.map(fc_core::fsutil::fmt_mtime).unwrap_or_default());
+
+    let cell = |present: bool, size: &SharedString, mtime: &SharedString| -> AnyElement {
+        if !present {
+            return div().flex_1().min_w_0().into_any_element();
+        }
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .pl(indent)
+            .pr_3()
+            .child(div().w(px(12.0)).text_color(rgb(DIM)).child(marker))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_color(rgb(color))
+                    .child(name.clone()),
+            )
+            .child(
+                div()
+                    .w(px(76.0))
+                    .text_right()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(size.clone()),
+            )
+            .child(
+                div()
+                    .w(px(140.0))
+                    .text_right()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(mtime.clone()),
+            )
+            .into_any_element()
+    };
 
     div()
         .id(("row", index))
         .flex()
         .w_full()
         .items_center()
-        .gap_2()
-        .pl(indent)
-        .pr_3()
         .py_1p5()
         .text_sm()
         .cursor_pointer()
         .when(selected, |style| style.bg(rgb(0x25314a)))
         .hover(|style| style.bg(rgb(0x1f242d)))
-        .child(
-            div()
-                .w(px(12.0))
-                .text_color(rgb(DIM))
-                .child(marker),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_color(rgb(name_color))
-                .child(SharedString::from(name)),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(DIM))
-                .child(SharedString::from(hint)),
-        )
+        .child(cell(row.verdict != Verdict::RightOnly, &left_size, &left_time))
+        .child(div().w(px(1.0)).h(px(22.0)).bg(rgb(BORDER)))
+        .child(cell(row.verdict != Verdict::LeftOnly, &right_size, &right_time))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
-                debug_event(&format!("row {index} left down at {:?}", event.position));
-                this.on_row_click(index, cx);
+                let (x, y) = (
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                );
+                debug_event(&format!("row {index} left down at {x},{y}"));
+                this.row_pressed(index, x, y, cx);
             }),
         )
         .into_any_element()
 }
-
+/// 文件视图的一行：左栏一行、右栏一行，行号各自独立，样式对齐 Tauri 版。
 fn diff_row(index: usize, line: &model::DiffLine) -> AnyElement {
-    let (bg, fg, symbol) = match line.kind {
-        LineKind::Same => (None, FG, " "),
-        LineKind::Removed => (Some(0x3a2024), 0xffb3b3, "-"),
-        LineKind::Added => (Some(0x1f3324), 0xb4e3b4, "+"),
-        LineKind::Note => (Some(0x24292f), DIM, "·"),
-    };
-    let number = |value: Option<usize>| {
-        div()
-            .w(px(52.0))
-            .text_right()
-            .text_xs()
-            .text_color(rgb(DIM))
-            .child(match value {
-                Some(n) => SharedString::from(n.to_string()),
-                None => SharedString::from(""),
-            })
+    let (left_bg, right_bg, symbol, fg) = match line.kind {
+        LineKind::Same => (None, None, " ", FG),
+        LineKind::Removed => (Some(0x3a2024), None, "-", 0xffb3b3),
+        LineKind::Added => (None, Some(0x1f3324), "+", 0xb4e3b4),
+        LineKind::Note => (Some(0x24292f), Some(0x24292f), "·", DIM),
     };
 
-    let mut row = div()
+    let cell = |no: Option<usize>, bg: Option<u32>, text: &str| -> AnyElement {
+        let Some(no) = no else {
+            // 这一侧没有对应的行：留空，不画行号和 +/-，否则会多出一个孤零零的符号。
+            let mut blank = div().flex().flex_1().min_w_0().items_center().py_0p5();
+            if let Some(bg) = bg {
+                blank = blank.bg(rgb(bg));
+            }
+            return blank.into_any_element();
+        };
+        let mut cell = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .py_0p5()
+            .pl_1()
+            .pr_2()
+            .font_family("Consolas")
+            .text_sm()
+            .child(
+                div()
+                    .w(px(48.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(no.to_string())),
+            )
+            .child(
+                div()
+                    .w(px(8.0))
+                    .flex_shrink_0()
+                    .text_color(rgb(fg))
+                    .child(symbol),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(rgb(fg))
+                    .child(SharedString::from(text.to_string())),
+            );
+        if let Some(bg) = bg {
+            cell = cell.bg(rgb(bg));
+        }
+        cell.into_any_element()
+    };
+
+    let left_text = if matches!(line.kind, LineKind::Added) {
+        ""
+    } else {
+        line.text.as_str()
+    };
+    let right_text = if matches!(line.kind, LineKind::Removed) {
+        ""
+    } else {
+        line.text.as_str()
+    };
+
+    div()
         .id(("line", index))
         .flex()
         .w_full()
         .items_center()
-        .gap_2()
-        .px_2()
-        .child(number(line.left_no))
-        .child(number(line.right_no))
-        .child(div().w(px(8.0)).text_color(rgb(fg)).child(symbol))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_sm()
-                .text_color(rgb(fg))
-                .child(SharedString::from(line.text.clone())),
-        );
-
-    if let Some(bg) = bg {
-        row = row.bg(rgb(bg));
-    }
-    row.into_any_element()
+        .child(cell(line.left_no, left_bg, left_text))
+        .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(BORDER)))
+        .child(cell(line.right_no, right_bg, right_text))
+        .into_any_element()
 }
 
 impl Render for Fcmp {
@@ -795,6 +1143,7 @@ impl Render for Fcmp {
                 }),
             )
             .child(self.toolbar(cx))
+            .child(self.view_tabs(cx))
             .child(
                 div()
                     .flex()
@@ -802,8 +1151,10 @@ impl Render for Fcmp {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(self.tree_panel(cx))
-                    .child(self.diff_panel(cx)),
+                    .child(match self.view {
+                        View::Dir => self.dir_table(cx),
+                        View::File => self.file_view(cx),
+                    }),
             )
             .into_any_element()
     }
@@ -813,6 +1164,7 @@ fn main() {
     // Must happen before any window exists, or the layout is drawn at monitor
     // scale inside a window that was sized for unaware pixels.
     dpi::enable_per_monitor();
+    debug_event(&format!("--- start {:?}", std::env::args().skip(1).collect::<Vec<_>>()));
 
     Application::new().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
@@ -842,6 +1194,16 @@ fn main() {
         cx.activate(true);
     });
 }
+
+
+
+
+
+
+
+
+
+
 
 
 
