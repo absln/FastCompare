@@ -60,6 +60,117 @@ fn total_rows(left: u64, right: u64) -> usize {
     bytes.div_ceil(ROW_BYTES as u64) as usize
 }
 
+/// 十六进制行数：给已经读进内存的一对字节用。
+pub fn len_rows(left: usize, right: usize) -> usize {
+    total_rows(left as u64, right as u64)
+}
+
+/// 内存里的一对字节的摘要，语义与读文件的 `summary` 完全一致。
+pub fn summary_bytes(left: &[u8], right: &[u8]) -> HexSummary {
+    let span = left.len().max(right.len());
+    let common = left.len().min(right.len());
+
+    let mut first_diff_offset = None;
+    let mut diff_bytes = 0u64;
+    let mut diff_rows = 0u64;
+    let mut last_dirty: Option<u64> = None;
+
+    let mut i = 0usize;
+    while i < span {
+        let row_end = (i + ROW_BYTES).min(span);
+        let mut dirty = false;
+        for j in i..row_end {
+            let differs = if j < common { left[j] != right[j] } else { true };
+            if differs {
+                diff_bytes += 1;
+                dirty = true;
+                if first_diff_offset.is_none() {
+                    first_diff_offset = Some(j as u64);
+                }
+            }
+        }
+        if dirty {
+            let row = (i as u64) / ROW_BYTES as u64;
+            if last_dirty != Some(row) {
+                diff_rows += 1;
+                last_dirty = Some(row);
+            }
+        }
+        i = row_end;
+    }
+
+    HexSummary {
+        left_size: left.len() as u64,
+        right_size: right.len() as u64,
+        identical: diff_bytes == 0,
+        first_diff_row: first_diff_offset.map(|off| (off / ROW_BYTES as u64) as usize),
+        first_diff_offset,
+        diff_bytes,
+        diff_rows,
+        total_rows: total_rows(left.len() as u64, right.len() as u64),
+    }
+}
+
+/// 内存里的一对字节的十六进制行窗口。
+pub fn rows_bytes(left: &[u8], right: &[u8], start: usize, count: usize) -> Vec<HexRow> {
+    let total = len_rows(left.len(), right.len());
+    let start = start.min(total);
+    let end = start.saturating_add(count.min(MAX_WINDOW)).min(total);
+
+    let mut out = Vec::with_capacity(end.saturating_sub(start));
+    for index in start..end {
+        let offset = index as u64 * ROW_BYTES as u64;
+        let at = offset as usize;
+        let l = left.get(at..(at + ROW_BYTES).min(left.len())).unwrap_or(&[]);
+        let r = right.get(at..(at + ROW_BYTES).min(right.len())).unwrap_or(&[]);
+        let width = l.len().max(r.len());
+
+        let mut left_cells = Vec::with_capacity(width);
+        let mut right_cells = Vec::with_capacity(width);
+        for i in 0..width {
+            let lb = l.get(i).copied();
+            let rb = r.get(i).copied();
+            left_cells.push(HexCell {
+                byte: lb,
+                diff: lb != rb,
+            });
+            right_cells.push(HexCell {
+                byte: rb,
+                diff: lb != rb,
+            });
+        }
+
+        out.push(HexRow {
+            index,
+            offset,
+            left: left_cells,
+            right: right_cells,
+        });
+    }
+    out
+}
+
+/// 内存里的一对字节，找 `from` 之后 / 之前的下一处差异所在行。
+pub fn jump_bytes(left: &[u8], right: &[u8], from: usize, forward: bool) -> Option<usize> {
+    let total = len_rows(left.len(), right.len());
+    if total == 0 {
+        return None;
+    }
+    let dirty = |row: usize| -> bool {
+        let at = row * ROW_BYTES;
+        let l = left.get(at..(at + ROW_BYTES).min(left.len())).unwrap_or(&[]);
+        let r = right.get(at..(at + ROW_BYTES).min(right.len())).unwrap_or(&[]);
+        let width = l.len().max(r.len());
+        (0..width).any(|i| l.get(i) != r.get(i))
+    };
+
+    if forward {
+        (from.saturating_add(1)..total).find(|row| dirty(*row))
+    } else {
+        (0..from.min(total)).rev().find(|row| dirty(*row))
+    }
+}
+
 /// Full pass: sizes, byte count, first difference, and how many rows differ.
 pub fn summary(left: &Path, right: &Path) -> io::Result<HexSummary> {
     let left_size = fs::metadata(left)?.len();
@@ -381,3 +492,74 @@ fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     }
     Ok(filled)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_summary_matches_a_hand_count() {
+        let left = [0u8, 1, 2, 3];
+        let right = [0u8, 9, 2, 3, 7];
+        let summary = summary_bytes(&left, &right);
+        assert_eq!(summary.left_size, 4);
+        assert_eq!(summary.right_size, 5);
+        assert!(!summary.identical);
+        assert_eq!(summary.first_diff_offset, Some(1));
+        // 偏移 1 不同，偏移 4 只有右侧有字节。
+        assert_eq!(summary.diff_bytes, 2);
+        assert_eq!(summary.diff_rows, 1);
+        assert_eq!(summary.total_rows, 1);
+    }
+
+    #[test]
+    fn identical_bytes_are_reported_clean() {
+        let summary = summary_bytes(&[1, 2, 3], &[1, 2, 3]);
+        assert!(summary.identical);
+        assert_eq!(summary.first_diff_offset, None);
+    }
+
+    #[test]
+    fn bytes_rows_pair_the_two_sides() {
+        let left = [0xAAu8; 32];
+        let mut right = [0xAAu8; 32];
+        right[16] = 0xBB;
+        let rows = rows_bytes(&left, &right, 0, 4);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].index, 1);
+        assert_eq!(rows[1].offset, 16);
+        assert!(rows[1].left[0].diff, "第二行第一个字节不同");
+        assert_eq!(rows[1].right[0].byte, Some(0xBB));
+        assert!(!rows[0].left[0].diff, "第一行相同");
+    }
+
+    #[test]
+    fn a_short_side_leaves_holes() {
+        let rows = rows_bytes(&[1u8, 2], &[1u8, 2, 3], 0, 1);
+        assert_eq!(rows[0].left[2].byte, None);
+        assert_eq!(rows[0].right[2].byte, Some(3));
+        assert!(rows[0].left[2].diff);
+    }
+
+    #[test]
+    fn jumping_lands_on_differing_rows() {
+        let mut left = [0u8; 64];
+        let mut right = [0u8; 64];
+        right[20] = 1;
+        right[40] = 1;
+        left[10] = 2;
+        // 有差异的行是 0、1、2，第 3 行干净。
+        assert_eq!(jump_bytes(&left, &right, 0, true), Some(1), "从第 0 行往下是第 1 行");
+        assert_eq!(jump_bytes(&left, &right, 0, false), None);
+        assert_eq!(jump_bytes(&left, &right, 3, true), None);
+        // 一路往下的行号序列。
+        let mut rows = Vec::new();
+        let mut at = 0usize;
+        while let Some(row) = jump_bytes(&left, &right, at, true) {
+            rows.push(row);
+            at = row;
+        }
+        assert_eq!(rows, vec![1, 2]);
+    }
+}
+

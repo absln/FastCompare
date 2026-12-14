@@ -47,6 +47,20 @@ fn short_name(path: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 一个比较标签页记下来的东西：两侧路径、上次打开的文件、展开过的目录。
+/// 重启后按这份记录把标签页原样摆回来，展开状态也一并恢复。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TabRec {
+    #[serde(default)]
+    pub left: String,
+    #[serde(default)]
+    pub right: String,
+    #[serde(default)]
+    pub selected: String,
+    #[serde(default)]
+    pub expanded: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Saved {
     #[serde(default)]
@@ -56,6 +70,11 @@ pub struct Saved {
     /// 上次选中的相对路径，恢复后自动打开。
     #[serde(default)]
     pub selected: String,
+    /// 上次开着的标签页，`tab` 是当时选中的那个。
+    #[serde(default)]
+    pub tabs: Vec<TabRec>,
+    #[serde(default)]
+    pub tab: usize,
     /// 用户保存的会话，最近更新的排前面。
     #[serde(default)]
     pub sessions: Vec<Session>,
@@ -149,6 +168,13 @@ mod tests {
             left: "C:\\a".to_string(),
             right: "C:\\b".to_string(),
             selected: "sub\\x.txt".to_string(),
+            tabs: vec![TabRec {
+                left: "C:\\a".to_string(),
+                right: "C:\\b".to_string(),
+                selected: "sub\\x.txt".to_string(),
+                expanded: vec!["sub".to_string(), "sub\\deep".to_string()],
+            }],
+            tab: 0,
             sessions: vec![session("s1", "C:\\a", "C:\\b", 5)],
         };
         let text = serde_json::to_string(&saved).unwrap();
@@ -157,6 +183,8 @@ mod tests {
         assert_eq!(back.selected, "sub\\x.txt");
         assert_eq!(back.sessions.len(), 1);
         assert_eq!(back.sessions[0].id, "s1");
+        assert_eq!(back.tabs.len(), 1);
+        assert_eq!(back.tabs[0].expanded, vec!["sub", "sub\\deep"]);
     }
 
     #[test]
@@ -164,6 +192,8 @@ mod tests {
         let back: Saved = serde_json::from_str(r#"{"left":"a","right":"b","selected":"c"}"#).unwrap();
         assert_eq!(back.left, "a");
         assert!(back.sessions.is_empty());
+        assert!(back.tabs.is_empty(), "旧文件没有标签页记录");
+        assert_eq!(back.tab, 0);
     }
 
     #[test]

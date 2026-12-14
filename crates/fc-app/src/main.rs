@@ -58,12 +58,31 @@ const SCAN_LIMIT: usize = 200_000;
 
 /// 分段显示时差异块前后保留的相同行数。
 const SECTION_CONTEXT: usize = 3;
+/// 三方合并里「相同块」最多画几行（其余折成一句提示）。
+const MERGE_PREVIEW: usize = 8;
 
-/// 主区域显示目录表还是文件差异。
+/// 主区域显示目录表、文件差异还是三方合并。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Dir,
     File,
+    Merge,
+}
+
+/// 三方合并的结果：每个冲突的选择按序号存（0 用左 / 1 用右 / 2 留标记 / 3 用基准）。
+struct MergeOut {
+    result: fc_core::merge::MergeResult,
+    choices: Vec<u8>,
+}
+
+impl MergeOut {
+    /// 还有几处冲突没定（仍是「留标记」）。
+    fn open_conflicts(&self) -> usize {
+        self.choices
+            .iter()
+            .filter(|choice| **choice == fc_core::merge::CHOICE_MARKERS)
+            .count()
+    }
 }
 
 /// 目录表的筛选：只看差异、只看某一侧等，对应 Tauri 版顶部的筛选条。
@@ -207,12 +226,14 @@ enum MenuAction {
 }
 
 /// 一个比较标签页只记住两侧路径和选中的文件，切回来时重新扫描，
-/// 和 Tauri 版一样可以同时挂多个比较任务。
+/// 和 Tauri 版一样可以同时挂多个比较任务。展开过的目录也记着，切回来照样展开。
 #[derive(Clone, Default)]
 struct Tab {
     left: String,
     right: String,
     selected: Option<String>,
+    /// 这个标签页里手动展开过的目录（相对路径）。
+    expanded: Vec<String>,
     /// 没有路径的标签页就是「新建比较」的空白页。
     blank: bool,
 }
@@ -306,6 +327,14 @@ struct Fcmp {
     /// 差异跳转记住的位置（过滤后列表里的下标）。
     line_focus: usize,
     line_scroll: UniformListScrollHandle,
+    /// 扫描完成后要重新展开的目录（切标签页、重启恢复时用）。
+    pending_expanded: Vec<String>,
+    /// 三方合并：基准 / 左 / 右三份文件、正在输入的框、合并结果与每个冲突的选择。
+    merge_base: String,
+    merge_left: String,
+    merge_right: String,
+    merge_focus: Option<usize>,
+    merge: Option<MergeOut>,
 }
 
 impl Focusable for Fcmp {
@@ -363,6 +392,12 @@ impl Fcmp {
             open_gaps: HashSet::new(),
             line_focus: 0,
             line_scroll: UniformListScrollHandle::new(),
+            pending_expanded: Vec::new(),
+            merge_base: String::new(),
+            merge_left: String::new(),
+            merge_right: String::new(),
+            merge_focus: None,
+            merge: None,
         };
         // 会话列表和上次的路径一起读进来。
         app.saved = store::load();
@@ -376,6 +411,33 @@ impl Fcmp {
             app.right_path = args[1].clone();
             app.preselect = args.get(2).cloned();
             app.start_scan(cx);
+        } else if !app.saved.tabs.is_empty() {
+            // 上次开着的标签页全部摆回来，停在原来选中的那一个。
+            app.tabs = app
+                .saved
+                .tabs
+                .iter()
+                .map(|rec| Tab {
+                    left: rec.left.clone(),
+                    right: rec.right.clone(),
+                    selected: if rec.selected.trim().is_empty() {
+                        None
+                    } else {
+                        Some(rec.selected.clone())
+                    },
+                    expanded: rec.expanded.clone(),
+                    blank: rec.left.trim().is_empty() && rec.right.trim().is_empty(),
+                })
+                .collect();
+            app.active = app.saved.tab.min(app.tabs.len().saturating_sub(1));
+            let tab = app.tabs[app.active].clone();
+            app.left_path = tab.left;
+            app.right_path = tab.right;
+            app.preselect = tab.selected;
+            app.pending_expanded = tab.expanded.clone();
+            if !app.left_path.trim().is_empty() && !app.right_path.trim().is_empty() {
+                app.start_scan(cx);
+            }
         } else if !app.saved.left.trim().is_empty() && !app.saved.right.trim().is_empty() {
             // 没有参数时恢复上一次的比较，和 Tauri 版一样接着干。
             app.left_path = app.saved.left.clone();
@@ -385,26 +447,77 @@ impl Fcmp {
             }
             app.start_scan(cx);
         }
+        // 截图 / 验收用：`FCMP_DEBUG_MERGE=基准|左|右` 直接跑一次三方合并。
+        if let Ok(spec) = std::env::var("FCMP_DEBUG_MERGE") {
+            let parts: Vec<&str> = spec.split('|').collect();
+            if parts.len() == 3 {
+                app.merge_base = parts[0].to_string();
+                app.merge_left = parts[1].to_string();
+                app.merge_right = parts[2].to_string();
+                app.run_merge(cx);
+            }
+        }
+        // `FCMP_DEBUG_MERGE_CHOICE=0:0`：把第 1 处冲突定为「用左」，截图用。
+        if let Ok(spec) = std::env::var("FCMP_DEBUG_MERGE_CHOICE") {
+            let parts: Vec<&str> = spec.split(':').collect();
+            if parts.len() == 2 {
+                if let (Ok(conflict), Ok(choice)) = (parts[0].parse::<usize>(), parts[1].parse::<u8>()) {
+                    app.merge_choice(conflict, choice, cx);
+                }
+            }
+        }
         app.sync_tab();
         app
     }
 
-    /// 把「上次比较 + 会话列表」写回磁盘。
+    /// 把「上次比较 + 标签页 + 会话列表」写回磁盘。
     fn persist(&self) {
+        let tabs: Vec<store::TabRec> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(ix, tab)| {
+                // 活动标签页用内存里的最新状态（展开的目录可能刚变过）。
+                let (left, right, selected, expanded) = if ix == self.active {
+                    (
+                        self.left_path.clone(),
+                        self.right_path.clone(),
+                        self.selected.clone().unwrap_or_default(),
+                        expanded_list(&self.expanded),
+                    )
+                } else {
+                    (
+                        tab.left.clone(),
+                        tab.right.clone(),
+                        tab.selected.clone().unwrap_or_default(),
+                        tab.expanded.clone(),
+                    )
+                };
+                store::TabRec {
+                    left,
+                    right,
+                    selected,
+                    expanded,
+                }
+            })
+            .collect();
         store::save(&store::Saved {
             left: self.left_path.clone(),
             right: self.right_path.clone(),
             selected: self.selected.clone().unwrap_or_default(),
+            tabs,
+            tab: self.active,
             sessions: self.saved.sessions.clone(),
         });
     }
 
-    /// 把当前两侧路径和选中项写回活动标签页。
+    /// 把当前两侧路径、选中项和展开的目录写回活动标签页。
     fn sync_tab(&mut self) {
         let tab = Tab {
             left: self.left_path.clone(),
             right: self.right_path.clone(),
             selected: self.selected.clone(),
+            expanded: expanded_list(&self.expanded),
             blank: self.left_path.trim().is_empty() && self.right_path.trim().is_empty(),
         };
         if let Some(slot) = self.tabs.get_mut(self.active) {
@@ -436,8 +549,11 @@ impl Fcmp {
         self.left_path = tab.left;
         self.right_path = tab.right;
         self.preselect = tab.selected;
+        // 展开状态等扫描完再套回去（扫描开始会先清空）。
+        self.pending_expanded = tab.expanded.clone();
         if self.left_path.trim().is_empty() && self.right_path.trim().is_empty() {
             self.status = "填写左右路径后按回车或点「比较」".into();
+            self.persist();
             cx.notify();
         } else {
             self.start_scan(cx);
@@ -458,6 +574,7 @@ impl Fcmp {
             return;
         }
         self.sync_tab();
+        self.persist();
         cx.notify();
     }
 
@@ -469,11 +586,13 @@ impl Fcmp {
         });
         self.active = self.tabs.len() - 1;
         self.reset_compare();
+        self.pending_expanded.clear();
         self.left_path.clear();
         self.right_path.clear();
         self.preselect = None;
         self.editing = Some(Side::Left);
         self.status = "填写左右路径后按回车或点「比较」".into();
+        self.persist();
         cx.notify();
     }
 
@@ -887,6 +1006,7 @@ impl Fcmp {
                                 session.left_total, session.right_total)
                             .into();
                         this.session = Some(session);
+                        this.apply_pending_expanded();
                         this.rebuild_rows();
                     }
                     Err(err) => {
@@ -918,6 +1038,7 @@ impl Fcmp {
                         )
                         .into();
                         this.session = Some(session);
+                        this.apply_pending_expanded();
                         this.rebuild_rows();
                         this.apply_preselect(cx);
                         this.sync_tab();
@@ -943,6 +1064,16 @@ impl Fcmp {
             .ok();
         })
         .detach();
+    }
+
+    /// 扫描完成后把「切标签页 / 重启时记下的」展开目录套回去。
+    fn apply_pending_expanded(&mut self) {
+        if self.pending_expanded.is_empty() {
+            return;
+        }
+        for rel in std::mem::take(&mut self.pending_expanded) {
+            self.expanded.insert(rel);
+        }
     }
 
     /// 命令行第三个参数：把祖先目录都展开后选中该文件，直接展示内容差异。
@@ -1344,6 +1475,512 @@ impl Fcmp {
     }
 
     /// 当前要显示的行：分段视图下是「差异行 + 折叠段」，只看某类时就是纯行下标。
+    /// 三方合并：读三份文本，逐行做三方合并，冲突等人定。
+    fn run_merge(&mut self, cx: &mut Context<Self>) {
+        let base = self.merge_base.trim().to_string();
+        let left = self.merge_left.trim().to_string();
+        let right = self.merge_right.trim().to_string();
+        if base.is_empty() || left.is_empty() || right.is_empty() {
+            self.status = "基准、左、右三份文件都要填".into();
+            cx.notify();
+            return;
+        }
+        let read = |path: &str| -> Result<fc_core::TextFile, String> {
+            fc_core::TextFile::open(std::path::Path::new(path))
+                .map_err(|err| format!("{path}：{err}"))
+        };
+        let (base_file, left_file, right_file) = match (read(&base), read(&left), read(&right)) {
+            (Ok(base), Ok(left), Ok(right)) => (base, left, right),
+            (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
+                self.status = format!("读取失败：{err}").into();
+                cx.notify();
+                return;
+            }
+        };
+
+        let result = fc_core::merge::merge(&base_file, &left_file, &right_file);
+        self.status = format!(
+            "基准 {} 行 / 左 {} 行 / 右 {} 行 · 左 {} 处改动，右 {} 处改动 · {}",
+            result.base_lines,
+            result.left_lines,
+            result.right_lines,
+            result.left_changes,
+            result.right_changes,
+            if result.conflicts == 0 {
+                "无冲突".to_string()
+            } else {
+                format!("{} 处冲突", result.conflicts)
+            }
+        )
+        .into();
+        self.merge = Some(MergeOut {
+            choices: vec![fc_core::merge::CHOICE_MARKERS; result.conflicts],
+            result,
+        });
+        self.view = View::Merge;
+        self.merge_focus = None;
+        cx.notify();
+    }
+
+    fn merge_path_mut(&mut self, index: usize) -> &mut String {
+        match index {
+            0 => &mut self.merge_base,
+            1 => &mut self.merge_left,
+            _ => &mut self.merge_right,
+        }
+    }
+
+    /// 某个冲突改主意了。
+    fn merge_choice(&mut self, conflict: usize, choice: u8, cx: &mut Context<Self>) {
+        let Some(merge) = self.merge.as_mut() else {
+            return;
+        };
+        if let Some(slot) = merge.choices.get_mut(conflict) {
+            *slot = choice;
+        }
+        if let Some(merge) = self.merge.as_ref() {
+            let open = merge.open_conflicts();
+            self.status = if open == 0 {
+                "所有冲突都定了，可以保存合并结果".into()
+            } else {
+                format!("还有 {open} 处冲突没定").into()
+            };
+        }
+        cx.notify();
+    }
+
+    /// 把合并结果另存为一个新文件（不覆盖任何一侧，避免手滑）。
+    fn save_merge(&mut self, cx: &mut Context<Self>) {
+        let Some(merge) = self.merge.as_ref() else {
+            self.status = "先点「开始合并」".into();
+            cx.notify();
+            return;
+        };
+        let text = fc_core::merge::render(&merge.result, &merge.choices);
+        let default_name = std::path::Path::new(self.merge_left.trim())
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "merged.txt".to_string());
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("保存合并结果")
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        self.status = match std::fs::write(&path, text) {
+            Ok(_) => format!("合并结果已保存到 {}", path.display()).into(),
+            Err(err) => format!("保存失败：{err}").into(),
+        };
+        cx.notify();
+    }
+
+    /// 合并页的一个路径框：点一下进入输入状态。
+    fn merge_field(&self, index: usize, value: &str, cx: &mut Context<Self>) -> AnyElement {
+        let focused = self.merge_focus == Some(index);
+        let shown = if value.trim().is_empty() {
+            "选择文件…".to_string()
+        } else {
+            value.to_string()
+        };
+        let color = if value.trim().is_empty() { DIM } else { FG };
+        div()
+            .id(SharedString::from(format!("merge-field-{index}")))
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .px_2()
+            .py_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(if focused { ACCENT } else { BORDER }))
+            .bg(rgb(if focused { FIELD_ACTIVE } else { FIELD }))
+            .text_sm()
+            .text_color(rgb(color))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .child(SharedString::from(shown))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, _window, cx| {
+                    this.merge_focus = Some(index);
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// 合并页的「选文件」小按钮。
+    fn merge_pick(&self, index: usize, id: &'static str, title: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        icon_button(
+            "📄",
+            id,
+            true,
+            move |this: &mut Self, cx: &mut Context<Self>| {
+                let Some(path) = rfd::FileDialog::new().set_title(title).pick_file() else {
+                    return;
+                };
+                *this.merge_path_mut(index) = path.display().to_string();
+                this.merge_focus = None;
+                this.status = "三份文件都选好后点「开始合并」".into();
+                cx.notify();
+            },
+            cx,
+        )
+    }
+
+    /// 合并页顶部的三个路径框：基准 / 左 / 右。
+    fn merge_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let base_field = self.merge_field(0, &self.merge_base, cx);
+        let base_pick = self.merge_pick(0, "pick-base", "选择基准文件", cx);
+        let left_field = self.merge_field(1, &self.merge_left, cx);
+        let left_pick = self.merge_pick(1, "pick-merge-left", "选择左侧文件", cx);
+        let right_field = self.merge_field(2, &self.merge_right, cx);
+        let right_pick = self.merge_pick(2, "pick-merge-right", "选择右侧文件", cx);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(BG))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(div().w(px(30.0)).child("基准"))
+                    .child(base_field)
+                    .child(base_pick),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(div().w(px(30.0)).child("左"))
+                    .child(left_field)
+                    .child(left_pick)
+                    .child(right_field)
+                    .child(right_pick)
+                    .child(
+                        div()
+                            .id("merge-run")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(rgb(ACCENT))
+                            .text_color(rgb(0xffffff))
+                            .cursor_pointer()
+                            .child("开始合并")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, _window, cx| this.run_merge(cx)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 三方合并的主区域：一块一块往下排，冲突块带四个选择按钮。
+    fn merge_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let bar = self.merge_bar(cx);
+        let Some(merge) = self.merge.as_ref() else {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .min_w_0()
+                .overflow_hidden()
+                .child(bar)
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(rgb(DIM))
+                        .child("填好基准、左、右三份文件后点「开始合并」"),
+                )
+                .into_any_element();
+        };
+
+        let line = |text: &str, color: u32, bg: u32| -> AnyElement {
+            div()
+                .w_full()
+                .px_2()
+                .bg(rgb(bg))
+                .text_xs()
+                .text_color(rgb(color))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .child(SharedString::from(if text.is_empty() {
+                    " ".to_string()
+                } else {
+                    text.to_string()
+                }))
+                .into_any_element()
+        };
+
+        let mut blocks: Vec<AnyElement> = Vec::new();
+        for block in merge.result.blocks.iter() {
+            match block.kind {
+                fc_core::merge::MergeKind::Clean => {
+                    let shown = block.base.len().min(MERGE_PREVIEW);
+                    let mut items: Vec<AnyElement> = block.base[..shown]
+                        .iter()
+                        .map(|text| line(text, SAME, PANEL))
+                        .collect();
+                    if block.base.len() > shown {
+                        items.push(line(
+                            &format!("⋯ 还有 {} 行相同内容", block.base.len() - shown),
+                            0x5c6472,
+                            0x181b21,
+                        ));
+                    }
+                    blocks.push(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .py_0p5()
+                            .border_b_1()
+                            .border_color(rgb(0x1f232a))
+                            .children(items)
+                            .into_any_element(),
+                    );
+                }
+                fc_core::merge::MergeKind::Left | fc_core::merge::MergeKind::Right => {
+                    let (lines, color, bg) = if block.kind == fc_core::merge::MergeKind::Left {
+                        (&block.left, FG, 0x17251b)
+                    } else {
+                        (&block.right, FG, 0x141f30)
+                    };
+                    let mut items: Vec<AnyElement> = vec![div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_0p5()
+                        .text_xs()
+                        .text_color(rgb(if block.kind == fc_core::merge::MergeKind::Left {
+                            RIGHT_ONLY
+                        } else {
+                            MINOR
+                        }))
+                        .child(SharedString::from(if block.kind
+                            == fc_core::merge::MergeKind::Left
+                        {
+                            "仅左侧改动"
+                        } else {
+                            "仅右侧改动"
+                        }))
+                        .into_any_element()];
+                    items.extend(lines.iter().map(|text| line(text, color, bg)));
+                    blocks.push(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .py_0p5()
+                            .children(items)
+                            .into_any_element(),
+                    );
+                }
+                fc_core::merge::MergeKind::Conflict => {
+                    let number = block.conflict.unwrap_or(0);
+                    let choice = merge
+                        .choices
+                        .get(number)
+                        .copied()
+                        .unwrap_or(fc_core::merge::CHOICE_MARKERS);
+                    let chip = |label: &'static str, value: u8| -> AnyElement {
+                        let on = choice == value;
+                        div()
+                            .id(SharedString::from(format!("merge-c{number}-{value}")))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(if on { ACCENT } else { BORDER }))
+                            .bg(rgb(if on { FIELD_ACTIVE } else { 0x00000000 }))
+                            .text_color(rgb(if on { FG } else { DIM }))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(FIELD)))
+                            .child(label)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _event, _window, cx| {
+                                    this.merge_choice(number, value, cx)
+                                }),
+                            )
+                            .into_any_element()
+                    };
+                    let pane = |title: &'static str, lines: &[String], bg: u32, color: u32| -> AnyElement {
+                        let body = if lines.is_empty() {
+                            "‹空›".to_string()
+                        } else {
+                            lines.join("\n")
+                        };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .rounded_sm()
+                            .bg(rgb(bg))
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .text_xs()
+                                    .text_color(rgb(color))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .pb_1()
+                                    .text_xs()
+                                    .text_color(rgb(FG))
+                                    .child(SharedString::from(body)),
+                            )
+                            .into_any_element()
+                    };
+
+                    blocks.push(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .border_t_1()
+                            .border_b_1()
+                            .border_color(rgb(0x3a2a2c))
+                            .bg(rgb(0x1a1518))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .text_color(rgb(LEFT_ONLY))
+                                            .child(SharedString::from(format!(
+                                                "冲突 {}",
+                                                number + 1
+                                            ))),
+                                    )
+                                    .child(chip("用左", fc_core::merge::CHOICE_LEFT))
+                                    .child(chip("用右", fc_core::merge::CHOICE_RIGHT))
+                                    .child(chip("用基准", fc_core::merge::CHOICE_BASE))
+                                    .child(chip("留标记", fc_core::merge::CHOICE_MARKERS)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(pane("左", &block.left, 0x17251b, RIGHT_ONLY))
+                                    .child(pane("基准", &block.base, 0x1d1f24, SAME))
+                                    .child(pane("右", &block.right, 0x141f30, MINOR)),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+
+        let open = merge.open_conflicts();
+        let summary = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .text_xs()
+            .text_color(rgb(DIM))
+            .child(SharedString::from(format!(
+                "基准 {} 行 · 左 {} 行 · 右 {} 行 · 左 {} 处改动 · 右 {} 处改动",
+                merge.result.base_lines,
+                merge.result.left_lines,
+                merge.result.right_lines,
+                merge.result.left_changes,
+                merge.result.right_changes
+            )))
+            .child(if merge.result.conflicts == 0 {
+                div().text_color(rgb(RIGHT_ONLY)).child("无冲突").into_any_element()
+            } else {
+                div()
+                    .text_color(rgb(LEFT_ONLY))
+                    .child(SharedString::from(format!(
+                        "{} 处冲突",
+                        merge.result.conflicts
+                    )))
+                    .into_any_element()
+            })
+            .child(if open > 0 {
+                div()
+                    .child(SharedString::from(format!("还有 {open} 处未定")))
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("merge-save")
+                    .px_3()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_color(rgb(FG))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child("保存合并结果…")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| this.save_merge(cx)),
+                    ),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(bar)
+            .child(summary)
+            .child(
+                div()
+                    .id("merge-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(blocks),
+            )
+            .into_any_element()
+    }
+
     fn visible_rows(&self) -> Vec<SectionRow> {
         let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
             return Vec::new();
@@ -1811,22 +2448,17 @@ impl Fcmp {
     }
 
     /// 十六进制视图换一段行（翻页 / 跳到下一处差异）。
-    fn seek_hex(&mut self, start: usize, cx: &mut Context<Self>) {        let Some(rel) = self.selected.clone() else {
+    fn seek_hex(&mut self, start: usize, cx: &mut Context<Self>) {
+        let Some(FileView::Hex(hex)) = self.file.as_ref() else {
             return;
         };
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-        let left = PathBuf::from(&session.left_label).join(&rel);
-        let right = PathBuf::from(&session.right_label).join(&rel);
+        // 数据源可能是磁盘文件，也可能是归档里读出来的字节，统一交给它自己取。
+        let source = hex.source.clone();
         self.hex_start = start;
 
         let token = self.token;
         let task = cx.background_executor().spawn(async move {
-            (
-                fileview::hex_page(&left, &right, start),
-                fc_core::hexdiff::summary(&left, &right).ok(),
-            )
+            (source.rows(start, fileview::HEX_PAGE), source.summary())
         });
 
         cx.spawn(async move |this, cx| {
@@ -1835,7 +2467,7 @@ impl Fcmp {
                 if this.token != token {
                     return;
                 }
-                if let (Some(FileView::Hex(hex)), Some(summary)) = (this.file.as_mut(), summary) {
+                if let Some(FileView::Hex(hex)) = this.file.as_mut() {
                     hex.rows = rows;
                     hex.start = start;
                     hex.summary = summary;
@@ -1855,15 +2487,14 @@ impl Fcmp {
 
     /// 跳到当前位置之后的下一处二进制差异。
     fn jump_next_diff(&mut self, cx: &mut Context<Self>) {
-        let (Some(rel), Some(session)) = (self.selected.clone(), self.session.as_ref()) else {
+        let Some(FileView::Hex(hex)) = self.file.as_ref() else {
             return;
         };
-        let left = PathBuf::from(&session.left_label).join(&rel);
-        let right = PathBuf::from(&session.right_label).join(&rel);
+        let source = hex.source.clone();
         let from = self.hex_start + 1;
         let task = cx
             .background_executor()
-            .spawn(async move { fileview::hex_next_diff(&left, &right, from) });
+            .spawn(async move { source.next_diff(from) });
         cx.spawn(async move |this, cx| {
             let found = task.await;
             this.update(cx, |this, cx| match found {
@@ -2087,6 +2718,7 @@ impl Fcmp {
                         left: left.clone(),
                         right: right.clone(),
                         selected: None,
+                        expanded: Vec::new(),
                         blank: false,
                     });
                     self.active = self.tabs.len() - 1;
@@ -2126,6 +2758,7 @@ impl Fcmp {
                     left: left.clone(),
                     right: text.clone(),
                     selected: None,
+                    expanded: Vec::new(),
                     blank: false,
                 });
                 self.active = self.tabs.len() - 1;
@@ -2205,6 +2838,7 @@ impl Fcmp {
             left: session.left.clone(),
             right: session.right.clone(),
             selected: None,
+            expanded: Vec::new(),
             blank: false,
         });
         self.active = self.tabs.len() - 1;
@@ -2343,6 +2977,43 @@ impl Fcmp {
         if keystroke.modifiers.control && matches!(keystroke.key.as_str(), "n" | "p") {
             if matches!(self.file, Some(FileView::Lines { .. })) {
                 return self.jump_line(keystroke.key == "n", cx);
+            }
+        }
+
+        // 合并页的三个路径框：输入状态时按键都归它。
+        if let Some(index) = self.merge_focus {
+            match keystroke.key.as_str() {
+                "enter" => {
+                    self.merge_focus = None;
+                    return self.run_merge(cx);
+                }
+                "escape" => {
+                    self.merge_focus = None;
+                    cx.notify();
+                    return;
+                }
+                "tab" => {
+                    self.merge_focus = Some((index + 1) % 3);
+                    cx.notify();
+                    return;
+                }
+                "backspace" => {
+                    self.merge_path_mut(index).pop();
+                    cx.notify();
+                    return;
+                }
+                _ => {
+                    if let Some(text) = keystroke.key_char.clone() {
+                        if !text.is_empty()
+                            && !keystroke.modifiers.control
+                            && !keystroke.modifiers.platform
+                        {
+                            self.merge_path_mut(index).push_str(&text);
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
             }
         }
 
@@ -3542,6 +4213,21 @@ impl Fcmp {
                     MouseButton::Left,
                     cx.listener(move |this, _event, _window, cx| {
                         this.view = target;
+                        if target != View::Merge {
+                            this.merge_focus = None;
+                        } else {
+                            // 进合并页时，把当前比较的两侧文件顺手填进去。
+                            if this.merge_left.trim().is_empty()
+                                && std::path::Path::new(this.left_path.trim()).is_file()
+                            {
+                                this.merge_left = this.left_path.trim().to_string();
+                            }
+                            if this.merge_right.trim().is_empty()
+                                && std::path::Path::new(this.right_path.trim()).is_file()
+                            {
+                                this.merge_right = this.right_path.trim().to_string();
+                            }
+                        }
                         cx.notify();
                     }),
                 );
@@ -3559,6 +4245,7 @@ impl Fcmp {
             .bg(rgb(PANEL))
             .child(tab("目录", View::Dir, true))
             .child(tab("文件", View::File, has_file))
+            .child(tab("三方合并", View::Merge, true))
             .child(div().flex_1())
             .child(
                 div()
@@ -4221,6 +4908,13 @@ fn debug_event(line: &str) {
     }
 }
 
+/// 展开集合转成稳定的列表（存盘 / 交接标签页用）。
+fn expanded_list(set: &HashSet<String>) -> Vec<String> {
+    let mut list: Vec<String> = set.iter().cloned().collect();
+    list.sort();
+    list
+}
+
 fn human_size(size: Option<u64>) -> String {
     match size {
         None => String::new(),
@@ -4584,6 +5278,7 @@ impl Render for Fcmp {
                     .child(match self.view {
                         View::Dir => self.dir_table(cx),
                         View::File => self.file_view(cx),
+                        View::Merge => self.merge_view(cx),
                     }),
             );
 

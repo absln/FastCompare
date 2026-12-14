@@ -23,9 +23,43 @@ pub struct ImageSide {
 }
 
 pub struct HexData {
+    /// 数据从哪来：磁盘上的一对文件，还是已经从归档里读出来的一对字节。
+    pub source: HexSource,
     pub summary: HexSummary,
     pub rows: Vec<HexRow>,
     pub start: usize,
+}
+
+/// 十六进制视图的数据源。归档里的成员没有磁盘路径，只能拿着字节算。
+#[derive(Clone)]
+pub enum HexSource {
+    Files(PathBuf, PathBuf),
+    Bytes(Vec<u8>, Vec<u8>),
+}
+
+impl HexSource {
+    pub fn summary(&self) -> HexSummary {
+        match self {
+            HexSource::Files(left, right) => hexdiff::summary(left, right).unwrap_or_else(|_| {
+                hexdiff::summary_bytes(&[], &[])
+            }),
+            HexSource::Bytes(left, right) => hexdiff::summary_bytes(left, right),
+        }
+    }
+
+    pub fn rows(&self, start: usize, count: usize) -> Vec<HexRow> {
+        match self {
+            HexSource::Files(left, right) => hexdiff::rows(left, right, start, count).unwrap_or_default(),
+            HexSource::Bytes(left, right) => hexdiff::rows_bytes(left, right, start, count),
+        }
+    }
+
+    pub fn next_diff(&self, from: usize) -> Option<usize> {
+        match self {
+            HexSource::Files(left, right) => hexdiff::jump(left, right, from, true).ok().flatten(),
+            HexSource::Bytes(left, right) => hexdiff::jump_bytes(left, right, from, true),
+        }
+    }
 }
 
 pub enum FileView {
@@ -198,11 +232,15 @@ pub fn build_sides(left: SideInput, right: SideInput) -> FileView {
     let right_lines = lines_of(&right, &right_bytes);
 
     if left_lines.is_none() && right_lines.is_none() {
-        return FileView::Note(format!(
-            "归档内的非文本文件暂不支持并排比较（{} / {}）",
-            left.label(),
-            right.label()
-        ));
+        // 两边都不是文本：按字节做十六进制并排，和磁盘上的二进制一样。
+        let bytes = || {
+            (
+                left_bytes.clone().unwrap_or_default(),
+                right_bytes.clone().unwrap_or_default(),
+            )
+        };
+        let (lb, rb) = bytes();
+        return hex_view(HexSource::Bytes(lb, rb));
     }
 
     let left_lines = left_lines.unwrap_or_default();
@@ -271,24 +309,29 @@ pub fn build(left: &Path, right: &Path) -> FileView {
     }
 
     // 剩下的是二进制：十六进制并排。
-    match (hexdiff::summary(left, right), hexdiff::rows(left, right, 0, HEX_PAGE)) {
-        (Ok(summary), Ok(rows)) => FileView::Hex(Box::new(HexData {
-            summary,
-            rows,
-            start: 0,
-        })),
-        (Err(err), _) | (_, Err(err)) => FileView::Note(format!("二进制读取失败：{err}")),
-    }
+    hex_view(HexSource::Files(left.to_path_buf(), right.to_path_buf()))
 }
 
-/// 十六进制视图翻页 / 跳转后重新取一段行。
-pub fn hex_page(left: &Path, right: &Path, start: usize) -> Vec<HexRow> {
-    hexdiff::rows(left, right, start, HEX_PAGE).unwrap_or_default()
+/// 二进制视图的公共构造：先取摘要，再取第一屏行。
+fn hex_view(source: HexSource) -> FileView {
+    let summary = source.summary();
+    let rows = source.rows(0, HEX_PAGE);
+    FileView::Hex(Box::new(HexData {
+        source,
+        summary,
+        rows,
+        start: 0,
+    }))
+}
+
+/// 十六进制视图翻页 / 跳转后重新取一段行（数据源可能是归档里的字节）。
+pub fn hex_page(hex: &HexData, start: usize) -> Vec<HexRow> {
+    hex.source.rows(start, HEX_PAGE)
 }
 
 /// 从 `from` 开始找下一处差异所在的十六进制行号。
-pub fn hex_next_diff(left: &Path, right: &Path, from: usize) -> Option<usize> {
-    hexdiff::jump(left, right, from, true).ok().flatten()
+pub fn hex_next_diff(hex: &HexData, from: usize) -> Option<usize> {
+    hex.source.next_diff(from)
 }
 
 #[cfg(test)]
