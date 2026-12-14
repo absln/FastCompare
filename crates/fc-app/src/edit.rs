@@ -94,6 +94,68 @@ pub fn save(path: &Path, changes: &BTreeMap<usize, String>, backup_dir: &Path) -
     Ok(replaced)
 }
 
+/// 内存版保存：不给路径，只把改动套进原始字节，返回整份新字节和改了几行。
+/// 归档里的成员没法直接写文件，只能整份换成员，用它。
+pub fn patched_bytes(bytes: &[u8], changes: &BTreeMap<usize, String>) -> Result<(Vec<u8>, usize), String> {
+    if changes.is_empty() {
+        return Ok((bytes.to_vec(), 0));
+    }
+    let mut lines = lines_from_bytes(bytes, Path::new("member"))?;
+    let mut replaced = 0;
+    for (no, text) in changes {
+        if let Some(slot) = no.checked_sub(1).and_then(|ix| lines.get_mut(ix)) {
+            if slot != text {
+                replaced += 1;
+            }
+            *slot = text.clone();
+        }
+    }
+    if replaced == 0 {
+        return Ok((bytes.to_vec(), 0));
+    }
+    Ok((join_bytes(bytes, &lines), replaced))
+}
+
+/// 内存版差异段写回：把 `start..end` 换成 `new_lines`，返回整份新字节。
+pub fn spliced_bytes(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    new_lines: &[String],
+) -> Result<(Vec<u8>, usize), String> {
+    let mut lines = lines_from_bytes(bytes, Path::new("member"))?;
+    let start = start.min(lines.len());
+    let end = end.clamp(start, lines.len());
+    let removed = end - start;
+    let unchanged =
+        removed == new_lines.len() && lines[start..end].iter().zip(new_lines).all(|(a, b)| a == b);
+    if unchanged {
+        return Ok((bytes.to_vec(), 0));
+    }
+    lines.splice(start..end, new_lines.iter().cloned());
+    Ok((join_bytes(bytes, &lines), new_lines.len().max(removed)))
+}
+
+/// 字节解码成行（按原编码与换行风格）。
+fn lines_from_bytes(bytes: &[u8], name: &Path) -> Result<Vec<String>, String> {
+    let file = TextFile::from_bytes(name.to_path_buf(), bytes.to_vec())
+        .map_err(|err| format!("不是文本文件：{err}"))?;
+    Ok((0..file.line_count())
+        .map(|ix| file.line(ix).to_string())
+        .collect())
+}
+
+/// 行按原换行风格拼回字节；末尾原来有换行就保留。
+fn join_bytes(bytes: &[u8], lines: &[String]) -> Vec<u8> {
+    let eol = eol_of(bytes);
+    let trailing = bytes.last() == Some(&b'\n');
+    let mut out = lines.join(eol);
+    if trailing && !lines.is_empty() {
+        out.push_str(eol);
+    }
+    out.into_bytes()
+}
+
 /// 把 `start..end`（0 基、右开）这段行整段换掉，行数可以不一样：
 /// 差异段写回对侧就是「删掉目标侧这一段、插入源侧那几行」。
 pub fn splice(
@@ -120,12 +182,7 @@ pub fn splice(
 
 /// 按原文件的换行风格与末尾换行写回整份行；先备份原文。
 fn write_lines(path: &Path, bytes: &[u8], lines: &[String], backup_dir: &Path) -> std::io::Result<()> {
-    let eol = eol_of(bytes);
-    let trailing = bytes.last() == Some(&b'\n');
-    let mut out = lines.join(eol);
-    if trailing && !lines.is_empty() {
-        out.push_str(eol);
-    }
+    let out = join_bytes(bytes, lines);
 
     // 备份：只留第一次的原文，免得同一次会话里备份被自己的修改覆盖。
     std::fs::create_dir_all(backup_dir)?;
@@ -140,7 +197,7 @@ fn write_lines(path: &Path, bytes: &[u8], lines: &[String], backup_dir: &Path) -
     let backup: PathBuf = backup_dir.join(format!("{stamp}-{stem}"));
     std::fs::write(&backup, bytes)?;
 
-    std::fs::write(path, out.as_bytes())
+    std::fs::write(path, out)
 }
 
 #[cfg(test)]

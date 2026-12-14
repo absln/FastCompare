@@ -207,6 +207,38 @@ pub fn build_edited(left: &Path, right: &Path, overrides: &crate::edit::Override
     }
 }
 
+/// 同 `build_edited`，但两侧可以是归档成员：按字节取出来再套改动。
+pub fn build_edited_sides(
+    left: SideInput,
+    right: SideInput,
+    overrides: &crate::edit::Overrides,
+) -> FileView {
+    if overrides.is_empty() {
+        return build_sides(left, right);
+    }
+    let lines = |input: &SideInput| -> Option<Vec<String>> {
+        let bytes = input.bytes()?;
+        let file = fc_core::TextFile::from_bytes(PathBuf::from(input.label()), bytes).ok()?;
+        Some(
+            (0..file.line_count())
+                .map(|ix| file.line(ix).to_string())
+                .collect(),
+        )
+    };
+    let (Some(left_lines), Some(right_lines)) = (lines(&left), lines(&right)) else {
+        // 有一侧不是文本：改动没法套，退回原样比较。
+        return build_sides(left, right);
+    };
+    let left_lines = crate::edit::apply(left_lines, &overrides.left);
+    let right_lines = crate::edit::apply(right_lines, &overrides.right);
+    let truncated = left_lines.len() > crate::model::ALIGN_LIMIT
+        || right_lines.len() > crate::model::ALIGN_LIMIT;
+    FileView::Lines {
+        kind: "文本",
+        diff: diff_from_lines(left_lines, right_lines, truncated),
+    }
+}
+
 /// 两侧都从磁盘来就直接走 `build`；只要有一侧在归档里，就按字节取出来再比较。
 pub fn build_sides(left: SideInput, right: SideInput) -> FileView {
     if let (SideInput::Local(left), SideInput::Local(right)) = (&left, &right) {

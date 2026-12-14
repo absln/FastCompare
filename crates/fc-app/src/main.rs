@@ -9,6 +9,7 @@
 //! scrolling stay responsive while a 100k-entry folder is being read. All the
 //! actual comparison logic lives in `fc-core`, which the Tauri build uses too.
 
+mod archive_ops;
 mod dpi;
 mod edit;
 mod fileview;
@@ -21,8 +22,8 @@ mod store;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
@@ -253,6 +254,155 @@ enum MenuAction {
     CompareWith,
 }
 
+/// 归档写作业：一件作业最多重写一次容器（对应撤销栈的一条记录）。
+enum Job {
+    /// 把 `source`（归档或目录）里的这些子树写进 `target` 容器，同名先删。
+    CopyIn {
+        source: PathBuf,
+        target: PathBuf,
+        rels: Vec<String>,
+    },
+    /// 把容器里的这些子树写到真实目录 `root` 下。
+    CopyOut {
+        source: PathBuf,
+        root: PathBuf,
+        rels: Vec<String>,
+    },
+    /// 从容器里删掉这些成员（目录含整棵子树）。
+    Remove {
+        target: PathBuf,
+        rels: Vec<String>,
+    },
+    /// 容器内改名：整棵子树搬到新名字下。
+    Rename {
+        target: PathBuf,
+        from: String,
+        to: String,
+    },
+    /// 容器内新建目录。
+    Mkdir { target: PathBuf, rel: String },
+    /// 把一份字节写成容器里的成员（成员保存 / 整份复制 / 差异段写回）。
+    WriteMember {
+        target: PathBuf,
+        rel: String,
+        bytes: Vec<u8>,
+    },
+}
+
+impl Job {
+    /// 这件作业要动哪个容器；`CopyOut` 只写磁盘，返回 `None`（不记撤销）。
+    fn target(&self) -> Option<&Path> {
+        match self {
+            Job::CopyIn { target, .. }
+            | Job::Remove { target, .. }
+            | Job::Rename { target, .. }
+            | Job::Mkdir { target, .. }
+            | Job::WriteMember { target, .. } => Some(target),
+            Job::CopyOut { .. } => None,
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Job::CopyIn { target, rels, .. } => {
+                format!("写入 {}（{} 项）", archive_ops::file_label(target), rels.len())
+            }
+            Job::CopyOut { source, rels, .. } => {
+                format!("从 {} 取出 {} 项", archive_ops::file_label(source), rels.len())
+            }
+            Job::Remove { target, rels } => {
+                format!("删除 {}（{} 项）", archive_ops::file_label(target), rels.len())
+            }
+            Job::Rename { target, from, .. } => {
+                format!("重命名 {from}（{}）", archive_ops::file_label(target))
+            }
+            Job::Mkdir { target, rel } => {
+                format!("新建 {rel}（{}）", archive_ops::file_label(target))
+            }
+            Job::WriteMember { target, rel, .. } => {
+                format!("保存 {rel} 到 {}", archive_ops::file_label(target))
+            }
+        }
+    }
+
+    fn stage(&self) -> String {
+        match self {
+            Job::CopyIn { rels, .. } => format!("写入归档（{} 项）", rels.len()),
+            Job::CopyOut { rels, .. } => format!("从归档取出（{} 项）", rels.len()),
+            Job::Remove { rels, .. } => format!("从归档删除（{} 项）", rels.len()),
+            Job::Rename { from, to, .. } => format!("归档内改名 {from} → {to}"),
+            Job::Mkdir { rel, .. } => format!("归档内新建 {rel}"),
+            Job::WriteMember { rel, .. } => format!("写回成员 {rel}"),
+        }
+    }
+
+    /// 真正干活：读 → 拼 writes / dirs / removes → 交给引擎重写。
+    fn run(&self, progress: &mut dyn FnMut(fc_core::archive::ArchiveProgress) -> bool) -> Result<(), String> {
+        match self {
+            Job::CopyIn { source, target, rels } => {
+                let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut dirs: Vec<String> = Vec::new();
+                let mut remove: Vec<String> = Vec::new();
+                for rel in rels {
+                    let tree = archive_ops::read_any_tree(source, rel)?;
+                    writes.extend(tree.files);
+                    dirs.extend(tree.dirs);
+                    remove.push(rel.clone());
+                }
+                archive_ops::rewrite(target, &writes, &dirs, &remove, progress)
+            }
+            Job::CopyOut { source, root, rels } => {
+                for rel in rels {
+                    let tree = archive_ops::read_tree(source, rel)?;
+                    archive_ops::write_out(root, &tree)?;
+                }
+                Ok(())
+            }
+            Job::Remove { target, rels } => archive_ops::rewrite(target, &[], &[], rels, progress),
+            Job::Rename { target, from, to } => {
+                let tree = archive_ops::read_tree(target, from)?;
+                let moved = archive_ops::remap_tree(&tree, from, to)?;
+                archive_ops::rewrite(
+                    target,
+                    &moved.files,
+                    &moved.dirs,
+                    std::slice::from_ref(from),
+                    progress,
+                )
+            }
+            Job::Mkdir { target, rel } => {
+                archive_ops::rewrite(target, &[], std::slice::from_ref(rel), &[], progress)
+            }
+            Job::WriteMember { target, rel, bytes } => archive_ops::rewrite(
+                target,
+                &[(rel.clone(), bytes.clone())],
+                &[],
+                &[],
+                progress,
+            ),
+        }
+    }
+}
+
+/// 后台线程报上来的进度。
+#[derive(Default)]
+struct JobProgress {
+    stage: String,
+    done: usize,
+    total: usize,
+    name: String,
+}
+
+/// 正在跑的一件归档写作业。
+struct ArchiveRun {
+    cancel: Arc<AtomicBool>,
+    shared: Arc<Mutex<JobProgress>>,
+    outcome: Arc<Mutex<Option<Result<(), String>>>>,
+    target: Option<PathBuf>,
+    label: String,
+    started: std::time::Instant,
+}
+
 /// 新建文件夹 / 重命名共用的输入弹窗。
 #[derive(Clone)]
 struct Prompt {
@@ -400,6 +550,13 @@ struct Fcmp {
     /// 图片视图当前怎么看，以及算好的热力图。
     image_mode: ImageMode,
     heat: Option<HeatState>,
+    /// 正在跑的归档写作业，以及等着跑的（多选批量时一件一件来，各自记一条撤销）。
+    archive_run: Option<ArchiveRun>,
+    archive_queue: Vec<Job>,
+    archive_queue_label: String,
+    archive_queue_preselect: Option<String>,
+    /// 「移动到归档」成功后要删掉的来源（目录侧，删了进撤销栈）。
+    archive_after_delete: Vec<(PathBuf, Vec<String>)>,
 }
 
 impl Focusable for Fcmp {
@@ -470,6 +627,11 @@ impl Fcmp {
             line_menu: None,
             image_mode: ImageMode::Side,
             heat: None,
+            archive_run: None,
+            archive_queue: Vec::new(),
+            archive_queue_label: String::new(),
+            archive_queue_preselect: None,
+            archive_after_delete: Vec::new(),
         };
         // 会话列表和上次的路径一起读进来。
         app.saved = store::load();
@@ -871,68 +1033,76 @@ impl Fcmp {
             .border_b_1()
             .border_color(rgb(BORDER))
             .bg(rgb(BG));
-        // 归档里只能读：写操作一律不出现。
+        // 归档（zip / rar / 7z）也能写：写操作照常出现，进度就在条上。
         let archive = self.archive_mode();
-        if !archive {
-            if in_left && toward_right {
-                bar = bar
-                    .child(button("复制 →", Action::CopyToRight))
-                    .child(button("移动 →", Action::MoveToRight));
-            } else if in_right && !toward_right {
-                bar = bar
-                    .child(button("← 复制", Action::CopyToLeft))
-                    .child(button("← 移动", Action::MoveToLeft));
-            }
+        if in_left && toward_right {
             bar = bar
-                .child(button("删除", Action::Delete))
-                .child(button("预览", Action::Preview))
-                .child(
-                    div()
-                        .id("op-new-folder")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .text_xs()
-                        .text_color(rgb(FG))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                        .child("新建")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| this.open_new_folder(cx)),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("op-rename")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .text_xs()
-                        .text_color(rgb(if self.selected.is_some() { FG } else { 0x4a505a }))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                        .child("重命名")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| this.open_rename(cx)),
-                        ),
-                )
-                .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(BORDER)))
-                .child(undo)
-                .child(redo);
-        } else {
+                .child(button("复制 →", Action::CopyToRight))
+                .child(button("移动 →", Action::MoveToRight));
+        } else if in_right && !toward_right {
+            bar = bar
+                .child(button("← 复制", Action::CopyToLeft))
+                .child(button("← 移动", Action::MoveToLeft));
+        }
+        bar = bar
+            .child(button("删除", Action::Delete))
+            .child(button("预览", Action::Preview))
+            .child(
+                div()
+                    .id("op-new-folder")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(rgb(FG))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child("新建")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| this.open_new_folder(cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("op-rename")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(rgb(if self.selected.is_some() { FG } else { 0x4a505a }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child("重命名")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| this.open_rename(cx)),
+                    ),
+            )
+            .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(BORDER)))
+            .child(undo)
+            .child(redo);
+        if archive {
             bar = bar.child(
                 div()
                     .px_1()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(rgb(FIELD))
                     .text_xs()
-                    .text_color(rgb(DIM))
-                    .child("归档只读 · 可展开、看内容，写操作不可用"),
+                    .text_color(rgb(MINOR))
+                    .child(SharedString::from(format!(
+                        "归档可写 · {}",
+                        self.archive_side_label()
+                    ))),
             );
+        }
+        if self.archive_busy() || self.archive_run.is_some() {
+            bar = bar.child(self.archive_progress(cx));
         }
         bar.child(div().flex_1())
             .child(
@@ -1358,6 +1528,15 @@ impl Fcmp {
                                 }
                             }
                         }
+                        // `FCMP_DEBUG_ARCHIVE=copy|move|delete|mkdir:名|rename:名`：脚本化跑一次
+                        // 归档写操作，验收容器重写与撤销（只跑一次，写会重扫）。
+                        if let Ok(spec) = std::env::var("FCMP_DEBUG_ARCHIVE") {
+                            static ARCHIVED: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            if !ARCHIVED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                this.debug_archive(&spec, cx);
+                            }
+                        }
                     }
                     Err(err) => this.status = format!("扫描失败：{err}").into(),
                 }
@@ -1582,8 +1761,6 @@ impl Fcmp {
         };
         let left = side_of(&session.left_label);
         let right = side_of(&session.right_label);
-        let local_left = PathBuf::from(&session.left_label).join(&rel);
-        let local_right = PathBuf::from(&session.right_label).join(&rel);
         let overrides = self.overrides.clone();
         self.status = format!("读取 {rel} …").into();
         self.file = None;
@@ -1597,7 +1774,7 @@ impl Fcmp {
             if overrides.is_empty() {
                 fileview::build_sides(left, right)
             } else {
-                fileview::build_edited(&local_left, &local_right, &overrides)
+                fileview::build_edited_sides(left, right, &overrides)
             }
         });
 
@@ -1673,7 +1850,58 @@ impl Fcmp {
         .detach();
     }
 
-    /// 截图用：按 `left:3` / `right:4` / `3` 直接进入某一行编辑态。
+    /// 截图 / 验收用：按 `copy` / `move` / `delete` / `mkdir:名字` / `rename:名字` 跑一次归档写。
+    fn debug_archive(&mut self, spec: &str, cx: &mut Context<Self>) {
+        let (op, arg) = match spec.split_once(':') {
+            Some((op, arg)) => (op, arg),
+            None => (spec, ""),
+        };
+        debug_event(&format!("debug_archive op={op} arg={arg}"));
+        match op {
+            "copy" | "move" => {
+                let rels = self.batch_rels();
+                if rels.is_empty() {
+                    self.status = "没有选中的行".into();
+                    cx.notify();
+                    return;
+                }
+                let move_it = op == "move";
+                self.transfer(Side::Left, Side::Right, rels, move_it, cx);
+            }
+            "delete" => self.run_op(Action::Delete, cx),
+            "mkdir" => {
+                let parent = self
+                    .selected
+                    .clone()
+                    .filter(|rel| self.rows.iter().any(|row| &row.rel == rel && row.is_dir))
+                    .unwrap_or_default();
+                self.prompt = Some(Prompt {
+                    kind: PromptKind::NewFolder { parent },
+                    text: arg.to_string(),
+                });
+                self.commit_prompt(cx);
+            }
+            "rename" => {
+                let Some(rel) = self.selected.clone() else {
+                    return;
+                };
+                let Some(side) = self.write_side(&rel) else {
+                    return;
+                };
+                self.prompt = Some(Prompt {
+                    kind: PromptKind::Rename { rel, side },
+                    text: arg.to_string(),
+                });
+                self.commit_prompt(cx);
+            }
+            other => {
+                self.status = format!("未知的 FCMP_DEBUG_ARCHIVE：{other}").into();
+                cx.notify();
+            }
+        }
+    }
+
+    /// 截图 / 验收用：按 `left:3` / `right:4` / `3` 直接进入某一行编辑态。
     fn debug_start_edit(&mut self, spec: &str, cx: &mut Context<Self>) {
         let (side, rest) = match spec.split_once(':') {
             Some(("right", rest)) => (Side::Right, rest),
@@ -1735,11 +1963,6 @@ impl Fcmp {
 
     /// 进入某一行的就地编辑。
     fn start_line_edit(&mut self, diff_ix: usize, side: Side, cx: &mut Context<Self>) {
-        if self.archive_mode() {
-            self.status = "归档是只读的，改不了里面的成员".into();
-            cx.notify();
-            return;
-        }
         let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
             self.status = "只有文本视图可以编辑".into();
             cx.notify();
@@ -1819,62 +2042,109 @@ impl Fcmp {
 
     /// 改动只在内存里：把改动套进去重新对齐一遍，界面立刻反应。
     fn refresh_edited(&mut self, cx: &mut Context<Self>) {
-        let (Some(session), Some(rel)) = (self.session.as_ref(), self.selected.clone()) else {
+        let Some(rel) = self.selected.clone() else {
             return;
         };
-        let left = PathBuf::from(&session.left_label).join(&rel);
-        let right = PathBuf::from(&session.right_label).join(&rel);
         let overrides = self.overrides.clone();
-        let view = fileview::build_edited(&left, &right, &overrides);
+        let (left, right) = self.side_inputs(&rel);
+        let view = match (left, right) {
+            (Some(left), Some(right)) => fileview::build_edited_sides(left, right, &overrides),
+            _ => return,
+        };
         self.status = view.summary().into();
         self.file = Some(view);
         self.open_gaps.clear();
         cx.notify();
     }
 
-    /// Ctrl+S：把两侧的改动按行号写回各自文件（写前备份）。
+    /// 当前选中文件在两侧的读法：归档里当成员读，目录里当磁盘文件读。
+    fn side_inputs(&self, rel: &str) -> (Option<fileview::SideInput>, Option<fileview::SideInput>) {
+        let Some(session) = self.session.as_ref() else {
+            return (None, None);
+        };
+        let one = |label: &str| -> fileview::SideInput {
+            let root = PathBuf::from(label);
+            if root.is_file() {
+                fileview::SideInput::Member {
+                    archive: root,
+                    rel: rel.to_string(),
+                }
+            } else {
+                fileview::SideInput::Local(root.join(rel))
+            }
+        };
+        (
+            Some(one(&session.left_label)),
+            Some(one(&session.right_label)),
+        )
+    }
+
+    /// Ctrl+S：把两侧的改动按行号写回各自文件（目录直接写，归档成员整份换）。
     fn save_edits(&mut self, cx: &mut Context<Self>) {
         if self.overrides.is_empty() {
             self.status = "没有要保存的修改".into();
             cx.notify();
             return;
         }
-        if self.archive_mode() {
-            self.status = "归档只读，不能写回；请先解出来再改".into();
-            cx.notify();
-            return;
-        }
         let (Some(session), Some(rel)) = (self.session.as_ref(), self.selected.clone()) else {
             return;
         };
-        let left = PathBuf::from(&session.left_label).join(&rel);
-        let right = PathBuf::from(&session.right_label).join(&rel);
+        let left = PathBuf::from(&session.left_label);
+        let right = PathBuf::from(&session.right_label);
         let backup = std::env::temp_dir().join("fcmp-undo");
         let mut saved = Vec::new();
         let mut failed = Vec::new();
-        for (side, path) in [(Side::Left, &left), (Side::Right, &right)] {
+        let mut jobs = Vec::new();
+        for (side, base) in [(Side::Left, &left), (Side::Right, &right)] {
             let changes = self.overrides.of(side).clone();
             if changes.is_empty() {
                 continue;
             }
-            match edit::save(path, &changes, &backup) {
-                Ok(count) if count > 0 => {
-                    saved.push(format!("{} {} 行", if side == Side::Left { "左" } else { "右" }, count))
+            let name = if side == Side::Left { "左" } else { "右" };
+            if archive_ops::is_archive(base) {
+                // 归档成员：读出原字节 → 套改动 → 整份写回成员。
+                match archive_ops::read_any_entry(base, &rel)
+                    .and_then(|bytes| edit::patched_bytes(&bytes, &changes))
+                {
+                    Ok((_, 0)) => {}
+                    Ok((bytes, count)) => {
+                        saved.push(format!("{name} {count} 行"));
+                        jobs.push(Job::WriteMember {
+                            target: base.clone(),
+                            rel: rel.clone(),
+                            bytes,
+                        });
+                    }
+                    Err(err) => failed.push(format!("{name}：{err}")),
                 }
-                Ok(_) => {}
-                Err(err) => failed.push(err),
+            } else {
+                match edit::save(&base.join(&rel), &changes, &backup) {
+                    Ok(count) if count > 0 => saved.push(format!("{name} {count} 行")),
+                    Ok(_) => {}
+                    Err(err) => failed.push(err),
+                }
             }
         }
         self.overrides.clear();
         self.line_edit = None;
+        if !failed.is_empty() {
+            self.status = format!("保存失败：{}", failed.join("；")).into();
+            cx.notify();
+            return;
+        }
+        if !jobs.is_empty() {
+            self.start_jobs(
+                jobs,
+                format!("保存到归档（{}）", saved.join("，")),
+                Some(rel),
+                cx,
+            );
+            return;
+        }
         if let Some(index) = self.cursor_index() {
             self.open_diff(index, cx);
         }
-        self.status = if failed.is_empty() {
-            format!("已保存：{} · 原文备份在 %TEMP%\\fcmp-undo", saved.join("，")).into()
-        } else {
-            format!("保存失败：{}", failed.join("；")).into()
-        };
+        self.status = format!("已保存：{} · 原文备份在 %TEMP%\\fcmp-undo", saved.join("，")).into();
         cx.notify();
     }
 
@@ -1892,11 +2162,374 @@ impl Fcmp {
         cx.notify();
     }
 
-    /// 任意一侧是归档（zip / rar / 7z）时，写操作与「整份复制」都不适用。
+    /// 任意一侧是归档（zip / rar / 7z）时，写操作走容器重写。
     fn archive_mode(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| Path::new(&s.left_label).is_file() || Path::new(&s.right_label).is_file())
+        self.side_is_archive(Side::Left) || self.side_is_archive(Side::Right)
+    }
+
+    /// 归档侧的名字，操作条上的小徽标用（例如 `left.zip zip + right.rar rar`）。
+    fn archive_side_label(&self) -> String {
+        let Some(session) = self.session.as_ref() else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        for label in [&session.left_label, &session.right_label] {
+            let path = Path::new(label);
+            if path.is_file() {
+                parts.push(format!(
+                    "{} {}",
+                    archive_ops::file_label(path),
+                    archive_ops::format_label(path)
+                ));
+            }
+        }
+        parts.join(" + ")
+    }
+
+    /// 某一侧是不是归档容器。
+    fn side_is_archive(&self, side: Side) -> bool {
+        self.base(side).is_some_and(|base| archive_ops::is_archive(&base))
+    }
+
+    /// 这一侧有没有这个成员 / 文件（归档看成员表，目录看磁盘）。
+    fn side_has(&self, base: &Path, rel: &str) -> bool {
+        if archive_ops::is_archive(base) {
+            archive_ops::tree_exists(base, rel).unwrap_or(false)
+        } else {
+            base.join(rel).exists()
+        }
+    }
+
+    /// 有归档写作业在跑或等着跑。
+    fn archive_busy(&self) -> bool {
+        self.archive_run.is_some() || !self.archive_queue.is_empty()
+    }
+
+    /// 排一串归档写作业：一件一件跑，每件各记一条撤销。
+    fn start_jobs(
+        &mut self,
+        jobs: Vec<Job>,
+        label: String,
+        preselect: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if jobs.is_empty() {
+            return;
+        }
+        if self.archive_busy() {
+            self.status = "上一件归档写入还没结束，稍等".into();
+            cx.notify();
+            return;
+        }
+        self.archive_queue = jobs;
+        self.archive_queue_label = label;
+        self.archive_queue_preselect = preselect;
+        self.next_job(cx);
+        // 验收用：`FCMP_DEBUG_ARCHIVE_CANCEL=800` 启动后 800ms 自动按「取消」。
+        if let Some(ms) = std::env::var("FCMP_DEBUG_ARCHIVE_CANCEL")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(ms))
+                    .await;
+                let _ = this.update(cx, |this, cx| this.cancel_archive(cx));
+            })
+            .detach();
+        }
+    }
+
+    /// 取下一件作业，起后台线程去写；写完由轮询收尾。
+    fn next_job(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.archive_queue.first() else {
+            return;
+        };
+        let target = job.target().map(Path::to_path_buf);
+        let label = job.label();
+        let stage = job.stage();
+        // 先把容器整份备份进撤销栈；备份不了就不写。
+        if let Some(target) = target.as_ref() {
+            if let Err(err) = self.ops.note_archive_write(target, label.clone()) {
+                self.archive_queue.clear();
+                self.status = format!("无法备份归档，未写入：{err}").into();
+                cx.notify();
+                return;
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Mutex::new(JobProgress {
+            stage,
+            ..JobProgress::default()
+        }));
+        let outcome: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        self.archive_run = Some(ArchiveRun {
+            cancel: cancel.clone(),
+            shared: shared.clone(),
+            outcome: outcome.clone(),
+            target,
+            label: label.clone(),
+            started: std::time::Instant::now(),
+        });
+        self.status = format!("{label}：准备写入…").into();
+        cx.notify();
+
+        // 从队列里摘下来交给线程（`archive_queue` 剩下的接着排）。
+        let next = self.archive_queue.remove(0);
+        let thread_shared = shared.clone();
+        let thread_outcome = outcome.clone();
+        std::thread::spawn(move || {
+            let flag = cancel.clone();
+            // 验收用：`FCMP_DEBUG_ARCHIVE_SLOW=40` 让每步慢 40ms，好截到进度条。
+            let slow = std::env::var("FCMP_DEBUG_ARCHIVE_SLOW")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            let mut tick = |progress: fc_core::archive::ArchiveProgress| -> bool {
+                if slow > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(slow));
+                }
+                if let Ok(mut slot) = thread_shared.lock() {
+                    slot.done = progress.done;
+                    slot.total = progress.total;
+                    slot.name = progress.name.clone();
+                }
+                !flag.load(Ordering::SeqCst)
+            };
+            let result = next.run(&mut tick);
+            if let Ok(mut slot) = thread_shared.lock() {
+                slot.stage = if result.is_ok() { "完成" } else { "失败" }.to_string();
+            }
+            if let Ok(mut slot) = thread_outcome.lock() {
+                *slot = Some(result);
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                let stop = this.update(cx, |this, cx| this.poll_archive_run(cx)).unwrap_or(true);
+                if stop {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 每 120ms 抬一次进度；跑完就收尾（补重做备份 / 撤掉失败那条 / 接着下一件）。
+    fn poll_archive_run(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(run) = self.archive_run.as_ref() else {
+            return true;
+        };
+        let finished = run
+            .outcome
+            .lock()
+            .map(|slot| slot.is_some())
+            .unwrap_or(true);
+        if !finished {
+            let (stage, done, total, name) = {
+                let Ok(slot) = run.shared.lock() else {
+                    return false;
+                };
+                (slot.stage.clone(), slot.done, slot.total, slot.name.clone())
+            };
+            let percent = if total > 0 { done * 100 / total } else { 0 };
+            self.status = if total > 0 {
+                format!("{stage}：{done}/{total}（{percent}%） {name}").into()
+            } else if name.is_empty() {
+                stage.into()
+            } else {
+                format!("{stage}：{name}").into()
+            };
+            cx.notify();
+            return false;
+        }
+        let run = self.archive_run.take().expect("run 刚检查过");
+        let outcome = run
+            .outcome
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .unwrap_or(Ok(()));
+        match outcome {
+            Ok(()) => {
+                if let Some(target) = run.target.as_ref() {
+                    self.ops.complete_archive_write(target);
+                }
+            }
+            Err(err) => {
+                if run.target.is_some() {
+                    self.ops.forget_last();
+                }
+                self.archive_queue.clear();
+                self.status = format!("{}失败：{err}", run.label).into();
+                self.preselect = self.selected.clone();
+                self.start_scan(cx);
+                return true;
+            }
+        }
+        if self.archive_queue.is_empty() {
+            // 「移动到归档」：归档写成功了，才去删来源目录里的那几项。
+            if !self.archive_after_delete.is_empty() {
+                let pending = std::mem::take(&mut self.archive_after_delete);
+                for (base, rels) in pending {
+                    for rel in rels {
+                        let _ = self.ops.delete(&base, &rel);
+                    }
+                }
+            }
+            let label = std::mem::take(&mut self.archive_queue_label);
+            let keep = self.archive_queue_preselect.take();
+            self.preselect = keep.or_else(|| self.selected.clone());
+            self.status = format!("{label}：完成（Ctrl+Z 整份退回）").into();
+            self.start_scan(cx);
+        } else {
+            self.next_job(cx);
+        }
+        true
+    }
+
+    /// 「取消」：当前这件立刻停（引擎会把临时容器丢掉，原归档不动），后面排队的一并撤掉。
+    fn cancel_archive(&mut self, cx: &mut Context<Self>) {
+        if let Some(run) = self.archive_run.as_ref() {
+            run.cancel.store(true, Ordering::SeqCst);
+        }
+        self.archive_queue.clear();
+        self.status = "正在取消归档写入…（原归档不会改动）".into();
+        cx.notify();
+    }
+
+    /// 操作条上的进度条与「取消」。
+    fn archive_progress(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(run) = self.archive_run.as_ref() else {
+            return div().into_any_element();
+        };
+        let (stage, done, total) = run
+            .shared
+            .lock()
+            .map(|slot| (slot.stage.clone(), slot.done, slot.total))
+            .unwrap_or_default();
+        let ratio = if total > 0 {
+            (done as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let percent = (ratio * 100.0).round() as usize;
+        let elapsed = run.started.elapsed().as_secs_f32();
+        div()
+            .id("archive-progress")
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(FIELD))
+            .child(
+                div()
+                    .w(px(120.0))
+                    .h(px(6.0))
+                    .rounded_full()
+                    .bg(rgb(FIELD_ACTIVE))
+                    .child(div().w(px(120.0 * ratio)).h(px(6.0)).rounded_full().bg(rgb(ACCENT))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(FG))
+                    .child(SharedString::from(format!("{stage} {done}/{total} {percent}% · {elapsed:.1}s"))),
+            )
+            .child(
+                div()
+                    .id("archive-cancel")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(rgb(0xe0a55c))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child("取消")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| this.cancel_archive(cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 复制 / 移动一批行：归档侧变成作业，磁盘侧当场做。
+    /// 返回（要排的作业，失败说明）。
+    fn transfer_plan(
+        &mut self,
+        from: Side,
+        to: Side,
+        rels: &[String],
+        move_it: bool,
+    ) -> (Vec<Job>, Vec<String>) {
+        let (Some(from_base), Some(to_base)) = (self.base(from), self.base(to)) else {
+            return (Vec::new(), vec!["还没有扫描结果".to_string()]);
+        };
+        let mut jobs = Vec::new();
+        let mut errors = Vec::new();
+        let from_archive = archive_ops::is_archive(&from_base);
+        let to_archive = archive_ops::is_archive(&to_base);
+        // 两边都是真实目录：还用原来的复制 / 移动（各记一条撤销）。
+        if !from_archive && !to_archive {
+            for rel in rels {
+                let outcome = if move_it {
+                    self.ops.move_entry(&from_base, &to_base, rel)
+                } else {
+                    self.ops.copy(&from_base, &to_base, rel, "复制")
+                };
+                if let Err(err) = outcome {
+                    errors.push(format!("{rel}：{err}"));
+                }
+            }
+            return (jobs, errors);
+        }
+        // 只搬真正存在的那几项。
+        let real: Vec<String> = rels
+            .iter()
+            .filter(|rel| self.side_has(&from_base, rel))
+            .cloned()
+            .collect();
+        if real.is_empty() {
+            return (jobs, vec!["这些行在来源侧都不存在".to_string()]);
+        }
+        if to_archive {
+            jobs.push(Job::CopyIn {
+                source: from_base.clone(),
+                target: to_base.clone(),
+                rels: real.clone(),
+            });
+        } else {
+            jobs.push(Job::CopyOut {
+                source: from_base.clone(),
+                root: to_base.clone(),
+                rels: real.clone(),
+            });
+        }
+        if move_it {
+            if from_archive {
+                jobs.push(Job::Remove {
+                    target: from_base.clone(),
+                    rels: real.clone(),
+                });
+            } else {
+                // 目录这边删要进撤销栈；等归档写成功了再删，免得写失败还把源删了。
+                self.archive_after_delete
+                    .push((from_base.clone(), real.clone()));
+            }
+        }
+        (jobs, errors)
     }
 
     /// 当前要显示的行：分段视图下是「差异行 + 折叠段」，只看某类时就是纯行下标。
@@ -2550,6 +3183,46 @@ impl Fcmp {
             return;
         };
         let label = if to_right { "复制到右侧" } else { "复制到左侧" };
+        let to_archive = archive_ops::is_archive(&to);
+        if to_archive || archive_ops::is_archive(&from) {
+            match archive_ops::read_any_entry(&from, &rel) {
+                Ok(bytes) => {
+                    if to_archive {
+                        self.start_jobs(
+                            vec![Job::WriteMember {
+                                target: to,
+                                rel: rel.clone(),
+                                bytes,
+                            }],
+                            label.to_string(),
+                            Some(rel),
+                            cx,
+                        );
+                    } else {
+                        let path = to.join(&rel);
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        match std::fs::write(&path, bytes) {
+                            Ok(()) => {
+                                self.status = format!("{label}：{}", path.display()).into();
+                                self.preselect = Some(rel);
+                                self.start_scan(cx);
+                            }
+                            Err(err) => {
+                                self.status = format!("复制失败：{err}").into();
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.status = format!("复制失败：{err}").into();
+                    cx.notify();
+                }
+            }
+            return;
+        }
         match self.ops.copy(&from, &to, &rel, label) {
             Ok(message) => {
                 self.status = message.into();
@@ -2740,25 +3413,24 @@ impl Fcmp {
                     .text_color(rgb(0xe0b050))
                     .child(SharedString::from(format!("未保存 {count} 行"))),
             );
-            if !self.archive_mode() {
-                bar = bar.child(
-                    div()
-                        .id("save-edits")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(rgb(ACCENT))
-                        .text_xs()
-                        .text_color(rgb(FG))
-                        .cursor_pointer()
-                        .hover(|style| style.opacity(0.85))
-                        .child("保存 Ctrl+S")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| this.save_edits(cx)),
-                        ),
-                );
-            }
+            // 归档成员也能 Ctrl+S：整份换成员。
+            bar = bar.child(
+                div()
+                    .id("save-edits")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(rgb(ACCENT))
+                    .text_xs()
+                    .text_color(rgb(FG))
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.85))
+                    .child("保存 Ctrl+S")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| this.save_edits(cx)),
+                    ),
+            );
             bar = bar.child(
                 div()
                     .id("discard-edits")
@@ -2790,7 +3462,8 @@ impl Fcmp {
                 Some(Side::Left) => true,
                 None => in_left,
             };
-            let copyable = !matches!(self.file, Some(FileView::Note(_))) && !self.archive_mode();
+            // 归档成员也能整份复制：写到容器里的同名成员。
+            let copyable = !matches!(self.file, Some(FileView::Note(_)));
             if copyable && in_left && toward_right {
                 bar = bar.child(
                     div()
@@ -2947,7 +3620,7 @@ impl Fcmp {
             Side::Left => Side::Right,
             Side::Right => Side::Left,
         };
-        let has = |side: Side| self.base(side).is_some_and(|base| base.join(rel).exists());
+        let has = |side: Side| self.base(side).is_some_and(|base| self.side_has(&base, rel));
         if has(preferred) {
             Some(preferred)
         } else if has(other) {
@@ -2959,11 +3632,6 @@ impl Fcmp {
 
     /// Ctrl+Shift+N / 操作条「新建」：在选中目录（或它的父目录）下建一个文件夹。
     fn open_new_folder(&mut self, cx: &mut Context<Self>) {
-        if self.archive_mode() {
-            self.status = "归档只读：新建文件夹请先在资源管理器里解开归档".into();
-            cx.notify();
-            return;
-        }
         let parent = match self.selected.clone() {
             Some(rel) => {
                 let is_dir = self.rows.iter().any(|row| row.rel == rel && row.is_dir);
@@ -2991,11 +3659,6 @@ impl Fcmp {
             cx.notify();
             return;
         };
-        if self.archive_mode() {
-            self.status = "归档只读：归档内成员不能改名".into();
-            cx.notify();
-            return;
-        }
         let Some(side) = self.write_side(&rel) else {
             self.status = "还没有比较目录".into();
             cx.notify();
@@ -3015,21 +3678,17 @@ impl Fcmp {
         cx.notify();
     }
 
-    /// 回收站删除：不进撤销栈，资源管理器里可以还原。
+    /// 回收站删除：不进撤销栈，资源管理器里可以还原；归档成员没有回收站，直接删（可撤销）。
     fn recycle_rows(&mut self, rels: &[String], cx: &mut Context<Self>) {
-        if self.archive_mode() {
-            self.status = "归档只读：归档内成员不能删除".into();
-            cx.notify();
-            return;
-        }
         let mut done = 0usize;
         let mut errors = Vec::new();
+        let mut jobs = Vec::new();
         for rel in rels {
             let mut targets = Vec::new();
-            if self.base(Side::Left).is_some_and(|base| base.join(rel).exists()) {
+            if self.base(Side::Left).is_some_and(|base| self.side_has(&base, rel)) {
                 targets.push(Side::Left);
             }
-            if self.base(Side::Right).is_some_and(|base| base.join(rel).exists()) {
+            if self.base(Side::Right).is_some_and(|base| self.side_has(&base, rel)) {
                 targets.push(Side::Right);
             }
             if targets.is_empty() {
@@ -3038,11 +3697,24 @@ impl Fcmp {
             }
             for side in targets {
                 let Some(base) = self.base(side) else { continue };
+                if archive_ops::is_archive(&base) {
+                    jobs.push(Job::Remove {
+                        target: base,
+                        rels: vec![rel.clone()],
+                    });
+                    continue;
+                }
                 match self.ops.recycle(&base, rel) {
                     Ok(_) => done += 1,
                     Err(err) => errors.push(format!("{rel}：{err}")),
                 }
             }
+        }
+        if !jobs.is_empty() {
+            // 归档成员删掉后没有回收站，但能 Ctrl+Z。
+            let keep = rels.first().cloned();
+            self.start_jobs(jobs, format!("删除归档内 {} 项", rels.len()), keep, cx);
+            return;
         }
         if errors.is_empty() {
             self.status = format!("已把 {done} 项移入回收站").into();
@@ -3054,7 +3726,7 @@ impl Fcmp {
         self.start_scan(cx);
     }
 
-    /// 输入弹窗回车：真的去建目录或改名。
+    /// 输入弹窗回车：真的去建目录或改名；归档侧变成作业。
     fn commit_prompt(&mut self, cx: &mut Context<Self>) {
         let Some(prompt) = self.prompt.take() else {
             return;
@@ -3074,6 +3746,28 @@ impl Fcmp {
                     .or_else(|| self.base(Side::Left))
                     .or_else(|| self.base(Side::Right));
                 match base {
+                    Some(base) if archive_ops::is_archive(&base) => {
+                        archive_ops::child_rel(&parent, &text).and_then(|new_rel| {
+                            if !parent.is_empty()
+                                && !archive_ops::tree_is_dir(&base, &parent).unwrap_or(false)
+                            {
+                                return Err(format!("{parent} 不是目录"));
+                            }
+                            if archive_ops::tree_exists(&base, &new_rel)? {
+                                return Err(format!("{new_rel} 已经存在"));
+                            }
+                            self.start_jobs(
+                                vec![Job::Mkdir {
+                                    target: base.clone(),
+                                    rel: new_rel.clone(),
+                                }],
+                                "新建文件夹".to_string(),
+                                Some(new_rel.clone()),
+                                cx,
+                            );
+                            Ok((format!("正在新建 {new_rel} …"), Some(new_rel)))
+                        })
+                    }
                     Some(base) => self
                         .ops
                         .create_dir(&base, &parent, &text)
@@ -3092,6 +3786,23 @@ impl Fcmp {
                 .base(side)
                 .ok_or_else(|| "还没有比较目录".to_string())
                 .and_then(|base| {
+                    if archive_ops::is_archive(&base) {
+                        let new_rel = archive_ops::renamed_rel(&rel, &text)?;
+                        if archive_ops::tree_exists(&base, &new_rel)? {
+                            return Err(format!("{new_rel} 已经存在"));
+                        }
+                        self.start_jobs(
+                            vec![Job::Rename {
+                                target: base.clone(),
+                                from: rel.clone(),
+                                to: new_rel.clone(),
+                            }],
+                            "重命名".to_string(),
+                            Some(new_rel.clone()),
+                            cx,
+                        );
+                        return Ok((format!("正在重命名 {rel} → {new_rel} …"), Some(new_rel)));
+                    }
                     self.ops.rename(&base, &rel, &text).map(|message| {
                         let parent = parent_of_dir(&rel);
                         let renamed = match parent {
@@ -3105,8 +3816,10 @@ impl Fcmp {
         match outcome {
             Ok((message, rel)) => {
                 self.status = message.into();
-                self.preselect = rel;
-                self.start_scan(cx);
+                if self.archive_run.is_none() && self.archive_queue.is_empty() {
+                    self.preselect = rel;
+                    self.start_scan(cx);
+                }
             }
             Err(err) => {
                 self.status = format!("操作失败：{err}").into();
@@ -3239,7 +3952,7 @@ impl Fcmp {
         }
     }
 
-    /// 多选时的批量复制 / 移动 / 删除：逐条做，最后统一报「成功几项、哪几项失败」。
+    /// 多选时的批量复制 / 移动 / 删除：归档侧合成一件作业（一次重写），磁盘侧逐条做。
     fn run_batch(&mut self, action: Action, rels: &[String], cx: &mut Context<Self>) {
         let Some(left_base) = self.base(Side::Left) else {
             return;
@@ -3247,49 +3960,106 @@ impl Fcmp {
         let Some(right_base) = self.base(Side::Right) else {
             return;
         };
-        let mut done = 0usize;
+        let keep = rels.first().cloned();
+        let name = match action {
+            Action::CopyToRight | Action::CopyToLeft => "复制",
+            Action::MoveToRight | Action::MoveToLeft => "移动",
+            _ => "删除",
+        };
+        let mut jobs: Vec<Job> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
-        for rel in rels {
-            let outcome: Result<String, String> = match action {
-                Action::CopyToRight => self.ops.copy(&left_base, &right_base, rel, "复制"),
-                Action::CopyToLeft => self.ops.copy(&right_base, &left_base, rel, "复制"),
-                Action::MoveToRight => self.ops.move_entry(&left_base, &right_base, rel),
-                Action::MoveToLeft => self.ops.move_entry(&right_base, &left_base, rel),
-                Action::Delete => {
-                    let mut messages = Vec::new();
-                    if left_base.join(rel).exists() {
-                        messages.push(self.ops.delete(&left_base, rel));
+        let mut done = 0usize;
+        match action {
+            Action::CopyToRight | Action::CopyToLeft | Action::MoveToRight | Action::MoveToLeft => {
+                let (from, to) = if matches!(action, Action::CopyToRight | Action::MoveToRight) {
+                    (Side::Left, Side::Right)
+                } else {
+                    (Side::Right, Side::Left)
+                };
+                let move_it = matches!(action, Action::MoveToRight | Action::MoveToLeft);
+                let (mut planned, mut plan_errors) = self.transfer_plan(from, to, rels, move_it);
+                jobs.append(&mut planned);
+                errors.append(&mut plan_errors);
+                if jobs.is_empty() && errors.is_empty() {
+                    done = rels.len();
+                }
+            }
+            Action::Delete => {
+                for (base, _side) in [(left_base, Side::Left), (right_base, Side::Right)] {
+                    let archive = archive_ops::is_archive(&base);
+                    let mut hits = Vec::new();
+                    for rel in rels {
+                        if self.side_has(&base, rel) {
+                            hits.push(rel.clone());
+                        }
                     }
-                    if right_base.join(rel).exists() {
-                        messages.push(self.ops.delete(&right_base, rel));
+                    if hits.is_empty() {
+                        continue;
                     }
-                    if messages.is_empty() {
-                        Err("两侧都不存在".to_string())
+                    if archive {
+                        jobs.push(Job::Remove {
+                            target: base,
+                            rels: hits,
+                        });
                     } else {
-                        let failed: Vec<String> =
-                            messages.iter().filter_map(|one| one.as_ref().err().cloned()).collect();
-                        if failed.is_empty() {
-                            Ok(String::new())
-                        } else {
-                            Err(failed.join("；"))
+                        for rel in hits {
+                            match self.ops.delete(&base, &rel) {
+                                Ok(_) => done += 1,
+                                Err(err) => errors.push(format!("{rel}：{err}")),
+                            }
                         }
                     }
                 }
-                Action::Preview => Ok(String::new()),
-            };
-            match outcome {
-                Ok(_) => done += 1,
-                Err(err) => errors.push(format!("{rel}：{err}")),
             }
+            Action::Preview => {}
         }
         self.multi.clear();
         self.multi_anchor = None;
+        if !jobs.is_empty() {
+            self.start_jobs(
+                jobs,
+                format!("批量{name} {} 项", rels.len()),
+                keep,
+                cx,
+            );
+            return;
+        }
+        self.preselect = keep;
         self.status = if errors.is_empty() {
-            format!("批量完成 {done} 项（Ctrl+Z 逐条撤销）").into()
+            format!("批量{name}完成 {done} 项（Ctrl+Z 逐条撤销）").into()
         } else {
-            format!("批量完成 {done} 项，失败 {} 项：{}", errors.len(), errors.join("；")).into()
+            format!("批量{name}完成 {done} 项，失败 {} 项：{}", errors.len(), errors.join("；")).into()
         };
         self.start_scan(cx);
+    }
+
+    /// 复制 / 移动一行的统一入口：归档侧排作业，纯目录走老路。
+    fn transfer(
+        &mut self,
+        from: Side,
+        to: Side,
+        rels: Vec<String>,
+        move_it: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let keep = rels.first().cloned().or_else(|| self.selected.clone());
+        let name = if move_it { "移动" } else { "复制" };
+        let (mut jobs, errors) = self.transfer_plan(from, to, &rels, move_it);
+        if !errors.is_empty() {
+            self.status = format!("{name}失败：{}", errors.join("；")).into();
+            cx.notify();
+            return;
+        }
+        if jobs.is_empty() {
+            self.preselect = keep;
+            self.status = format!("{name}完成 {} 项（Ctrl+Z 逐条撤销）", rels.len()).into();
+            self.start_scan(cx);
+            return;
+        }
+        self.multi.clear();
+        self.multi_anchor = None;
+        let label = format!("{name}到归档");
+        self.start_jobs(std::mem::take(&mut jobs), label, keep, cx);
     }
 
     fn run_op(&mut self, action: Action, cx: &mut Context<Self>) {
@@ -3323,29 +4093,49 @@ impl Fcmp {
             .unwrap_or_default();
 
         let outcome: Result<String, String> = match action {
-            Action::CopyToRight => self.ops.copy(&left_base, &right_base, &rel, "复制"),
-            Action::CopyToLeft => self.ops.copy(&right_base, &left_base, &rel, "复制"),
-            Action::MoveToRight => self.ops.move_entry(&left_base, &right_base, &rel),
-            Action::MoveToLeft => self.ops.move_entry(&right_base, &left_base, &rel),
+            Action::CopyToRight => {
+                return self.transfer(Side::Left, Side::Right, vec![rel], false, cx);
+            }
+            Action::CopyToLeft => {
+                return self.transfer(Side::Right, Side::Left, vec![rel], false, cx);
+            }
+            Action::MoveToRight => {
+                return self.transfer(Side::Left, Side::Right, vec![rel], true, cx);
+            }
+            Action::MoveToLeft => {
+                return self.transfer(Side::Right, Side::Left, vec![rel], true, cx);
+            }
             Action::Delete => {
-                // 两侧都有就两边都删，各留一条撤销记录。
+                // 两侧都有就两边都删：归档那边进作业，目录那边直接进撤销栈。
+                let mut jobs = Vec::new();
                 let mut messages = Vec::new();
-                if left_base.join(&rel).exists() {
-                    messages.push(self.ops.delete(&left_base, &rel));
+                for (base, side) in [(left_base.clone(), Side::Left), (right_base.clone(), Side::Right)] {
+                    if !self.side_has(&base, &rel) {
+                        continue;
+                    }
+                    if archive_ops::is_archive(&base) {
+                        jobs.push(Job::Remove {
+                            target: base,
+                            rels: vec![rel.clone()],
+                        });
+                    } else {
+                        let _ = side;
+                        messages.push(self.ops.delete(&base, &rel));
+                    }
                 }
-                if right_base.join(&rel).exists() {
-                    messages.push(self.ops.delete(&right_base, &rel));
-                }
-                if messages.is_empty() {
+                let errors: Vec<String> =
+                    messages.iter().filter_map(|m| m.as_ref().err().cloned()).collect();
+                if !errors.is_empty() {
+                    Err(errors.join("；"))
+                } else if !jobs.is_empty() {
+                    self.multi.clear();
+                    self.multi_anchor = None;
+                    self.start_jobs(jobs, "删除".to_string(), Some(rel.clone()), cx);
+                    return;
+                } else if messages.is_empty() {
                     Err(format!("{rel} 两侧都不存在"))
                 } else {
-                    let errors: Vec<String> =
-                        messages.iter().filter_map(|m| m.as_ref().err().cloned()).collect();
-                    if errors.is_empty() {
-                        Ok(format!("已删除 {rel}（Ctrl+Z 撤销）"))
-                    } else {
-                        Err(errors.join("；"))
-                    }
+                    Ok(format!("已删除 {rel}（Ctrl+Z 撤销）"))
                 }
             }
             Action::Preview => {
@@ -3745,11 +4535,6 @@ impl Fcmp {
     /// 行数可以不一样（纯新增 / 纯删除也能整段搬过去）。
     fn write_hunk(&mut self, diff_ix: usize, target: Side, cx: &mut Context<Self>) {
         self.line_menu = None;
-        if self.archive_mode() {
-            self.status = "归档是只读的：写不回归档成员".into();
-            cx.notify();
-            return;
-        }
         let Some((start, end)) = self.hunk_of(diff_ix) else {
             self.status = "这一行不是差异，没法整段写回".into();
             cx.notify();
@@ -3808,6 +4593,36 @@ impl Fcmp {
             Side::Left => "左",
             Side::Right => "右",
         };
+        if archive_ops::is_archive(&base) {
+            // 归档成员：读出整份 → 换掉这一段 → 整份写回成员。
+            let spliced = archive_ops::read_any_entry(&base, &rel)
+                .and_then(|bytes| edit::spliced_bytes(&bytes, at, until, &new_lines));
+            match spliced {
+                Ok((_, 0)) => {
+                    self.status = "两侧这一段已经一样，没有写".into();
+                    cx.notify();
+                }
+                Ok((bytes, changed)) => {
+                    self.overrides.clear();
+                    self.line_edit = None;
+                    self.start_jobs(
+                        vec![Job::WriteMember {
+                            target: base,
+                            rel: rel.clone(),
+                            bytes,
+                        }],
+                        format!("写回{label}侧这一段（{changed} 行）"),
+                        Some(rel),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    self.status = format!("写回失败：{err}").into();
+                    cx.notify();
+                }
+            }
+            return;
+        }
         match edit::splice(&path, at, until, &new_lines, &backup) {
             Ok(0) => {
                 self.status = "两侧这一段已经一样，没有写".into();
@@ -3839,8 +4654,9 @@ impl Fcmp {
         let Some(menu) = self.line_menu.clone() else {
             return div().into_any_element();
         };
-        let can_write = self.hunk_of(menu.diff_ix).is_some() && !self.archive_mode();
-        let can_edit = !self.archive_mode();
+        // 归档成员也能整段写回与逐行编辑：写回时整份换成员。
+        let can_write = self.hunk_of(menu.diff_ix).is_some();
+        let can_edit = true;
         let item = |label: &'static str, action: &'static str, enabled: bool| -> AnyElement {
             let mut row = div()
                 .id(SharedString::from(format!("line-menu-{action}")))

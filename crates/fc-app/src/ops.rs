@@ -27,6 +27,13 @@ enum Action {
     Delete { backup: PathBuf, base: PathBuf, rel: String },
     /// 从备份搬回来；反向就是再删一次，备份不清。
     Restore { backup: PathBuf, base: PathBuf, rel: String },
+    /// 整份覆盖一个文件：归档重写用它——容器没法按行回退，只能整份换回旧容器。
+    /// `old` / `new` 是重写前后的两份快照，撤销用 `old`，重做用 `new`。
+    Archive {
+        old: PathBuf,
+        new: PathBuf,
+        to: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,13 +211,57 @@ impl Ops {
         Ok(format!("已把 {rel} 移入回收站（去资源管理器可恢复）"))
     }
 
+    /// 归档写入前的整份备份：容器重写没法按行回退，只能留一份原封不动的旧容器。
+    /// 写成功调用 [`Ops::complete_archive_write`] 补上「写完的样子」当重做点；
+    /// 写失败 / 取消调用 [`Ops::forget_last`] 丢掉这一步。
+    pub fn note_archive_write(&mut self, base: &Path, label: impl Into<String>) -> Result<(), String> {
+        let old = self.snapshot_file(base)?;
+        self.record(Step {
+            label: label.into(),
+            action: Action::Archive {
+                old,
+                new: PathBuf::new(),
+                to: PathBuf::from(base),
+            },
+        });
+        Ok(())
+    }
+
+    /// 归档写完了：把新容器也留一份，`Ctrl+Y` 才有东西可重做。
+    pub fn complete_archive_write(&mut self, base: &Path) {
+        let Some(snapshot) = self.snapshot_file(base).ok() else {
+            return;
+        };
+        if let Some(step) = self.steps.last_mut() {
+            if let Action::Archive { new, to, .. } = &mut step.action {
+                if to.as_path() == base {
+                    *new = snapshot;
+                }
+            }
+        }
+        self.save();
+    }
+
+    /// 归档写失败 / 取消：把刚记下的那一步撤掉，免得撤销栈里留一条没发生的事。
+    pub fn forget_last(&mut self) {
+        self.steps.pop();
+        self.save();
+    }
+
     /// 撤销最近一步；成功时返回一条给状态行的说明。
     pub fn undo(&mut self) -> Result<String, String> {
         let Some(step) = self.steps.pop() else {
             return Err("没有可撤销的操作".to_string());
         };
-        let inverse = self.inverse(&step.action);
-        match self.apply(&inverse) {
+        // 归档重写按整份快照回退，其它动作走「反向动作」。
+        let outcome = match &step.action {
+            Action::Archive { .. } => self.restore(&step.action, false),
+            other => match self.inverse(other) {
+                Ok(inverse) => self.apply(&inverse),
+                Err(err) => Err(err),
+            },
+        };
+        match outcome {
             Ok(()) => {
                 let label = step.label.clone();
                 // 重做栈里放原动作：再执行一次就是「重做」。
@@ -230,7 +281,11 @@ impl Ops {
         let Some(step) = self.redo.pop() else {
             return Err("没有可重做的操作".to_string());
         };
-        match self.apply(&step.action) {
+        let outcome = match &step.action {
+            Action::Archive { .. } => self.restore(&step.action, true),
+            other => self.apply(other),
+        };
+        match outcome {
             Ok(()) => {
                 let label = step.label.clone();
                 // 刚才执行的就是这个动作，撤销栈里记同一份。
@@ -243,6 +298,22 @@ impl Ops {
                 Err(err)
             }
         }
+    }
+
+    /// 归档快照回退：`forward = false` 换回旧容器，`true` 盖回新容器。
+    fn restore(&self, action: &Action, forward: bool) -> Result<(), String> {
+        let Action::Archive { old, new, to } = action else {
+            return Err("不是归档步骤".to_string());
+        };
+        let source = if forward { new } else { old };
+        if source.as_os_str().is_empty() || !source.exists() {
+            return Err(if forward {
+                "这一笔没有重做备份（写入时归档已不在）".to_string()
+            } else {
+                "这一笔的旧容器备份不在了".to_string()
+            });
+        }
+        std::fs::copy(source, to).map(|_| ()).map_err(|err| format!("{}：{err}", to.display()))
     }
 
     /// 执行一个动作；撤销与重做都从这里走。
@@ -303,12 +374,14 @@ impl Ops {
                 }
                 copy_any(backup, &target).map_err(|err| format!("还原失败：{err}"))
             }
+            // 归档重写不走这里：`undo` / `redo` 按整份快照处理。
+            Action::Archive { .. } => Err("归档步骤按快照回退".to_string()),
         }
     }
 
     /// 反向动作：撤销用它，重做时也用它算新的撤销条目。
-    fn inverse(&mut self, action: &Action) -> Action {
-        match action {
+    fn inverse(&mut self, action: &Action) -> Result<Action, String> {
+        Ok(match action {
             Action::Copy { to, rel, .. } => {
                 let backup = self.slot(rel);
                 Action::Delete {
@@ -345,7 +418,24 @@ impl Ops {
                 base: base.clone(),
                 rel: rel.clone(),
             },
+            // 归档步骤不参与「反向动作」：它自带旧 / 新两份快照。
+            Action::Archive { .. } => return Err("归档步骤按快照回退".to_string()),
+        })
+    }
+
+    /// 把整个文件按序号备份进临时目录；归档重写与整份覆盖都用它。
+    fn snapshot_file(&mut self, path: &Path) -> Result<PathBuf, String> {
+        if !path.exists() {
+            return Err(format!("{} 不在了", path.display()));
         }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_string());
+        let target = self.slot(&format!("{name}.bak"));
+        std::fs::copy(path, &target)
+            .map_err(|err| format!("备份 {} 失败：{err}", path.display()))?;
+        Ok(target)
     }
 
     /// 入栈：新动作会清掉重做分支（和编辑器一致）。
@@ -426,6 +516,7 @@ fn valid(step: &Step) -> bool {
         Action::Delete { backup, base, .. } | Action::Restore { backup, base, .. } => {
             base.exists() && backup.exists()
         }
+        Action::Archive { old, to, .. } => old.exists() && to.exists(),
     }
 }
 
@@ -584,5 +675,38 @@ mod tests {
         assert!(again.can_undo());
         again.undo().expect("undo after reload");
         assert_eq!(std::fs::read(base.join("a.txt")).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn archive_rewrite_undoes_and_redoes_as_a_whole_file() {
+        let root = sandbox("archive-undo");
+        let archive = root.join("bundle.zip");
+        std::fs::write(&archive, b"v1-old-container").unwrap();
+
+        let mut ops = Ops::new();
+        ops.note_archive_write(&archive, "保存到 bundle.zip").expect("note");
+        // 模拟容器重写完成。
+        std::fs::write(&archive, b"v2-new-container").unwrap();
+        ops.complete_archive_write(&archive);
+
+        ops.undo().expect("undo");
+        assert_eq!(std::fs::read(&archive).unwrap(), b"v1-old-container");
+        assert!(ops.can_redo());
+
+        ops.redo().expect("redo");
+        assert_eq!(std::fs::read(&archive).unwrap(), b"v2-new-container");
+    }
+
+    #[test]
+    fn a_failed_archive_write_leaves_no_step_behind() {
+        let root = sandbox("archive-fail");
+        let archive = root.join("bundle.zip");
+        std::fs::write(&archive, b"v1").unwrap();
+
+        let mut ops = Ops::new();
+        ops.note_archive_write(&archive, "保存到 bundle.zip").expect("note");
+        assert!(ops.can_undo());
+        ops.forget_last();
+        assert!(!ops.can_undo());
     }
 }
