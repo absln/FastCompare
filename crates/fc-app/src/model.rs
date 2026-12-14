@@ -9,6 +9,7 @@ use std::path::Path;
 
 use fc_core::dircmp::DirSession;
 use fc_core::dirdiff::Status;
+use fc_core::inline::{inline_segments, Segment};
 use fc_core::TextFile;
 
 /// Rows requested per folder when the tree is flattened. A folder bigger than
@@ -134,6 +135,9 @@ pub struct DiffLine {
     pub right_no: Option<usize>,
     pub kind: LineKind,
     pub text: String,
+    /// 与对侧同一处的行配对后，行内哪些字符变了（`fc_core::inline` 的结果）。
+    /// `None` 表示这一行没有配对、整行按行级样式画。
+    pub segments: Option<Vec<Segment>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -178,6 +182,7 @@ pub fn build_diff(left: &Path, right: &Path) -> FileDiff {
                         LineKind::Added
                     },
                     text: file.line(ix).to_string(),
+                    segments: None,
                 })
                 .collect();
             let count = lines.len();
@@ -214,6 +219,7 @@ pub fn diff_from_lines(left_lines: Vec<String>, right_lines: Vec<String>, trunca
     let right_slice = &right_lines[..right_lines.len().min(ALIGN_LIMIT)];
 
     let mut lines = align(left_slice, right_slice);
+    pair_inline(&mut lines);
     if truncated {
         lines.push(note(format!(
             "文件较大，只对比前 {ALIGN_LIMIT} 行（左 {} 行 / 右 {} 行）",
@@ -270,12 +276,14 @@ fn align(left: &[String], right: &[String]) -> Vec<DiffLine> {
         right_no: None,
         kind: LineKind::Removed,
         text: left[i].clone(),
+        segments: None,
     };
     let added = |j: usize| DiffLine {
         left_no: None,
         right_no: Some(j + 1),
         kind: LineKind::Added,
         text: right[j].clone(),
+        segments: None,
     };
 
     let mut out = Vec::with_capacity(n.max(m));
@@ -287,6 +295,7 @@ fn align(left: &[String], right: &[String]) -> Vec<DiffLine> {
                 right_no: Some(j + 1),
                 kind: LineKind::Same,
                 text: left[i].clone(),
+                segments: None,
             });
             i += 1;
             j += 1;
@@ -314,6 +323,40 @@ fn note(text: String) -> DiffLine {
         right_no: None,
         kind: LineKind::Note,
         text,
+        segments: None,
+    }
+}
+
+/// 把成对的「删一行 + 增一行」交给字符级差分，标出改动在行内的位置。
+/// 只处理紧邻的删除块与新增块，配对数量取两边较小值，单块上限 `PAIR_LIMIT`。
+pub fn pair_inline(lines: &mut [DiffLine]) {
+    const PAIR_LIMIT: usize = 200;
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind != LineKind::Removed {
+            i += 1;
+            continue;
+        }
+        let removed_start = i;
+        while i < lines.len() && lines[i].kind == LineKind::Removed {
+            i += 1;
+        }
+        let removed_end = i;
+        let added_start = i;
+        while i < lines.len() && lines[i].kind == LineKind::Added {
+            i += 1;
+        }
+        let added_end = i;
+        let pairs = (removed_end - removed_start)
+            .min(added_end - added_start)
+            .min(PAIR_LIMIT);
+        for k in 0..pairs {
+            let (l, r) = (removed_start + k, added_start + k);
+            let (left_segments, right_segments) =
+                inline_segments(&lines[l].text, &lines[r].text);
+            lines[l].segments = Some(left_segments);
+            lines[r].segments = Some(right_segments);
+        }
     }
 }
 
