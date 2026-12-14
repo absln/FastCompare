@@ -66,6 +66,7 @@ enum View {
 enum Filter {
     All,
     Diff,
+    Only,
     LeftOnly,
     RightOnly,
     Same,
@@ -76,6 +77,7 @@ impl Filter {
         match self {
             Filter::All => true,
             Filter::Diff => matches!(verdict, Verdict::Different | Verdict::Minor),
+            Filter::Only => matches!(verdict, Verdict::LeftOnly | Verdict::RightOnly),
             Filter::LeftOnly => verdict == Verdict::LeftOnly,
             Filter::RightOnly => verdict == Verdict::RightOnly,
             Filter::Same => verdict == Verdict::Same,
@@ -86,6 +88,7 @@ impl Filter {
         match self {
             Filter::All => "全部",
             Filter::Diff => "差异",
+            Filter::Only => "仅独有",
             Filter::LeftOnly => "仅左",
             Filter::RightOnly => "仅右",
             Filter::Same => "相同",
@@ -626,6 +629,33 @@ impl Fcmp {
                 .into_any_element()
         };
 
+        let tool = |label: &'static str,
+                    id: &'static str,
+                    enabled: bool,
+                    action: fn(&mut Fcmp, &mut Context<Fcmp>)| -> AnyElement {
+            let mut item = div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .text_xs()
+                .text_color(rgb(if enabled { FG } else { 0x4a505a }))
+                .child(label);
+            if enabled {
+                item = item
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| action(this, cx)),
+                    );
+            }
+            item.into_any_element()
+        };
+        let expandable = self.rows.iter().any(|row| row.is_dir);
+
         div()
             .flex()
             .items_center()
@@ -637,9 +667,21 @@ impl Fcmp {
             .bg(rgb(BG))
             .child(chip(Filter::All))
             .child(chip(Filter::Diff))
+            .child(chip(Filter::Only))
             .child(chip(Filter::LeftOnly))
             .child(chip(Filter::RightOnly))
             .child(chip(Filter::Same))
+            .child(div().w(px(10.0)))
+            .child(tool("展开一层", "dir-expand", expandable, |this, cx| {
+                this.expand_visible(cx)
+            }))
+            .child(tool("全部折叠", "dir-collapse", !self.expanded.is_empty(), |this, cx| {
+                this.collapse_all(cx)
+            }))
+            .child(tool("刷新", "dir-refresh", self.session.is_some(), |this, cx| {
+                this.start_scan(cx)
+            }))
+            .child(tool("交换", "dir-swap", true, |this, cx| this.swap_sides(cx)))
             .child(div().flex_1())
             .child(self.filter_box(cx))
             .child(
@@ -650,6 +692,43 @@ impl Fcmp {
                     .child(SharedString::from(format!("显示 {} 行", self.rows.len()))),
             )
             .into_any_element()
+    }
+
+    /// 把当前列表里能看到的目录都展开一层（大目录不会一次性挖到底）。
+    fn expand_visible(&mut self, cx: &mut Context<Self>) {
+        let dirs: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|row| row.is_dir)
+            .map(|row| row.rel.clone())
+            .collect();
+        if dirs.is_empty() {
+            self.status = "当前列表里没有可展开的目录".into();
+            cx.notify();
+            return;
+        }
+        let count = dirs.len();
+        for rel in dirs {
+            self.expanded.insert(rel);
+        }
+        self.rebuild_rows();
+        self.status = format!("展开 {count} 个目录").into();
+        cx.notify();
+    }
+
+    /// 折叠所有已展开的目录。
+    fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        let count = self.expanded.len();
+        self.expanded.clear();
+        self.rebuild_rows();
+        self.status = format!("折叠 {count} 个目录").into();
+        cx.notify();
+    }
+
+    /// 左右互换后重新比较。
+    fn swap_sides(&mut self, cx: &mut Context<Self>) {
+        std::mem::swap(&mut self.left_path, &mut self.right_path);
+        self.after_path_change(cx);
     }
 
     /// Shallow scan first so rows appear immediately, then the full scan in the
@@ -1158,6 +1237,24 @@ impl Fcmp {
                         cx.listener(|this, _event, _window, cx| this.refresh_file(cx)),
                     ),
             );
+            bar = bar.child(
+                div()
+                    .id("file-swap")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child("交换")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| this.swap_sides(cx)),
+                    ),
+            );
         }
 
         bar.into_any_element()
@@ -1577,6 +1674,13 @@ impl Fcmp {
             return self.undo(cx);
         }
 
+        // Ctrl+N / Ctrl+P：下一处 / 上一处差异（文件视图里才有效）。
+        if keystroke.modifiers.control && matches!(keystroke.key.as_str(), "n" | "p") {
+            if matches!(self.file, Some(FileView::Lines { .. })) {
+                return self.jump_line(keystroke.key == "n", cx);
+            }
+        }
+
         // 菜单开着时 Esc 先关菜单，其它键不往下走。
         if self.menu.is_some() {
             if keystroke.key == "escape" {
@@ -1804,6 +1908,59 @@ impl Fcmp {
             .into_any_element()
     }
 
+    /// 目录路径的上一层；盘根、UNC 共享根或相对路径没有上一层，返回 None。
+    fn go_up(&mut self, side: Side, cx: &mut Context<Self>) {
+        let value = match side {
+            Side::Left => self.left_path.clone(),
+            Side::Right => self.right_path.clone(),
+        };
+        let Some(parent) = parent_of_dir(&value) else {
+            self.status = format!("{} 已经没有上一层", value.trim()).into();
+            cx.notify();
+            return;
+        };
+        match side {
+            Side::Left => self.left_path = parent.clone(),
+            Side::Right => self.right_path = parent.clone(),
+        }
+        self.status = format!("切到 {parent}").into();
+        self.after_path_change(cx);
+    }
+
+    /// 选目录：系统自带的文件夹对话框，和 Tauri 版同一套。
+    fn pick_dir(&mut self, side: Side, cx: &mut Context<Self>) {
+        let current = match side {
+            Side::Left => self.left_path.clone(),
+            Side::Right => self.right_path.clone(),
+        };
+        let mut dialog = rfd::FileDialog::new().set_title("选择目录");
+        let trimmed = current.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+            dialog = dialog.set_directory(trimmed);
+        }
+        let Some(picked) = dialog.pick_folder() else {
+            return;
+        };
+        let picked = picked.to_string_lossy().to_string();
+        match side {
+            Side::Left => self.left_path = picked.clone(),
+            Side::Right => self.right_path = picked.clone(),
+        }
+        self.status = format!("选到 {picked}").into();
+        self.after_path_change(cx);
+    }
+
+    /// 改完一侧路径后：另一侧也有路径就直接比较，否则只更新界面。
+    fn after_path_change(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.file = None;
+        if !self.left_path.trim().is_empty() && !self.right_path.trim().is_empty() {
+            self.start_scan(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn path_field(&self, side: Side, label: &str, cx: &mut Context<Self>) -> AnyElement {
         let value = match side {
             Side::Left => self.left_path.clone(),
@@ -1814,8 +1971,9 @@ impl Fcmp {
         let shown = if empty {
             format!("{label}：点击后输入路径")
         } else {
-            value
+            value.clone()
         };
+        let can_up = parent_of_dir(&value).is_some();
         let color = if empty { DIM } else { FG };
 
         div()
@@ -1832,22 +1990,48 @@ impl Fcmp {
             )
             .child(
                 div()
-                    .id(if side == Side::Left { "left-field" } else { "right-field" })
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if active { ACCENT } else { BORDER }))
-                    .bg(rgb(if active { FIELD_ACTIVE } else { FIELD }))
-                    .text_sm()
-                    .text_color(rgb(color))
-                    .overflow_hidden()
-                    .child(SharedString::from(shown))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _event, window, cx| {
-                        this.editing = Some(side);
-                        window.focus(&this.focus);
-                        cx.notify();
-                    })),
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id(if side == Side::Left { "left-field" } else { "right-field" })
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(if active { ACCENT } else { BORDER }))
+                            .bg(rgb(if active { FIELD_ACTIVE } else { FIELD }))
+                            .text_sm()
+                            .text_color(rgb(color))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(SharedString::from(shown))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _event, window, cx| {
+                                    this.editing = Some(side);
+                                    window.focus(&this.focus);
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(icon_button(
+                        "↑",
+                        if side == Side::Left { "left-up" } else { "right-up" },
+                        can_up,                        move |this, cx| this.go_up(side, cx),
+                        cx,
+                    ))
+                    .child(icon_button(
+                        "📁",
+                        if side == Side::Left { "left-pick" } else { "right-pick" },
+                        true,
+                        move |this, cx| this.pick_dir(side, cx),
+                        cx,
+                    )),
             )
             .into_any_element()
     }
@@ -2902,6 +3086,54 @@ fn image_pane(label: &'static str, side: &fileview::ImageSide) -> AnyElement {
                 .child(canvas),
         )
         .into_any_element()
+}
+
+/// 目录路径的上一层；盘根、UNC 共享根、相对路径都返回 `None`。
+fn parent_of_dir(value: &str) -> Option<String> {
+    let trimmed = value.trim().trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parent = Path::new(trimmed).parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    Some(parent.to_string_lossy().to_string())
+}
+
+/// 路径框旁边的小方按钮（↑ 上一层、📁 选目录）。
+fn icon_button(
+    label: &'static str,
+    id: &'static str,
+    enabled: bool,
+    action: impl Fn(&mut Fcmp, &mut Context<Fcmp>) + 'static,
+    cx: &mut Context<Fcmp>,
+) -> AnyElement {
+    let mut item = div()
+        .id(id)
+        .w(px(28.0))
+        .h(px(28.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(FIELD))
+        .text_sm()
+        .text_color(rgb(if enabled { FG } else { 0x4a505a }))
+        .child(label);
+    if enabled {
+        item = item
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, _window, cx| action(this, cx)),
+            );
+    }
+    item.into_any_element()
 }
 
 /// 表格视图的一行：单元格地址 + 左侧值 + 右侧值。
