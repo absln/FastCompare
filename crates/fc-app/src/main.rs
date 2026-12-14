@@ -14,10 +14,13 @@ mod dpi;
 mod edit;
 mod fileview;
 mod highlight;
+mod instance;
 mod model;
 mod ops;
 mod pattern;
+mod shellmenu;
 mod store;
+mod theme;
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -27,11 +30,17 @@ use std::sync::{Arc, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgb, size, uniform_list, App, Application, ClipboardItem, ScrollStrategy, UniformListScrollHandle, Bounds, Context, FocusHandle, Focusable,
+    div, px, size, uniform_list, App, Application, ClipboardItem, ScrollStrategy, UniformListScrollHandle, Bounds, Context, FocusHandle, Focusable,
     img, AnyElement, KeyDownEvent, MouseButton, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use model::{build_rows, LineKind, SectionRow, TreeRow, Verdict};
 use highlight::{changed_mask, pieces, Lang};
+use shellmenu::{PICK_LEGEND, WITH_LEGEND};
+
+/// 界面里所有颜色都从这里出：暗色主题原样，明色主题把亮度翻过来（见 `theme`）。
+fn rgb(hex: u32) -> gpui::Rgba {
+    gpui::rgb(theme::color(hex))
+}
 
 use fileview::FileView;
 use fc_core::dircmp::{self, DirSession};
@@ -557,6 +566,12 @@ struct Fcmp {
     archive_queue_preselect: Option<String>,
     /// 「移动到归档」成功后要删掉的来源（目录侧，删了进撤销栈）。
     archive_after_delete: Vec<(PathBuf, Vec<String>)>,
+    /// 插行 / 删行之后，文件重新读出来时把光标落在这个位置继续编辑。
+    focus_after_load: Option<(Side, usize)>,
+    /// 单实例：别的进程通过本机端口递过来的路径。
+    incoming: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    /// 资源管理器右键菜单当前是否装着（写注册表比较慢，缓存下来）。
+    menu_installed: bool,
 }
 
 impl Focusable for Fcmp {
@@ -632,15 +647,51 @@ impl Fcmp {
             archive_queue_label: String::new(),
             archive_queue_preselect: None,
             archive_after_delete: Vec::new(),
+            focus_after_load: None,
+            incoming: None,
+            menu_installed: false,
         };
         // 会话列表和上次的路径一起读进来。
         app.saved = store::load();
+        // 主题跟着上次的选择走（`light` 才开明色，其余都是暗色）。
+        theme::set_light(app.saved.theme == "light");
+        // 截图 / 验收用：`FCMP_DEBUG_THEME=light|dark` 直接定住主题。
+        match std::env::var("FCMP_DEBUG_THEME").as_deref() {
+            Ok("light") => {
+                theme::set_light(true);
+                app.saved.theme = "light".to_string();
+            }
+            Ok("dark") => {
+                theme::set_light(false);
+                app.saved.theme = String::new();
+            }
+            _ => {}
+        }
+        // 资源管理器右键菜单装没装，开窗时看一次就够。
+        app.menu_installed = shellmenu::is_installed();
+        // 截图 / 验收用：`FCMP_DEBUG_SHELL=install|uninstall|visible-on|visible-off`。
+        match std::env::var("FCMP_DEBUG_SHELL").as_deref() {
+            Ok("install") => {
+                let _ = shellmenu::install();
+                app.menu_installed = shellmenu::is_installed();
+            }
+            Ok("uninstall") => {
+                let _ = shellmenu::uninstall();
+                app.menu_installed = shellmenu::is_installed();
+            }
+            Ok("visible-on") => shellmenu::set_with_visible(true),
+            Ok("visible-off") => shellmenu::set_with_visible(false),
+            _ => {}
+        }
         // 截图 / 验收用：`FCMP_DEBUG_FILTER_TEXT=*.rs` 预填过滤框。
         if let Ok(text) = std::env::var("FCMP_DEBUG_FILTER_TEXT") {
             app.filter_text = text;
         }
         let args: Vec<String> = std::env::args().skip(1).collect();
-        if args.len() >= 2 {
+        // 资源管理器递过来的两个动词（`--left` / `--with`）各自带上路径。
+        let verbatim = instance::launch_lines(&args);
+        let verbs = verbatim.iter().any(|line| line.contains('\t'));
+        if !verbs && args.len() >= 2 {
             app.left_path = args[0].clone();
             app.right_path = args[1].clone();
             app.preselect = args.get(2).cloned();
@@ -700,9 +751,142 @@ impl Fcmp {
                 }
             }
         }
+        // 单实例：占住端口，之后再有 fcmp-gpui 起来就把路径递到这里。
+        app.incoming = instance::listen();
+        app.start_incoming(cx);
+        // 启动参数是资源管理器的动词，直接摆成这个比较。
+        if verbs {
+            app.accept_paths(verbatim, cx);
+        }
         app.sync_tab();
         app.start_watch(cx);
         app
+    }
+
+    /// 单实例通道：别的进程递来的路径当成用户在资源管理器里点的。
+    fn start_incoming(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = self.incoming.take() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                let mut batch: Vec<String> = Vec::new();
+                while let Ok(mut lines) = rx.try_recv() {
+                    batch.append(&mut lines);
+                }
+                if batch.is_empty() {
+                    continue;
+                }
+                let alive = this
+                    .update(cx, |this, cx| this.accept_paths(batch, cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 资源管理器递来的一批「动词 + 路径」：`left` 埋锚点，`with` 与锚点配对，
+    /// 不带动词的路径先排队，等第二个来就比。
+    fn accept_paths(&mut self, lines: Vec<String>, cx: &mut Context<Self>) {
+        let mut paired = false;
+        for line in lines {
+            if let Some(path) = line.strip_prefix("left\t") {
+                self.pending_left = Some(path.to_string());
+                self.status = format!(
+                    "已把 {path} 记为左侧：去资源管理器里对另一项点「{WITH_LEGEND}」"
+                )
+                .into();
+            } else if let Some(path) = line.strip_prefix("with\t") {
+                match self.pending_left.take() {
+                    Some(left) => {
+                        self.open_pair(left, path.to_string(), cx);
+                        paired = true;
+                    }
+                    None => {
+                        self.status = format!(
+                            "还没有左侧比较项：先对 {path} 点「{PICK_LEGEND}」"
+                        )
+                        .into();
+                    }
+                }
+            } else {
+                match self.pending_left.take() {
+                    Some(left) => {
+                        self.open_pair(left, line.clone(), cx);
+                        paired = true;
+                    }
+                    None => {
+                        self.pending_left = Some(line.clone());
+                        self.status = format!("已把 {line} 记为左侧，再给一个路径就开始比较").into();
+                    }
+                }
+            }
+        }
+        shellmenu::set_with_visible(self.pending_left.is_some());
+        if !paired {
+            cx.notify();
+        }
+    }
+
+    /// 拿一对路径开一个比较：当前标签是空白页就就地用它，否则新开一个。
+    fn open_pair(&mut self, left: String, right: String, cx: &mut Context<Self>) {
+        self.sync_tab();
+        if !self.tabs.get(self.active).map(|tab| tab.blank).unwrap_or(true) {
+            self.tabs.push(Tab {
+                blank: true,
+                ..Default::default()
+            });
+            self.active = self.tabs.len() - 1;
+            self.reset_compare();
+        }
+        self.left_path = left;
+        self.right_path = right;
+        self.preselect = None;
+        self.pending_expanded.clear();
+        self.editing = None;
+        self.status = "开始比较…".into();
+        self.start_scan(cx);
+    }
+
+    /// 顶栏「明色 / 暗色」：整窗颜色跟着换，选择记进会话文件。
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        let light = !theme::is_light();
+        theme::set_light(light);
+        self.saved.theme = if light { "light".to_string() } else { String::new() };
+        self.status = if light { "已切到明色主题" } else { "已切回暗色主题" }.into();
+        self.persist();
+        cx.notify();
+    }
+
+    /// 顶栏「右键菜单」：装 / 卸资源管理器里的两个动词（只写 HKCU）。
+    fn toggle_menu(&mut self, cx: &mut Context<Self>) {
+        let result = if self.menu_installed {
+            shellmenu::uninstall()
+        } else {
+            shellmenu::install()
+        };
+        match result {
+            Ok(()) => {
+                self.menu_installed = !self.menu_installed;
+                self.status = if self.menu_installed {
+                    format!(
+                        "已加进右键菜单：先对一项点「{PICK_LEGEND}」，再对另一项点「{WITH_LEGEND}」"
+                    )
+                    .into()
+                } else {
+                    "已从资源管理器右键菜单移除".into()
+                };
+                shellmenu::set_with_visible(self.menu_installed && self.pending_left.is_some());
+            }
+            Err(err) => self.status = err.into(),
+        }
+        cx.notify();
     }
 
     /// 两个路径的指纹：目录看自身 mtime，文件看大小 + mtime，任一项变了就重扫。
@@ -798,6 +982,8 @@ impl Fcmp {
                 }
             })
             .collect();
+        // 资源管理器里「与左侧比较」只在有左侧锚点时露出来。
+        shellmenu::set_with_visible(self.pending_left.is_some());
         store::save(&store::Saved {
             left: self.left_path.clone(),
             right: self.right_path.clone(),
@@ -805,6 +991,7 @@ impl Fcmp {
             tabs,
             tab: self.active,
             sessions: self.saved.sessions.clone(),
+            theme: self.saved.theme.clone(),
         });
     }
 
@@ -1791,6 +1978,10 @@ impl Fcmp {
                     this.line_focus = if forward { usize::MAX } else { 0 };
                     this.jump_line(forward, cx);
                 }
+                // 插行之后重新读出来，光标落到新空行上接着编辑。
+                if let Some((side, no)) = this.focus_after_load.take() {
+                    this.focus_line_no(side, no, cx);
+                }
                 // `FCMP_DEBUG_EDIT=left:2` / `right:4`：读完之后直接进编辑态（截图用）。
                 if let Ok(spec) = std::env::var("FCMP_DEBUG_EDIT") {
                     this.debug_start_edit(&spec, cx);
@@ -1843,11 +2034,45 @@ impl Fcmp {
                         }
                     }
                 }
+                // `FCMP_DEBUG_ROW=ins:left:2` / `del:right:3`：读完后插一行或删一行（验收用，只跑一次）。
+                if let Ok(spec) = std::env::var("FCMP_DEBUG_ROW") {
+                    static ROW: std::sync::Once = std::sync::Once::new();
+                    let mut fire = false;
+                    ROW.call_once(|| fire = true);
+                    if fire {
+                        this.debug_row(&spec, cx);
+                    }
+                }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// 截图 / 验收用：`ins:left:2` 在第 2 行下方插一行，`del:right:3` 删掉右第 3 行。
+    fn debug_row(&mut self, spec: &str, cx: &mut Context<Self>) {
+        let parts: Vec<&str> = spec.split(':').collect();
+        if parts.len() != 3 {
+            return;
+        }
+        let side = match parts[1] {
+            "left" => Side::Left,
+            _ => Side::Right,
+        };
+        let Ok(no) = parts[2].parse::<usize>() else {
+            return;
+        };
+        let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+            return;
+        };
+        let Some(ix) = diff.lines.iter().position(|line| match side {
+            Side::Left => line.left_no == Some(no),
+            Side::Right => line.right_no == Some(no),
+        }) else {
+            return;
+        };
+        self.edit_row(ix, side, parts[0] == "ins", None, cx);
     }
 
     /// 截图 / 验收用：按 `copy` / `move` / `delete` / `mkdir:名字` / `rename:名字` 跑一次归档写。
@@ -2003,7 +2228,7 @@ impl Fcmp {
             self.line_scroll.scroll_to_item(pos, ScrollStrategy::Center);
         }
         self.status = format!(
-            "编辑第 {no} 行（{}）· Enter 确认，Esc 取消，Ctrl+S 保存",
+            "编辑第 {no} 行（{}）· Enter 确认 · Ctrl+Enter 下方插行 · Ctrl+Shift+K 删行 · Ctrl+S 保存",
             if side == Side::Left { "左" } else { "右" }
         )
         .into();
@@ -4582,70 +4807,193 @@ impl Fcmp {
             _ => (insert_after, insert_after),
         };
 
-        let (Some(base), Some(rel)) = (self.base(target), self.selected.clone()) else {
-            self.status = "找不到要写回的文件".into();
-            cx.notify();
-            return;
-        };
-        let path = base.join(&rel);
-        let backup = self.ops.backup_root();
         let label = match target {
             Side::Left => "左",
             Side::Right => "右",
         };
+        self.write_span(
+            target,
+            at,
+            until,
+            new_lines,
+            format!("把这一段写到{label}侧"),
+            true,
+            cx,
+        );
+    }
+
+    /// 某一侧的 `[at, until)`（0 基、右开）换成 `new_lines`：目录里直接写盘（先备份），
+    /// 归档成员读出整份、换掉这一段、整份写回容器。
+    /// `clear` 为真时顺手清掉未保存的行改动（整段写回用），行级增删传 false 保留。
+    /// 返回是否真的写了盘。
+    fn write_span(
+        &mut self,
+        target: Side,
+        at: usize,
+        until: usize,
+        new_lines: Vec<String>,
+        note: String,
+        clear: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(base), Some(rel)) = (self.base(target), self.selected.clone()) else {
+            self.status = "找不到要写回的文件".into();
+            cx.notify();
+            return false;
+        };
+        let path = base.join(&rel);
+        let backup = self.ops.backup_root();
         if archive_ops::is_archive(&base) {
             // 归档成员：读出整份 → 换掉这一段 → 整份写回成员。
             let spliced = archive_ops::read_any_entry(&base, &rel)
                 .and_then(|bytes| edit::spliced_bytes(&bytes, at, until, &new_lines));
             match spliced {
                 Ok((_, 0)) => {
-                    self.status = "两侧这一段已经一样，没有写".into();
+                    self.status = format!("{note}：这一侧这一段已经一样，没有写").into();
                     cx.notify();
+                    return false;
                 }
                 Ok((bytes, changed)) => {
-                    self.overrides.clear();
-                    self.line_edit = None;
+                    if clear {
+                        self.overrides.clear();
+                        self.line_edit = None;
+                    }
                     self.start_jobs(
                         vec![Job::WriteMember {
                             target: base,
                             rel: rel.clone(),
                             bytes,
                         }],
-                        format!("写回{label}侧这一段（{changed} 行）"),
+                        format!("{note}（{changed} 行）"),
                         Some(rel),
                         cx,
                     );
+                    return false;
                 }
                 Err(err) => {
-                    self.status = format!("写回失败：{err}").into();
+                    self.status = format!("{note}失败：{err}").into();
                     cx.notify();
+                    return false;
                 }
             }
-            return;
         }
         match edit::splice(&path, at, until, &new_lines, &backup) {
             Ok(0) => {
-                self.status = "两侧这一段已经一样，没有写".into();
+                self.status = format!("{note}：这一侧这一段已经一样，没有写").into();
                 cx.notify();
+                false
             }
             Ok(changed) => {
                 self.status = format!(
-                    "已把这一段（{changed} 行）写到{label}侧 {}（备份在 %TEMP%\\fcmp-undo）",
+                    "{note}（{changed} 行）· {}（备份在 %TEMP%\\fcmp-undo）",
                     path.display()
                 )
                 .into();
-                self.overrides.clear();
-                self.line_edit = None;
+                if clear {
+                    self.overrides.clear();
+                    self.line_edit = None;
+                }
                 if let Some(ix) = self.cursor_index() {
                     self.open_diff(ix, cx);
                 } else {
                     cx.notify();
                 }
+                true
             }
             Err(err) => {
-                self.status = format!("写回失败：{err}").into();
+                self.status = format!("{note}失败：{err}").into();
                 cx.notify();
+                false
             }
+        }
+    }
+
+    /// 行级增删：在这一行下方插一空行（`insert`）或删掉这一行。
+    /// `text` 是这一行要一起写进去的新文本（编辑态 Ctrl+Enter 用），`None` 表示照原样。
+    fn edit_row(
+        &mut self,
+        diff_ix: usize,
+        side: Side,
+        insert: bool,
+        text: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.line_menu = None;
+        let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+            self.status = "只有文本视图能插行 / 删行".into();
+            cx.notify();
+            return;
+        };
+        let Some(line) = diff.lines.get(diff_ix) else {
+            return;
+        };
+        let no = match side {
+            Side::Left => line.left_no,
+            Side::Right => line.right_no,
+        };
+        let original = line.text.clone();
+        let Some(no) = no else {
+            self.status = "这一行在这一侧没有内容：换一侧插行，或先把对面那段写过来".into();
+            cx.notify();
+            return;
+        };
+        let current = text
+            .or_else(|| self.overrides.of(side).get(&no).cloned())
+            .unwrap_or(original);
+        let label = if side == Side::Left { "左" } else { "右" };
+
+        // 插行：把这一行换成一「新文本 + 空行」，空行就落在 no + 1。
+        // 删行：把这一行整行去掉。
+        let (at, until, lines, note) = if insert {
+            (
+                no - 1,
+                no,
+                vec![current, String::new()],
+                format!("在{label}侧第 {no} 行下方插了一行"),
+            )
+        } else {
+            (
+                no - 1,
+                no,
+                Vec::new(),
+                format!("删掉了{label}侧第 {no} 行"),
+            )
+        };
+        // 未保存的其它改动跟着挪位，免得写到错行上。
+        let moved: Vec<(usize, String)> = self
+            .overrides
+            .of(side)
+            .range(no + 1..)
+            .map(|(key, value)| (*key, value.clone()))
+            .collect();
+        let map = self.overrides.of_mut(side);
+        for (key, _) in &moved {
+            map.remove(key);
+        }
+        map.remove(&no);
+        for (key, value) in moved {
+            let key = if insert { key + 1 } else { key - 1 };
+            map.insert(key, value);
+        }
+
+        let wrote = self.write_span(side, at, until, lines, note, false, cx);
+        if wrote && insert {
+            // 写完重读，光标直接落到新空行上接着打字。
+            self.focus_after_load = Some((side, no + 1));
+        }
+    }
+
+    /// 按行号把编辑光标落在某一侧的那一行上。
+    fn focus_line_no(&mut self, side: Side, no: usize, cx: &mut Context<Self>) {
+        let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+            return;
+        };
+        let found = diff.lines.iter().position(|line| match side {
+            Side::Left => line.left_no == Some(no),
+            Side::Right => line.right_no == Some(no),
+        });
+        if let Some(ix) = found {
+            self.start_line_edit(ix, side, cx);
         }
     }
 
@@ -4657,14 +5005,17 @@ impl Fcmp {
         // 归档成员也能整段写回与逐行编辑：写回时整份换成员。
         let can_write = self.hunk_of(menu.diff_ix).is_some();
         let can_edit = true;
-        let item = |label: &'static str, action: &'static str, enabled: bool| -> AnyElement {
+        let side_label = if menu.side == Side::Left { "左侧" } else { "右侧" };
+        let insert_label = format!("在{side_label}这一行下方插一行");
+        let delete_label = format!("删掉{side_label}这一行");
+        let item = |label: &str, action: &'static str, enabled: bool| -> AnyElement {
             let mut row = div()
                 .id(SharedString::from(format!("line-menu-{action}")))
                 .px_3()
                 .py_1()
                 .text_xs()
                 .text_color(rgb(if enabled { FG } else { 0x4a505a }))
-                .child(label);
+                .child(SharedString::from(label.to_string()));
             if enabled {
                 row = row
                     .cursor_pointer()
@@ -4753,6 +5104,9 @@ impl Fcmp {
                     .child(item("编辑这一行（左侧）", "edit-left", can_edit))
                     .child(item("编辑这一行（右侧）", "edit-right", can_edit))
                     .child(sep())
+                    .child(item(&insert_label, "ins-line", can_edit))
+                    .child(item(&delete_label, "del-line", can_edit))
+                    .child(sep())
                     .child(item("复制这一段文本", "copy-hunk", can_write)),
             )
             .into_any_element()
@@ -4773,6 +5127,8 @@ impl Fcmp {
                 self.line_menu = None;
                 self.start_line_edit(menu.diff_ix, Side::Right, cx);
             }
+            "ins-line" => self.edit_row(menu.diff_ix, menu.side, true, None, cx),
+            "del-line" => self.edit_row(menu.diff_ix, menu.side, false, None, cx),
             "copy-hunk" => {
                 self.line_menu = None;
                 let text = match (self.hunk_of(menu.diff_ix), self.file.as_ref()) {
@@ -4796,7 +5152,8 @@ impl Fcmp {
         }
     }
 
-    /// 编辑框里的按键：字符插入、退格、左右移动、Enter 确认、Esc 取消、Ctrl+S 保存。
+    /// 编辑框里的按键：字符插入、退格、左右移动、Enter 确认、Esc 取消、Ctrl+S 保存，
+    /// Ctrl+Enter 确认并在下方插一行、Ctrl+Shift+K 删掉这一行。
     fn edit_key(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) {
         if keystroke.modifiers.control && keystroke.key == "s" {
             return self.save_edits(cx);
@@ -4804,6 +5161,20 @@ impl Fcmp {
         let Some(mut edit) = self.line_edit.take() else {
             return;
         };
+        // Ctrl+Enter：先把这一行改成输入框里的文本，再在下方插一空行，光标落到空行上。
+        if keystroke.modifiers.control && keystroke.key == "enter" {
+            let (index, side) = (edit.index, edit.side);
+            let text = edit.text.clone();
+            self.line_edit = Some(edit);
+            self.commit_line_edit(cx);
+            return self.edit_row(index, side, true, Some(text), cx);
+        }
+        // Ctrl+Shift+K：删掉这一行（输入框里的内容一并丢掉）。
+        if keystroke.modifiers.control && keystroke.modifiers.shift && keystroke.key == "k" {
+            let (index, side) = (edit.index, edit.side);
+            self.line_edit = None;
+            return self.edit_row(index, side, false, None, cx);
+        }
         let mut close = false;
         match keystroke.key.as_str() {
             "escape" => {
@@ -5637,6 +6008,52 @@ impl Fcmp {
                 ),
         )
         .child(div().flex_1())
+        .child(
+            div()
+                .id("theme-toggle")
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .text_xs()
+                .text_color(rgb(DIM))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x1f232b)).text_color(rgb(FG)))
+                .child(SharedString::from(if theme::is_light() {
+                    "明色"
+                } else {
+                    "暗色"
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| this.toggle_theme(cx)),
+                ),
+        )
+        .child(
+            div()
+                .id("shell-menu")
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(if self.menu_installed { ACCENT } else { BORDER }))
+                .text_xs()
+                .text_color(rgb(if self.menu_installed { FG } else { DIM }))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x1f232b)).text_color(rgb(FG)))
+                .child(SharedString::from(if self.menu_installed {
+                    "右键菜单 ✓"
+                } else {
+                    "加右键菜单"
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| this.toggle_menu(cx)),
+                ),
+        )
         .child(
             div()
                 .id("sessions-open")
@@ -7524,6 +7941,14 @@ fn main() {
     // scale inside a window that was sized for unaware pixels.
     dpi::enable_per_monitor();
     debug_event(&format!("--- start {:?}", std::env::args().skip(1).collect::<Vec<_>>()));
+
+    // 单实例：已经有窗口在跑就把路径交给它，自己不开窗直接退出。
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let lines = instance::launch_lines(&args);
+    if instance::forward(&lines) {
+        debug_event(&format!("--- forwarded {lines:?}"));
+        return;
+    }
 
     Application::new().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);

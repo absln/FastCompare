@@ -78,6 +78,9 @@ pub struct Saved {
     /// 用户保存的会话，最近更新的排前面。
     #[serde(default)]
     pub sessions: Vec<Session>,
+    /// 主题：`light` 或空（暗色）。换主题后下次启动照旧。
+    #[serde(default)]
+    pub theme: String,
 }
 
 impl Saved {
@@ -176,6 +179,7 @@ mod tests {
             }],
             tab: 0,
             sessions: vec![session("s1", "C:\\a", "C:\\b", 5)],
+            theme: "light".to_string(),
         };
         let text = serde_json::to_string(&saved).unwrap();
         let back: Saved = serde_json::from_str(&text).unwrap();
