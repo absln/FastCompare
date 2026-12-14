@@ -1990,6 +1990,11 @@ impl Fcmp {
                     MouseButton::Left,
                     cx.listener(move |this, _event, _window, cx| this.switch_tab(index, cx)),
                 )
+                // 和浏览器一致：中键点标签即关闭（只剩一个时不动）。
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _event, _window, cx| this.close_tab(index, cx)),
+                )
                 .child(
                     div()
                         .flex_shrink_0()
