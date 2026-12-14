@@ -1,31 +1,55 @@
-//! 目录行上的写操作：复制、移动、删除，每一步都留下可以撤销的记录。
+//! 目录行上的写操作：复制、移动、删除、新建、重命名，每一步都留下可以撤销、也可以
+//! 重做的记录。
 //!
-//! 引擎侧的读写逻辑在 `fc_core::ops`，这里负责「撤销」：复制记下目标、移动记下
-//! 反向路径、删除先把条目备份到临时目录再动手。
+//! 引擎侧的读写逻辑在 `fc_core::ops`，这里负责「记账」：复制记下目标、移动记下反向
+//! 路径、删除先把条目备份到临时目录再动手，删除和复制都靠反向动作实现重做。
+//!
+//! 账本落在 `%APPDATA%\fcmp\ops-journal.json`，重启以后还能撤销上一轮的改动——这点
+//! 和 Tauri 版的 `undo.rs` 对齐。
 
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone)]
-enum Undo {
-    /// 复制产生的目标：撤销就是把它删掉。
-    RemoveCreated { base: PathBuf, rel: String },
-    /// 移动：撤销就是移回去。
-    MoveBack { from: PathBuf, to: PathBuf, rel: String },
-    /// 重命名：撤销就是改回原名。
-    RenameBack { base: PathBuf, from: String, to: String },
-    /// 删除：撤销就是从备份里搬回来。
+use serde::{Deserialize, Serialize};
+
+/// 两个栈各自保留的步数；再多也只是占内存，不占磁盘。
+const LIMIT: usize = 200;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum Action {
+    /// 复制：撤销是删掉副本，重做是从源再复制一次。
+    Copy { from: PathBuf, to: PathBuf, rel: String },
+    /// 移动：撤销是移回去。
+    Move { from: PathBuf, to: PathBuf, rel: String },
+    MkDir { base: PathBuf, rel: String },
+    RmDir { base: PathBuf, rel: String },
+    Rename { base: PathBuf, from: String, to: String },
+    /// 物理删除；`backup` 里的副本留着，重做后还能再撤销。
+    Delete { backup: PathBuf, base: PathBuf, rel: String },
+    /// 从备份搬回来；反向就是再删一次，备份不清。
     Restore { backup: PathBuf, base: PathBuf, rel: String },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Step {
     label: String,
-    undo: Undo,
+    action: Action,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Journal {
+    steps: Vec<Step>,
+    redo: Vec<Step>,
 }
 
 pub struct Ops {
     steps: Vec<Step>,
+    redo: Vec<Step>,
     backup_root: PathBuf,
     seq: usize,
+    /// 本进程内的一个标记：备份槽位带上它，两个窗口 / 两个测试线程不会撞车。
+    tag: u128,
+    /// 磁盘上的账本；`None` 表示只活在内存里（单元测试用）。
+    journal: Option<PathBuf>,
 }
 
 impl Default for Ops {
@@ -38,19 +62,44 @@ impl Ops {
     pub fn new() -> Self {
         let backup_root = std::env::temp_dir().join("fcmp-undo");
         let _ = std::fs::create_dir_all(&backup_root);
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         Self {
             steps: Vec::new(),
+            redo: Vec::new(),
             backup_root,
             seq: 0,
+            tag,
+            journal: None,
         }
+    }
+
+    /// 界面用：带磁盘账本，重启后还能撤销上一轮的操作。
+    pub fn persistent() -> Self {
+        let mut ops = Self::new();
+        if let Some(path) = journal_file() {
+            ops.journal = Some(path);
+            ops.load();
+        }
+        ops
     }
 
     pub fn can_undo(&self) -> bool {
         !self.steps.is_empty()
     }
 
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     pub fn last_label(&self) -> Option<&str> {
         self.steps.last().map(|step| step.label.as_str())
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.redo.last().map(|step| step.label.as_str())
     }
 
     pub fn depth(&self) -> usize {
@@ -66,10 +115,11 @@ impl Ops {
     pub fn copy(&mut self, from: &Path, to: &Path, rel: &str, verb: &str) -> Result<String, String> {
         let result = fc_core::ops::copy(from, to, rel).map_err(|err| err.to_string())?;
         let target = PathBuf::from(to).join(rel);
-        self.steps.push(Step {
+        self.record(Step {
             label: format!("{verb} {rel}"),
-            undo: Undo::RemoveCreated {
-                base: PathBuf::from(to),
+            action: Action::Copy {
+                from: PathBuf::from(from),
+                to: PathBuf::from(to),
                 rel: rel.to_string(),
             },
         });
@@ -84,11 +134,11 @@ impl Ops {
     /// 移动：先复制到对侧，确认成功后再删除源。
     pub fn move_entry(&mut self, from: &Path, to: &Path, rel: &str) -> Result<String, String> {
         let result = fc_core::ops::move_entry(from, to, rel).map_err(|err| err.to_string())?;
-        self.steps.push(Step {
+        self.record(Step {
             label: format!("移动 {rel}"),
-            undo: Undo::MoveBack {
-                from: PathBuf::from(from).join(rel),
-                to: PathBuf::from(to).join(rel),
+            action: Action::Move {
+                from: PathBuf::from(from),
+                to: PathBuf::from(to),
                 rel: rel.to_string(),
             },
         });
@@ -104,15 +154,15 @@ impl Ops {
         if !source.exists() {
             return Err(format!("{rel} 不存在"));
         }
-        self.seq += 1;
-        let backup = self.backup_root.join(format!("{}-{}", self.seq, rel.replace(['/', '\\'], "_")));
+        let backup = self.slot(rel);
         let _ = std::fs::remove_dir_all(&backup);
+        let _ = std::fs::remove_file(&backup);
         copy_any(&source, &backup).map_err(|err| format!("备份失败：{err}"))?;
 
         fc_core::ops::delete(base, rel).map_err(|err| err.to_string())?;
-        self.steps.push(Step {
+        self.record(Step {
             label: format!("删除 {rel}"),
-            undo: Undo::Restore {
+            action: Action::Delete {
                 backup,
                 base: PathBuf::from(base),
                 rel: rel.to_string(),
@@ -124,9 +174,9 @@ impl Ops {
     /// 新建目录：`parent` 是相对路径（空表示根），撤销就是删掉它。
     pub fn create_dir(&mut self, base: &Path, parent: &str, name: &str) -> Result<String, String> {
         let rel = fc_core::ops::create_dir(base, parent, name).map_err(|err| err.to_string())?;
-        self.steps.push(Step {
+        self.record(Step {
             label: format!("新建 {rel}"),
-            undo: Undo::RemoveCreated {
+            action: Action::MkDir {
                 base: PathBuf::from(base),
                 rel: rel.clone(),
             },
@@ -137,12 +187,12 @@ impl Ops {
     /// 重命名：只改这一侧，名称留在同一目录里。撤销改回原名。
     pub fn rename(&mut self, base: &Path, rel: &str, new_name: &str) -> Result<String, String> {
         let renamed = fc_core::ops::rename(base, rel, new_name).map_err(|err| err.to_string())?;
-        self.steps.push(Step {
-            label: format!("重命名 {rel}"),
-            undo: Undo::RenameBack {
+        self.record(Step {
+            label: format!("重命名 {rel} → {renamed}"),
+            action: Action::Rename {
                 base: PathBuf::from(base),
-                from: renamed.clone(),
-                to: rel.to_string(),
+                from: rel.to_string(),
+                to: renamed.clone(),
             },
         });
         Ok(format!("已重命名为 {renamed}（Ctrl+Z 撤销）"))
@@ -159,39 +209,222 @@ impl Ops {
         let Some(step) = self.steps.pop() else {
             return Err("没有可撤销的操作".to_string());
         };
-        match step.undo {
-            Undo::RemoveCreated { base, rel } => {
-                let target = base.join(&rel);
-                if target.exists() {
-                    fc_core::ops::delete(&base, &rel).map_err(|err| err.to_string())?;
-                }
-                Ok(format!("已撤销：{}", step.label))
+        let inverse = self.inverse(&step.action);
+        match self.apply(&inverse) {
+            Ok(()) => {
+                let label = step.label.clone();
+                // 重做栈里放原动作：再执行一次就是「重做」。
+                self.redo.push(step);
+                self.save();
+                Ok(format!("已撤销：{label}（Ctrl+Y 可重做）"))
             }
-            Undo::RenameBack { base, from, to } => {
-                let name = Path::new(&to)
+            Err(err) => {
+                self.steps.push(step);
+                Err(err)
+            }
+        }
+    }
+
+    /// 重做刚刚撤销的那一步。
+    pub fn redo(&mut self) -> Result<String, String> {
+        let Some(step) = self.redo.pop() else {
+            return Err("没有可重做的操作".to_string());
+        };
+        match self.apply(&step.action) {
+            Ok(()) => {
+                let label = step.label.clone();
+                // 刚才执行的就是这个动作，撤销栈里记同一份。
+                self.steps.push(step);
+                self.save();
+                Ok(format!("已重做：{label}"))
+            }
+            Err(err) => {
+                self.redo.push(step);
+                Err(err)
+            }
+        }
+    }
+
+    /// 执行一个动作；撤销与重做都从这里走。
+    fn apply(&self, action: &Action) -> Result<(), String> {
+        match action {
+            Action::Copy { from, to, rel } => {
+                let target = to.join(rel);
+                if target.exists() {
+                    fc_core::ops::delete(to, rel).map_err(|err| err.to_string())?;
+                }
+                fc_core::ops::copy(from, to, rel)
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+            }
+            Action::Move { from, to, rel } => fc_core::ops::move_entry(from, to, rel)
+                .map(|_| ())
+                .map_err(|err| err.to_string()),
+            Action::MkDir { base, rel } => {
+                std::fs::create_dir_all(base.join(rel)).map_err(|err| format!("新建失败：{err}"))
+            }
+            Action::RmDir { base, rel } => {
+                let target = base.join(rel);
+                if !target.exists() {
+                    return Ok(());
+                }
+                fc_core::ops::delete(base, rel)
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+            }
+            Action::Rename { base, from, to } => {
+                let name = Path::new(to)
                     .file_name()
                     .map(|name| name.to_string_lossy().to_string())
                     .unwrap_or_default();
-                fc_core::ops::rename(&base, &from, &name).map_err(|err| err.to_string())?;
-                Ok(format!("已撤销：{}", step.label))
+                fc_core::ops::rename(base, from, &name).map_err(|err| err.to_string())?;
+                Ok(())
             }
-            Undo::MoveBack { from, to, rel } => {
-                if !to.exists() {
-                    return Err(format!("{rel} 已不在对侧，无法撤销"));
+            Action::Delete { backup, base, rel } => {
+                let target = base.join(rel);
+                if !backup.exists() {
+                    if !target.exists() {
+                        return Err(format!("{rel} 和它的备份都不在了"));
+                    }
+                    copy_any(&target, backup).map_err(|err| format!("备份失败：{err}"))?;
                 }
-                fc_core::ops::move_entry(&to.parent().unwrap_or(Path::new(".")), &from.parent().unwrap_or(Path::new(".")), &rel)
-                    .map_err(|err| err.to_string())?;
-                Ok(format!("已撤销：{}", step.label))
-            }
-            Undo::Restore { backup, base, rel } => {
-                let target = base.join(&rel);
                 if target.exists() {
-                    fc_core::ops::delete(&base, &rel).map_err(|err| err.to_string())?;
+                    fc_core::ops::delete(base, rel).map_err(|err| err.to_string())?;
                 }
-                copy_any(&backup, &target).map_err(|err| format!("还原失败：{err}"))?;
-                let _ = std::fs::remove_dir_all(&backup);
-                Ok(format!("已撤销：{}", step.label))
+                Ok(())
             }
+            Action::Restore { backup, base, rel } => {
+                if !backup.exists() {
+                    return Err(format!("{rel} 的备份已经不在了"));
+                }
+                let target = base.join(rel);
+                if target.exists() {
+                    fc_core::ops::delete(base, rel).map_err(|err| err.to_string())?;
+                }
+                copy_any(backup, &target).map_err(|err| format!("还原失败：{err}"))
+            }
+        }
+    }
+
+    /// 反向动作：撤销用它，重做时也用它算新的撤销条目。
+    fn inverse(&mut self, action: &Action) -> Action {
+        match action {
+            Action::Copy { to, rel, .. } => {
+                let backup = self.slot(rel);
+                Action::Delete {
+                    backup,
+                    base: to.clone(),
+                    rel: rel.clone(),
+                }
+            }
+            Action::Move { from, to, rel } => Action::Move {
+                from: to.clone(),
+                to: from.clone(),
+                rel: rel.clone(),
+            },
+            Action::MkDir { base, rel } => Action::RmDir {
+                base: base.clone(),
+                rel: rel.clone(),
+            },
+            Action::RmDir { base, rel } => Action::MkDir {
+                base: base.clone(),
+                rel: rel.clone(),
+            },
+            Action::Rename { base, from, to } => Action::Rename {
+                base: base.clone(),
+                from: to.clone(),
+                to: from.clone(),
+            },
+            Action::Delete { backup, base, rel } => Action::Restore {
+                backup: backup.clone(),
+                base: base.clone(),
+                rel: rel.clone(),
+            },
+            Action::Restore { backup, base, rel } => Action::Delete {
+                backup: backup.clone(),
+                base: base.clone(),
+                rel: rel.clone(),
+            },
+        }
+    }
+
+    /// 入栈：新动作会清掉重做分支（和编辑器一致）。
+    fn record(&mut self, step: Step) {
+        self.steps.push(step);
+        self.redo.clear();
+        if self.steps.len() > LIMIT {
+            self.steps.remove(0);
+        }
+        self.save();
+    }
+
+    /// 备份槽位：进程标记 + 序号 + 打平后的相对路径，重名也不会互相覆盖。
+    fn slot(&mut self, rel: &str) -> PathBuf {
+        self.seq += 1;
+        self.backup_root.join(format!(
+            "{}-{}-{}",
+            self.tag,
+            self.seq,
+            rel.replace(['/', '\\'], "_")
+        ))
+    }
+
+    fn load(&mut self) {
+        let Some(path) = self.journal.clone() else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(journal) = serde_json::from_str::<Journal>(&text) else {
+            return;
+        };
+        // 只保留从头开始仍然成立的连续段：中间断一环，后面的路径都不可信。
+        self.steps = journal.steps.into_iter().take_while(valid).collect();
+        self.redo = journal.redo.into_iter().take_while(valid).collect();
+        let seq = self.steps.len() + self.redo.len() + 1;
+        self.seq = seq;
+    }
+
+    fn save(&self) {
+        let Some(path) = self.journal.clone() else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let journal = Journal {
+            steps: self.steps.clone(),
+            redo: self.redo.clone(),
+        };
+        let Ok(text) = serde_json::to_string(&journal) else {
+            return;
+        };
+        let tmp = path.with_file_name("ops-journal.json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// 账本的位置：和 `session.json` 同一个目录。
+fn journal_file() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?;
+    Some(base.join("fcmp").join("ops-journal.json"))
+}
+
+/// 重启后读到的一步还能不能用：两个根目录都还在、备份还在。
+fn valid(step: &Step) -> bool {
+    match &step.action {
+        Action::Copy { from, to, .. } | Action::Move { from, to, .. } => {
+            from.exists() && to.exists()
+        }
+        Action::MkDir { base, .. } | Action::RmDir { base, .. } => base.exists(),
+        Action::Rename { base, .. } => base.exists(),
+        Action::Delete { backup, base, .. } | Action::Restore { backup, base, .. } => {
+            base.exists() && backup.exists()
         }
     }
 }
@@ -279,5 +512,77 @@ mod tests {
         ops.undo().expect("undo");
         assert!(root.join("a.txt").exists());
         assert!(!root.join("b.txt").exists());
+    }
+
+    #[test]
+    fn undo_then_redo_puts_the_copy_back() {
+        let root = sandbox("redo-copy");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"payload").unwrap();
+
+        let mut ops = Ops::new();
+        ops.copy(&left, &right, "a.txt", "复制").expect("copy");
+        ops.undo().expect("undo");
+        assert!(!right.join("a.txt").exists());
+        assert!(ops.can_redo());
+
+        ops.redo().expect("redo");
+        assert_eq!(std::fs::read(right.join("a.txt")).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn redo_of_a_delete_removes_the_file_again() {
+        let root = sandbox("redo-delete");
+        std::fs::write(root.join("a.txt"), b"payload").unwrap();
+
+        let mut ops = Ops::new();
+        ops.delete(&root, "a.txt").expect("delete");
+        ops.undo().expect("undo");
+        assert!(root.join("a.txt").exists());
+
+        ops.redo().expect("redo");
+        assert!(!root.join("a.txt").exists());
+
+        // 备份还在，所以还能再撤销一次。
+        ops.undo().expect("undo again");
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn a_new_action_clears_the_redo_branch() {
+        let root = sandbox("redo-clear");
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        let mut ops = Ops::new();
+        ops.rename(&root, "a.txt", "b.txt").expect("rename");
+        ops.undo().expect("undo");
+        assert!(ops.can_redo());
+
+        ops.rename(&root, "a.txt", "c.txt").expect("rename again");
+        assert!(!ops.can_redo());
+    }
+
+    #[test]
+    fn journal_survives_a_restart() {
+        let root = sandbox("journal");
+        let base = root.join("base");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a.txt"), b"payload").unwrap();
+        let journal = root.join("ops-journal.json");
+
+        let mut ops = Ops::new();
+        ops.journal = Some(journal.clone());
+        ops.delete(&base, "a.txt").expect("delete");
+        assert!(!base.join("a.txt").exists());
+
+        // 模拟重启：同一份账本重新加载。
+        let mut again = Ops::new();
+        again.journal = Some(journal);
+        again.load();
+        assert!(again.can_undo());
+        again.undo().expect("undo after reload");
+        assert_eq!(std::fs::read(base.join("a.txt")).unwrap(), b"payload");
     }
 }

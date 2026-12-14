@@ -439,7 +439,7 @@ impl Fcmp {
             last_file_click: None,
             filtering: false,
             filter_text: String::new(),
-            ops: Ops::new(),
+            ops: Ops::persistent(),
             preview: None,
             hex_start: 0,
             tabs: vec![Tab::default()],
@@ -824,6 +824,34 @@ impl Fcmp {
             item.into_any_element()
         };
 
+        let redo = {
+            let enabled = self.ops.can_redo();
+            let label = match self.ops.redo_label() {
+                Some(last) => SharedString::from(format!("重做 {last}")),
+                None => SharedString::from("重做"),
+            };
+            let mut item = div()
+                .id("op-redo")
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .text_xs()
+                .text_color(rgb(if enabled { FG } else { 0x4a505a }))
+                .child(label);
+            if enabled {
+                item = item
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| this.redo(cx)),
+                    );
+            }
+            item.into_any_element()
+        };
+
         // 复制 / 移动只朝一个方向：点的是左栏就向右送，点的是右栏就向左送。
         let row = self.selected_row();
         let in_left = row.as_ref().is_some_and(|row| row.verdict != Verdict::RightOnly);
@@ -895,7 +923,8 @@ impl Fcmp {
                         ),
                 )
                 .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(BORDER)))
-                .child(undo);
+                .child(undo)
+                .child(redo);
         } else {
             bar = bar.child(
                 div()
@@ -1057,6 +1086,9 @@ impl Fcmp {
                     ),
             )
             .child(div().w(px(8.0)))
+            .child(tool("全部展开", "dir-expand-all", expandable, |this, cx| {
+                this.expand_all(cx)
+            }))
             .child(tool("展开一层", "dir-expand", expandable, |this, cx| {
                 this.expand_visible(cx)
             }))
@@ -1077,6 +1109,48 @@ impl Fcmp {
                     .child(SharedString::from(format!("显示 {} 行", self.rows.len()))),
             )
             .into_any_element()
+    }
+
+    /// 全部展开：沿目录树把能看到的目录都展开，最多 400 个——和 Tauri 版的预算一致，
+    /// 免得一棵几万节点的树一次铺成全表把界面拖死。
+    fn expand_all(&mut self, cx: &mut Context<Self>) {
+        const BUDGET: usize = 400;
+        let mut dirs: Vec<String> = Vec::new();
+        if let Some(session) = self.session.as_mut() {
+            let mut queue: Vec<String> = vec![String::new()];
+            let mut head = 0;
+            while head < queue.len() && dirs.len() < BUDGET {
+                let parent = queue[head].clone();
+                head += 1;
+                let Ok(page) = session.children(&parent, 0, BUDGET) else {
+                    continue;
+                };
+                for node in page.entries {
+                    if dirs.len() >= BUDGET {
+                        break;
+                    }
+                    if !node.is_dir {
+                        continue;
+                    }
+                    dirs.push(node.rel.clone());
+                    queue.push(node.rel);
+                }
+            }
+        }
+        if dirs.is_empty() {
+            self.status = "当前列表里没有可展开的目录".into();
+            cx.notify();
+            return;
+        }
+        let count = dirs.len();
+        self.expanded.extend(dirs);
+        self.rebuild_rows();
+        self.status = if count >= 400 {
+            format!("已展开前 {count} 个目录（超过 400 个的部分不自动展开）").into()
+        } else {
+            format!("展开 {count} 个目录").into()
+        };
+        cx.notify();
     }
 
     /// 把当前列表里能看到的目录都展开一层（大目录不会一次性挖到底）。
@@ -1258,6 +1332,31 @@ impl Fcmp {
                         // `FCMP_DEBUG_LANG=1` 直接把着色语言下拉摆出来。
                         if std::env::var("FCMP_DEBUG_LANG").is_ok() {
                             this.lang_menu = Some((1010.0, 700.0));
+                        }
+                        // `FCMP_DEBUG_EXPAND=all`：进界面就全部展开，截图用。
+                        if std::env::var("FCMP_DEBUG_EXPAND").is_ok() {
+                            this.expand_all(cx);
+                        }
+                        // `FCMP_DEBUG_OP=delete|undo|redo`：脚本化跑一步写操作，验收
+                        // 撤销栈与重做栈（撤销会重新扫描，所以只跑一次）。
+                        if let Ok(op) = std::env::var("FCMP_DEBUG_OP") {
+                            static DONE: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            if !DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                match op.as_str() {
+                                    "undo" => this.undo(cx),
+                                    "redo" => this.redo(cx),
+                                    _ => {
+                                        if let Some(row) =
+                                            this.rows.iter().find(|row| !row.is_dir).cloned()
+                                        {
+                                            this.selected = Some(row.rel.clone());
+                                            this.selected_side = Some(Side::Left);
+                                            this.run_op(Action::Delete, cx);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(err) => this.status = format!("扫描失败：{err}").into(),
@@ -3313,6 +3412,22 @@ impl Fcmp {
         }
     }
 
+    /// 重做刚刚撤销的一步：路径回到撤销前的样子。
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        let keep = self.selected.clone();
+        match self.ops.redo() {
+            Ok(message) => {
+                self.status = message.into();
+                self.preselect = keep;
+                self.start_scan(cx);
+            }
+            Err(err) => {
+                self.status = err.into();
+                cx.notify();
+            }
+        }
+    }
+
     /// 某一侧的基础目录，没扫描成功时返回 `None`。
     fn base(&self, side: Side) -> Option<PathBuf> {
         self.session.as_ref().map(|session| match side {
@@ -4009,9 +4124,15 @@ impl Fcmp {
             return self.save_edits(cx);
         }
 
-        // Ctrl+Z：撤销最近一次复制 / 移动 / 删除。
+        // Ctrl+Z：撤销最近一次复制 / 移动 / 删除；Ctrl+Y 或 Ctrl+Shift+Z 重做。
         if keystroke.modifiers.control && keystroke.key == "z" {
+            if keystroke.modifiers.shift {
+                return self.redo(cx);
+            }
             return self.undo(cx);
+        }
+        if keystroke.modifiers.control && keystroke.key == "y" {
+            return self.redo(cx);
         }
 
         // Ctrl+N / Ctrl+P：下一处 / 上一处差异（文件视图里才有效）。
