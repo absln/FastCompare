@@ -16,6 +16,7 @@ pub mod diff;
 pub mod dircmp;
 pub mod dirdiff;
 pub mod error;
+pub mod fsutil;
 pub mod hexdiff;
 pub mod image_info;
 pub mod inline;

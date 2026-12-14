@@ -1,6 +1,6 @@
 # fcmp
 
-跨平台文件对比工具，开源 + 自用。Rust 引擎负责解析与差分，Tauri 2 + Vue 3 + TypeScript 负责界面。
+跨平台文件对比工具，开源 + 自用。Rust 引擎负责解析与差分，界面有两套：Tauri 2 + Vue 3（功能完整）和原生的 GPUI 版（`crates/fc-app`，见 [docs/GPUI-界面.md](docs/GPUI-界面.md)）。
 
 > 本项目全部功能自研，不反编译、不复制任何商业软件（如 Beyond Compare）的代码、资源与界面，也不读取其私有格式。
 
@@ -43,6 +43,7 @@
 ```bash
 cargo test --workspace          # 引擎测试
 cargo build --release -p fcmp   # CLI
+cargo build --release -p fcmp-gpui   # 原生 GPUI 界面
 ```
 
 需要 Rust 1.95+（写 RAR 用的 `rar-rs` 要求）；Node 侧用 pnpm。
@@ -215,3 +216,4 @@ docs               功能说明书与截图
 ## 许可
 
 MIT。见 [LICENSE](LICENSE)。RAR 写入依赖 `rar-rs`（BSD-2-Clause），其版权与许可全文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+

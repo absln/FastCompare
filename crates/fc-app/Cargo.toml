@@ -1,0 +1,14 @@
+[package]
+name = "fcmp-gpui"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+
+[[bin]]
+name = "fcmp-gpui"
+path = "src/main.rs"
+
+[dependencies]
+fc-core = { path = "../fc-core" }
+gpui = "0.2.2"
+

@@ -23,6 +23,7 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::dirdiff::{DirOptions, DirStats, Status};
+use crate::fsutil::{read_sorted, MAX_DEPTH};
 
 const CHUNK: usize = 64 * 1024;
 const MINOR_TOLERANCE_MS: i64 = 2_000;
@@ -156,25 +157,54 @@ struct Walk {
 }
 
 impl Walk {
-    /// Returns how many entries live under `dir`, not counting `dir` itself.
-    fn walk(&mut self, dir: &Path, rel: &str, progress: &mut dyn FnMut(usize)) -> io::Result<usize> {
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "扫描已取消"));
-        }
-        self.dirs.insert(rel.to_string());
-        if self.truncated {
-            return Ok(0);
+    /// Returns how many entries live under `root`, not counting `root` itself.
+    ///
+    /// The walk is iterative on purpose. A generated folder can be thousands of
+    /// levels deep, and one recursion frame per level is enough to overflow the
+    /// 1 MB main-thread stack and take the whole process down (`0xC00000FD` on
+    /// Windows). Frames live on the heap here, so depth costs memory, not stack.
+    ///
+    /// Two further guards keep a runaway tree survivable:
+    /// - [`MAX_DEPTH`] stops descending and marks the folder as a leaf, so a
+    ///   3600-level directory becomes 128 levels of rows instead of a crash.
+    /// - A folder that cannot be listed (deleted mid-scan, locked, or simply too
+    ///   long for the OS) is kept as a leaf instead of aborting both sides.
+    fn walk(&mut self, root: &Path, progress: &mut dyn FnMut(usize)) -> io::Result<usize> {
+        struct Frame {
+            rel: String,
+            entries: std::vec::IntoIter<fs::DirEntry>,
+            /// Entries seen in this folder plus everything found below it.
+            count: usize,
         }
 
-        let mut listing: Vec<_> = fs::read_dir(dir)?.flatten().collect();
-        listing.sort_by_key(|e| e.file_name());
-
-        let mut count = 0usize;
+        self.dirs.insert(String::new());
+        let mut stack: Vec<Frame> = vec![Frame {
+            rel: String::new(),
+            entries: read_sorted(root)?.into_iter(),
+            count: 0,
+        }];
         let mut last_report = 0usize;
-        for entry in listing {
+
+        while let Some(frame) = stack.last_mut() {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "扫描已取消"));
+            }
             if self.truncated {
                 break;
             }
+
+            let Some(entry) = frame.entries.next() else {
+                let done = stack.pop().expect("frame checked above");
+                if let Some(parent) = stack.last_mut() {
+                    parent.count += done.count;
+                }
+                if !done.rel.is_empty() {
+                    self.subtree.insert(done.rel, done.count);
+                }
+                continue;
+            };
+            let rel = frame.rel.clone();
+
             let name = entry.file_name().to_string_lossy().to_string();
             if self.ignore_git && name == ".git" {
                 continue;
@@ -190,37 +220,49 @@ impl Walk {
             let mtime = metadata.as_ref().and_then(|m| m.modified().ok()).and_then(to_millis);
             let is_dir = file_type.is_dir();
 
-            self.map.entry(rel.to_string()).or_default().push(Child {
+            self.map.entry(rel.clone()).or_default().push(Child {
                 name: name.clone(),
                 is_dir,
                 size,
                 mtime,
             });
             self.total += 1;
-            count += 1;
+            if let Some(frame) = stack.last_mut() {
+                frame.count += 1;
+            }
 
             if is_dir {
-                let child_rel = join_rel(rel, &name);
+                let child_rel = join_rel(&rel, &name);
                 let depth = depth_of(&child_rel);
-                if self.max_depth.is_some_and(|cap| depth >= cap) {
+                let capped = depth >= MAX_DEPTH || self.max_depth.is_some_and(|cap| depth >= cap);
+                if capped {
                     // Stop at the cap: the folder row is real, its inside is not.
                     self.dirs.insert(child_rel.clone());
                     self.subtree.insert(child_rel, 0);
                 } else {
-                    let below = self.walk(&entry.path(), &child_rel, progress)?;
-                    self.subtree.insert(child_rel, below);
-                    count += below;
-                }
-                if self.truncated {
-                    break;
+                    self.dirs.insert(child_rel.clone());
+                    match read_sorted(&entry.path()) {
+                        Ok(listing) => stack.push(Frame {
+                            rel: child_rel,
+                            entries: listing.into_iter(),
+                            count: 0,
+                        }),
+                        Err(_) => {
+                            self.subtree.insert(child_rel, 0);
+                        }
+                    }
                 }
             }
+
             if self.total - last_report >= PROGRESS_STEP {
                 last_report = self.total;
                 progress(self.total);
             }
         }
-        Ok(count)
+
+        // Truncation or cancellation can leave frames unpopped; the counts for
+        // those folders are unknown, which is exactly what a leaf reports.
+        Ok(0)
     }
 }
 
@@ -332,7 +374,7 @@ fn scan_side(
         max_depth,
         cancel,
     };
-    walk.walk(root, "", &mut |n| progress(DirProgress { side, scanned: n }))?;
+    walk.walk(root, &mut |n| progress(DirProgress { side, scanned: n }))?;
     for list in walk.map.values_mut() {
         list.sort_by(|a, b| a.name.cmp(&b.name));
     }

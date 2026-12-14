@@ -19,6 +19,7 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::archive::{open_rar, open_sevenz, ZipSource};
+use crate::fsutil::{read_sorted, MAX_DEPTH};
 
 const MAX_ENTRIES: usize = 200_000;
 const CHUNK: usize = 64 * 1024;
@@ -121,7 +122,7 @@ impl LocalSource {
 impl Source for LocalSource {
     fn scan(&mut self) -> std::io::Result<Vec<ManifestEntry>> {
         let mut out = Vec::new();
-        walk_local(&self.root, "", &mut out)?;
+        walk_local(&self.root, &mut out)?;
         Ok(out)
     }
 
@@ -135,11 +136,29 @@ impl Source for LocalSource {
     }
 }
 
-fn walk_local(dir: &Path, rel: &str, out: &mut Vec<ManifestEntry>) -> std::io::Result<()> {
-    let mut entries: Vec<_> = fs::read_dir(dir)?.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
+fn walk_local(root: &Path, out: &mut Vec<ManifestEntry>) -> std::io::Result<()> {
+    // Iterative like `dircmp::Walk`: depth has to cost heap, not stack, and
+    // `MAX_DEPTH` keeps a runaway tree from being chased to its end.
+    struct Frame {
+        rel: String,
+        depth: usize,
+        entries: std::vec::IntoIter<fs::DirEntry>,
+    }
 
-    for entry in entries {
+    let mut stack = vec![Frame {
+        rel: String::new(),
+        depth: 0,
+        entries: read_sorted(root)?.into_iter(),
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        let Some(entry) = frame.entries.next() else {
+            stack.pop();
+            continue;
+        };
+        let rel = frame.rel.clone();
+        let depth = frame.depth;
+
         let name = entry.file_name().to_string_lossy().to_string();
         let child_rel = if rel.is_empty() {
             name.clone()
@@ -157,7 +176,15 @@ fn walk_local(dir: &Path, rel: &str, out: &mut Vec<ManifestEntry>) -> std::io::R
                 size: 0,
                 mtime,
             });
-            walk_local(&entry.path(), &child_rel, out)?;
+            if depth + 1 < MAX_DEPTH {
+                if let Ok(listing) = read_sorted(&entry.path()) {
+                    stack.push(Frame {
+                        rel: child_rel,
+                        depth: depth + 1,
+                        entries: listing.into_iter(),
+                    });
+                }
+            }
         } else {
             out.push(ManifestEntry {
                 rel: child_rel,
@@ -295,6 +322,10 @@ impl<'a> Builder<'a> {
     fn walk(&mut self, parent: &str, depth: usize) -> (bool, usize) {
         if self.truncated || self.entries.len() >= MAX_ENTRIES {
             self.truncated = true;
+            return (false, 0);
+        }
+        if depth >= MAX_DEPTH {
+            // Deep enough: the row is already on screen, its inside stays unread.
             return (false, 0);
         }
 
@@ -477,10 +508,15 @@ impl<'a> Builder<'a> {
 }
 
 fn count_subtree(children: &HashMap<String, Vec<String>>, rel: &str) -> usize {
+    // Iterative: an archive or a generated tree can nest far past the stack.
     let mut total = 0;
-    if let Some(list) = children.get(rel) {
-        for child in list {
-            total += 1 + count_subtree(children, child);
+    let mut stack = vec![rel.to_string()];
+    while let Some(dir) = stack.pop() {
+        if let Some(list) = children.get(&dir) {
+            for child in list {
+                total += 1;
+                stack.push(child.clone());
+            }
         }
     }
     total
