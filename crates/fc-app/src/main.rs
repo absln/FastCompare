@@ -14,6 +14,7 @@ mod dpi;
 mod edit;
 mod fileview;
 mod highlight;
+mod icons;
 mod instance;
 mod model;
 mod ops;
@@ -1125,190 +1126,6 @@ impl Fcmp {
     }
 
     /// 目录行的操作条：复制 / 移动 / 删除 / 预览 / 撤销。
-    fn action_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let button = |label: &'static str, action: Action| -> AnyElement {
-            div()
-                .id(SharedString::from(format!("op-{label}")))
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(BORDER))
-                .text_xs()
-                .text_color(rgb(FG))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                .child(label)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, _window, cx| this.run_op(action, cx)),
-                )
-                .into_any_element()
-        };
-
-        let undo = {
-            let enabled = self.ops.can_undo();
-            let label = match self.ops.last_label() {
-                Some(last) => SharedString::from(format!("撤销 {last}")),
-                None => SharedString::from("撤销"),
-            };
-            let mut item = div()
-                .id("op-undo")
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(BORDER))
-                .text_xs()
-                .text_color(rgb(if enabled { FG } else { 0x4a505a }))
-                .child(label);
-            if enabled {
-                item = item
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| this.undo(cx)),
-                    );
-            }
-            item.into_any_element()
-        };
-
-        let redo = {
-            let enabled = self.ops.can_redo();
-            let label = match self.ops.redo_label() {
-                Some(last) => SharedString::from(format!("重做 {last}")),
-                None => SharedString::from("重做"),
-            };
-            let mut item = div()
-                .id("op-redo")
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(BORDER))
-                .text_xs()
-                .text_color(rgb(if enabled { FG } else { 0x4a505a }))
-                .child(label);
-            if enabled {
-                item = item
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| this.redo(cx)),
-                    );
-            }
-            item.into_any_element()
-        };
-
-        // 复制 / 移动只朝一个方向：点的是左栏就向右送，点的是右栏就向左送。
-        let row = self.selected_row();
-        let in_left = row.as_ref().is_some_and(|row| row.verdict != Verdict::RightOnly);
-        let in_right = row.as_ref().is_some_and(|row| row.verdict != Verdict::LeftOnly);
-        let toward_right = match self.selected_side {
-            Some(Side::Right) => false,
-            Some(Side::Left) => true,
-            None => in_left,
-        };
-
-        let mut bar = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_3()
-            .py_1()
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(BG));
-        // 归档（zip / rar / 7z）也能写：写操作照常出现，进度就在条上。
-        let archive = self.archive_mode();
-        if in_left && toward_right {
-            bar = bar
-                .child(button("复制 →", Action::CopyToRight))
-                .child(button("移动 →", Action::MoveToRight));
-        } else if in_right && !toward_right {
-            bar = bar
-                .child(button("← 复制", Action::CopyToLeft))
-                .child(button("← 移动", Action::MoveToLeft));
-        }
-        bar = bar
-            .child(button("删除", Action::Delete))
-            .child(button("预览", Action::Preview))
-            .child(
-                div()
-                    .id("op-new-folder")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(FG))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child("新建")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| this.open_new_folder(cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .id("op-rename")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(if self.selected.is_some() { FG } else { 0x4a505a }))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child("重命名")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| this.open_rename(cx)),
-                    ),
-            )
-            .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(BORDER)))
-            .child(undo)
-            .child(redo);
-        if archive {
-            bar = bar.child(
-                div()
-                    .px_1()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(rgb(FIELD))
-                    .text_xs()
-                    .text_color(rgb(MINOR))
-                    .child(SharedString::from(format!(
-                        "归档可写 · {}",
-                        self.archive_side_label()
-                    ))),
-            );
-        }
-        if self.archive_busy() || self.archive_run.is_some() {
-            bar = bar.child(self.archive_progress(cx));
-        }
-        bar.child(div().flex_1())
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(SharedString::from(if self.multi.len() > 1 {
-                        format!("已选 {} 项 · 最后一个 {}", self.multi.len(),
-                            self.selected.clone().unwrap_or_default())
-                    } else {
-                        self.selected
-                            .clone()
-                            .unwrap_or_else(|| "未选中".to_string())
-                    })),
-            )
-            .into_any_element()
-    }
-
     /// 名称过滤框：点击后直接输入，Esc 退出输入。
     fn filter_box(&self, cx: &mut Context<Self>) -> AnyElement {        let active = self.filtering;
         let empty = self.filter_text.is_empty();
@@ -1324,6 +1141,8 @@ impl Fcmp {
             .items_center()
             .gap_1()
             .w(px(190.0))
+            .min_w(px(90.0))
+            .flex_shrink()
             .px_2()
             .py_0p5()
             .rounded_md()
@@ -1374,101 +1193,6 @@ impl Fcmp {
     }
 
     /// 目录工具栏：筛选下拉 + 展开 / 折叠 / 刷新 / 交换 + 名称过滤框。
-    fn filter_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let tool = |label: &'static str,
-                    id: &'static str,
-                    enabled: bool,
-                    action: fn(&mut Fcmp, &mut Context<Fcmp>)| -> AnyElement {
-            let mut item = div()
-                .id(id)
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(BORDER))
-                .text_xs()
-                .text_color(rgb(if enabled { FG } else { 0x4a505a }))
-                .child(label);
-            if enabled {
-                item = item
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event, _window, cx| action(this, cx)),
-                    );
-            }
-            item.into_any_element()
-        };
-        let expandable = self.rows.iter().any(|row| row.is_dir);
-
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_3()
-            .py_1()
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(BG))
-            .child(
-                div()
-                    .id("dir-filter")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if self.filter_menu.is_some() { ACCENT } else { BORDER }))
-                    .bg(rgb(FIELD))
-                    .text_xs()
-                    .text_color(rgb(FG))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child(SharedString::from(format!(
-                        "筛选：{} ▾",
-                        self.filter.label()
-                    )))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
-                            let at = (
-                                f32::from(event.position.x),
-                                f32::from(event.position.y),
-                            );
-                            this.filter_menu = Some(at);
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(div().w(px(8.0)))
-            .child(tool("全部展开", "dir-expand-all", expandable, |this, cx| {
-                this.expand_all(cx)
-            }))
-            .child(tool("展开一层", "dir-expand", expandable, |this, cx| {
-                this.expand_visible(cx)
-            }))
-            .child(tool("全部折叠", "dir-collapse", !self.expanded.is_empty(), |this, cx| {
-                this.collapse_all(cx)
-            }))
-            .child(tool("刷新", "dir-refresh", self.session.is_some(), |this, cx| {
-                this.start_scan(cx)
-            }))
-            .child(tool("交换", "dir-swap", true, |this, cx| this.swap_sides(cx)))
-            .child(div().flex_1())
-            .child(self.filter_box(cx))
-            .child(
-                div()
-                    .pl_2()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(SharedString::from(format!("显示 {} 行", self.rows.len()))),
-            )
-            .into_any_element()
-    }
-
     /// 全部展开：沿目录树把能看到的目录都展开，最多 400 个——和 Tauri 版的预算一致，
     /// 免得一棵几万节点的树一次铺成全表把界面拖死。
     fn expand_all(&mut self, cx: &mut Context<Self>) {
@@ -3470,307 +3194,6 @@ impl Fcmp {
     }
 
     /// 文件视图的工具栏，对应 Tauri 版：行过滤、行号、着色、跳差异、整文件复制、刷新。
-    fn file_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let lines_view = matches!(self.file, Some(FileView::Lines { .. }));
-
-        let mut bar = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_3()
-            .py_1()
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(0x181b21));
-
-        if lines_view {
-            for filter in [LineFilter::All, LineFilter::Diff, LineFilter::Same] {
-                let active = self.line_filter == filter;
-                bar = bar.child(
-                    div()
-                        .id(SharedString::from(format!("line-filter-{}", filter.label())))
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .text_xs()
-                        .bg(if active { rgb(ACCENT) } else { rgb(0x00000000) })
-                        .text_color(rgb(if active { FG } else { DIM }))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                        .child(filter.label())
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
-                                this.line_filter = filter;
-                                this.line_focus = 0;
-                                cx.notify();
-                            }),
-                        ),
-                );
-            }
-            let count = self.visible_rows().len();
-            bar = bar.child(
-                div()
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(SharedString::from(format!("{count} 行"))),
-            );
-            bar = bar.child(div().w(px(8.0)));
-
-            // 分段显示开关：只列差异块与上下文
-            let sections_on = self.sections_on;
-            bar = bar.child(
-                div()
-                    .id("sections-toggle")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if sections_on { ACCENT } else { BORDER }))
-                    .text_xs()
-                    .text_color(rgb(if sections_on { FG } else { DIM }))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child("分段")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| {
-                            this.sections_on = !this.sections_on;
-                            this.line_focus = 0;
-                            cx.notify();
-                        }),
-                    ),
-            );
-            if !self.open_gaps.is_empty() {
-                let gaps = self.open_gaps.len();
-                bar = bar.child(
-                    div()
-                        .id("gaps-reset")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .text_xs()
-                        .text_color(rgb(DIM))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                        .child(SharedString::from(format!("收起展开的 {gaps} 段")))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| this.close_gaps(cx)),
-                        ),
-                );
-            }
-
-            // 行号开关
-            let numbers = self.show_numbers;
-            bar = bar.child(
-                div()
-                    .id("line-numbers")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if numbers { ACCENT } else { BORDER }))
-                    .text_xs()
-                    .text_color(rgb(if numbers { FG } else { DIM }))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child("行号")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| {
-                            this.show_numbers = !this.show_numbers;
-                            cx.notify();
-                        }),
-                    ),
-            );
-
-            // 上一处 / 下一处差异
-            bar = bar.child(
-                div()
-                    .id("prev-diff")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(FG))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child("↑ 上一处")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| this.jump_line(false, cx)),
-                    ),
-            );
-            bar = bar.child(
-                div()
-                    .id("next-diff")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(FG))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child("↓ 下一处")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| this.jump_line(true, cx)),
-                    ),
-            );
-        }
-
-        bar = bar.child(div().flex_1());
-
-        // 未保存的行改动：保存 / 放弃，和状态提示放一起。
-        if !self.overrides.is_empty() {
-            let count = self.overrides.len();
-            bar = bar.child(
-                div()
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgb(0xe0b050))
-                    .child(SharedString::from(format!("未保存 {count} 行"))),
-            );
-            // 归档成员也能 Ctrl+S：整份换成员。
-            bar = bar.child(
-                div()
-                    .id("save-edits")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(rgb(ACCENT))
-                    .text_xs()
-                    .text_color(rgb(FG))
-                    .cursor_pointer()
-                    .hover(|style| style.opacity(0.85))
-                    .child("保存 Ctrl+S")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| this.save_edits(cx)),
-                    ),
-            );
-            bar = bar.child(
-                div()
-                    .id("discard-edits")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child("放弃")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| this.discard_edits(cx)),
-                    ),
-            );
-            bar = bar.child(div().w(px(8.0)));
-        }
-
-        // 整文件复制：按选中的那半栏决定方向，只给一个按钮。
-        let row = self.selected_row();
-        if self.selected.is_some() {
-            let in_left = row.as_ref().is_some_and(|row| row.verdict != Verdict::RightOnly);
-            let in_right = row.as_ref().is_some_and(|row| row.verdict != Verdict::LeftOnly);
-            let toward_right = match self.selected_side {
-                Some(Side::Right) => false,
-                Some(Side::Left) => true,
-                None => in_left,
-            };
-            // 归档成员也能整份复制：写到容器里的同名成员。
-            let copyable = !matches!(self.file, Some(FileView::Note(_)));
-            if copyable && in_left && toward_right {
-                bar = bar.child(
-                    div()
-                        .id("copy-whole-right")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .text_xs()
-                        .text_color(rgb(FG))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                        .child("整份 → 右")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| this.copy_whole(true, cx)),
-                        ),
-                );
-            }
-            if copyable && in_right && !toward_right {
-                bar = bar.child(
-                    div()
-                        .id("copy-whole-left")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .text_xs()
-                        .text_color(rgb(FG))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                        .child("整份 ← 左")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| this.copy_whole(false, cx)),
-                        ),
-                );
-            }
-            bar = bar.child(
-                div()
-                    .id("file-refresh")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child("刷新")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| this.refresh_file(cx)),
-                    ),
-            );
-            bar = bar.child(
-                div()
-                    .id("file-swap")
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child("交换")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| this.swap_sides(cx)),
-                    ),
-            );
-        }
-
-        bar.into_any_element()
-    }
-
     /// 十六进制视图换一段行（翻页 / 跳到下一处差异）。
     fn seek_hex(&mut self, start: usize, cx: &mut Context<Self>) {
         let Some(FileView::Hex(hex)) = self.file.as_ref() else {
@@ -5717,16 +5140,9 @@ impl Fcmp {
 
         div()
             .flex()
-            .flex_col()
+            .items_center()
             .flex_1()
             .min_w_0()
-            .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(if side == Side::Left { "左侧" } else { "右侧" }),
-            )
             .child(
                 div()
                     .flex()
@@ -5758,22 +5174,29 @@ impl Fcmp {
                                 }),
                             ),
                     )
-                    .child(icon_button(
-                        "↑",
+                    .child(glyph_button(
+                        "icons/up.svg",
                         if side == Side::Left { "left-up" } else { "right-up" },
-                        can_up,                        move |this, cx| this.go_up(side, cx),
+                        "上一层",
+                        false,
+                        can_up,
+                        move |this, cx| this.go_up(side, cx),
                         cx,
                     ))
-                    .child(icon_button(
-                        "📁",
+                    .child(glyph_button(
+                        "icons/folder.svg",
                         if side == Side::Left { "left-pick" } else { "right-pick" },
+                        "选择文件夹",
+                        false,
                         true,
                         move |this, cx| this.pick_dir(side, cx),
                         cx,
                     ))
-                    .child(icon_button(
-                        "🗜",
+                    .child(glyph_button(
+                        "icons/archive.svg",
                         if side == Side::Left { "left-archive" } else { "right-archive" },
+                        "比较归档（zip / rar / 7z）",
+                        false,
                         true,
                         move |this, cx| this.pick_archive(side, cx),
                         cx,
@@ -5782,133 +5205,642 @@ impl Fcmp {
             .into_any_element()
     }
 
+    /// 第一行：左右两条路径。动作都在下面那条工具栏里，这一行只说「比较什么」。
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex()
             .flex_col()
             .gap_2()
             .px_3()
-            .py_2()
+            .py_1p5()
             .bg(rgb(PANEL))
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(
                 div()
                     .flex()
-                    .gap_3()
-                    .items_end()
+                    .gap_2()
+                    .items_center()
                     .child(self.path_field(Side::Left, "左侧", cx))
                     .child(self.path_field(Side::Right, "右侧", cx))
                     .child(
                         div()
                             .id("compare")
-                            .px_4()
-                            .py_2()
+                            .flex_shrink_0()
+                            .px_3()
+                            .h(px(28.0))
+                            .flex()
+                            .items_center()
                             .rounded_md()
                             .bg(rgb(if self.busy { FIELD } else { ACCENT }))
                             .text_sm()
                             .text_color(rgb(FG))
                             .cursor_pointer()
+                            .hover(|style| style.opacity(0.9))
                             .child(if self.busy { "扫描中…" } else { "比较" })
                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
                                 this.start_scan(cx);
                             })),
                     )
-                    .child(
-                        div()
-                            .id("swap")
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .text_sm()
-                            .text_color(rgb(DIM))
-                            .cursor_pointer()
-                            .child("交换")
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
-                                std::mem::swap(&mut this.left_path, &mut this.right_path);
-                                if this.session.is_some() {
-                                    this.start_scan(cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(SharedString::from(self.status.clone()))
-                    .child(div().flex_1())
-                    .child({
-                        let label = if self.syntax { "着色开" } else { "着色关" };
-                        let auto = self.lang_override.is_none();
-                        let auto_label = match self.selected.as_deref() {
-                            Some(rel) => format!("自动（{}）", highlight::lang_of(Path::new(rel)).label()),
-                            None => "自动".to_string(),
-                        };
-                        let lang_label = self
-                            .lang_override
-                            .map(|lang| lang.label().to_string())
-                            .unwrap_or(auto_label);
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .id("syntax-toggle")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(rgb(if self.syntax { BORDER } else { 0x00000000 }))
-                                    .bg(if self.syntax { rgb(FIELD) } else { rgb(0x00000000) })
-                                    .text_color(rgb(if self.syntax { FG } else { DIM }))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                                    .child(label)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _event, _window, cx| {
-                                            this.syntax = !this.syntax;
-                                            this.lang_menu = None;
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("lang-menu-button")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(rgb(if self.lang_menu.is_some() { ACCENT } else { BORDER }))
-                                    .bg(rgb(FIELD))
-                                    .text_color(rgb(if auto && self.syntax { DIM } else { FG }))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                                    .child(SharedString::from(format!("{lang_label} ▾")))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
-                                            this.lang_menu =
-                                                Some((event.position.x.into(), event.position.y.into()));
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                    })
+                    .child(glyph_button(
+                        "icons/swap.svg",
+                        "swap",
+                        "交换左右",
+                        false,
+                        true,
+                        |this, cx| {
+                            std::mem::swap(&mut this.left_path, &mut this.right_path);
+                            if this.session.is_some() {
+                                this.start_scan(cx);
+                            } else {
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    )),
             )
             .into_any_element()
     }
+
+    /// 第二行：唯一的工具栏。按当前比较对象换按钮组（目录 / 文件 / 三方合并），
+    /// 按钮是图标 + 悬停提示，动作文字不再占宽度。
+    fn main_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .h(px(42.0))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(0x181b21))
+            .child(self.view_switch(cx))
+            .child(sep());
+        bar = match self.view {
+            View::Dir => bar.child(self.dir_toolbar(cx)),
+            View::File => bar.child(self.file_toolbar(cx)),
+            View::Merge => bar.child(self.merge_toolbar(cx)),
+        };
+        bar.child(div().flex_1().min_w_0())
+            .child(
+                div()
+                    .px_2()
+                    .flex_shrink()
+                    .min_w_0()
+                    .max_w(px(300.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(self.status.clone())),
+            )
+            .into_any_element()
+    }
+
+    /// 视图切换（目录 / 文件 / 三方合并），塞在工具栏最左边。
+    fn view_switch(&self, cx: &mut Context<Self>) -> AnyElement {
+        let has_file = self.file.is_some();
+        let mut row = div().flex().items_center().gap_1().flex_shrink_0();
+        for (view, icon, tip, enabled) in [
+            (View::Dir, "icons/folder.svg", "目录比较", true),
+            (View::File, "icons/file.svg", "文件比较", has_file),
+            (View::Merge, "icons/merge.svg", "三方合并", true),
+        ] {
+            row = row.child(glyph_button(
+                icon,
+                match view {
+                    View::Dir => "view-dir",
+                    View::File => "view-file",
+                    View::Merge => "view-merge",
+                },
+                tip,
+                self.view == view,
+                enabled,
+                move |this, cx| {
+                    this.view = view;
+                    if view != View::Merge {
+                        this.merge_focus = None;
+                    } else {
+                        // 进合并页时，把当前比较的两侧文件顺手填进去。
+                        if this.merge_left.trim().is_empty()
+                            && std::path::Path::new(this.left_path.trim()).is_file()
+                        {
+                            this.merge_left = this.left_path.trim().to_string();
+                        }
+                        if this.merge_right.trim().is_empty()
+                            && std::path::Path::new(this.right_path.trim()).is_file()
+                        {
+                            this.merge_right = this.right_path.trim().to_string();
+                        }
+                    }
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
+        row.into_any_element()
+    }
+
+    /// 目录视图的按钮组：只出按钮，底色和分隔交给 main_toolbar 排。
+    fn dir_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let expandable = self.rows.iter().any(|row| row.is_dir);
+        // 复制 / 移动只朝一个方向：点的是左栏就向右送，点的是右栏就向左送。
+        let row = self.selected_row();
+        let in_left = row.as_ref().is_some_and(|row| row.verdict != Verdict::RightOnly);
+        let in_right = row.as_ref().is_some_and(|row| row.verdict != Verdict::LeftOnly);
+        let toward_right = match self.selected_side {
+            Some(Side::Right) => false,
+            Some(Side::Left) => true,
+            None => in_left,
+        };
+
+        let mut bar = div().flex().items_center().gap_1().flex_shrink_0();
+        // 显示范围（全部 / 仅差异 / 仅相同 …）：值型下拉，保留文字。
+        bar = bar.child(
+            div()
+                .id("dir-filter")
+                .flex()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .px_2()
+                .h(px(26.0))
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(if self.filter_menu.is_some() { ACCENT } else { BORDER }))
+                .bg(rgb(FIELD))
+                .text_xs()
+                .text_color(rgb(FG))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                .child(gpui::svg().path("icons/filter.svg").w(px(13.0)).h(px(13.0)))
+                .child(SharedString::from(format!("{} ▾", self.filter.label())))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                        this.filter_menu =
+                            Some((f32::from(event.position.x), f32::from(event.position.y)));
+                        cx.notify();
+                    }),
+                ),
+        );
+        bar = bar
+            .child(self.filter_box(cx))
+            .child(sep())
+            .child(glyph_button(
+                "icons/expand.svg",
+                "dir-expand-all",
+                "全部展开",
+                false,
+                expandable,
+                |this, cx| this.expand_all(cx),
+                cx,
+            ))
+            .child(glyph_button(
+                "icons/collapse.svg",
+                "dir-collapse",
+                "全部折叠",
+                false,
+                !self.expanded.is_empty(),
+                |this, cx| this.collapse_all(cx),
+                cx,
+            ))
+            .child(glyph_button(
+                "icons/refresh.svg",
+                "dir-refresh",
+                "重新比较",
+                false,
+                self.session.is_some(),
+                |this, cx| this.start_scan(cx),
+                cx,
+            ))
+            .child(glyph_button(
+                "icons/swap.svg",
+                "dir-swap",
+                "交换左右",
+                false,
+                true,
+                |this, cx| this.swap_sides(cx),
+                cx,
+            ))
+            .child(sep());
+        if in_left && toward_right {
+            bar = bar
+                .child(glyph_button(
+                    "icons/copy-right.svg",
+                    "op-copy-right",
+                    "复制到右侧",
+                    false,
+                    true,
+                    |this, cx| this.run_op(Action::CopyToRight, cx),
+                    cx,
+                ))
+                .child(glyph_button(
+                    "icons/move-right.svg",
+                    "op-move-right",
+                    "移动到右侧",
+                    false,
+                    true,
+                    |this, cx| this.run_op(Action::MoveToRight, cx),
+                    cx,
+                ));
+        } else if in_right && !toward_right {
+            bar = bar
+                .child(glyph_button(
+                    "icons/copy-left.svg",
+                    "op-copy-left",
+                    "复制到左侧",
+                    false,
+                    true,
+                    |this, cx| this.run_op(Action::CopyToLeft, cx),
+                    cx,
+                ))
+                .child(glyph_button(
+                    "icons/move-left.svg",
+                    "op-move-left",
+                    "移动到左侧",
+                    false,
+                    true,
+                    |this, cx| this.run_op(Action::MoveToLeft, cx),
+                    cx,
+                ));
+        }
+        bar = bar
+            .child(sep())
+            .child(glyph_button(
+                "icons/plus.svg",
+                "op-new-folder",
+                "新建文件夹",
+                false,
+                true,
+                |this, cx| this.open_new_folder(cx),
+                cx,
+            ))
+            .child(glyph_button(
+                "icons/pencil.svg",
+                "op-rename",
+                "重命名",
+                false,
+                self.selected.is_some(),
+                |this, cx| this.open_rename(cx),
+                cx,
+            ))
+            .child(glyph_button(
+                "icons/trash.svg",
+                "op-delete",
+                "删除到回收站",
+                false,
+                true,
+                |this, cx| this.run_op(Action::Delete, cx),
+                cx,
+            ))
+            .child(glyph_button(
+                "icons/eye.svg",
+                "op-preview",
+                "预览",
+                false,
+                true,
+                |this, cx| this.run_op(Action::Preview, cx),
+                cx,
+            ))
+            .child(sep())
+            .child(glyph_button(
+                "icons/undo.svg",
+                "op-undo",
+                "撤销",
+                false,
+                self.ops.can_undo(),
+                |this, cx| this.undo(cx),
+                cx,
+            ))
+            .child(glyph_button(
+                "icons/redo.svg",
+                "op-redo",
+                "重做",
+                false,
+                self.ops.can_redo(),
+                |this, cx| this.redo(cx),
+                cx,
+            ));
+        if self.archive_mode() {
+            bar = bar.child(
+                div()
+                    .px_2()
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .bg(rgb(FIELD))
+                    .text_xs()
+                    .text_color(rgb(MINOR))
+                    .child(SharedString::from(format!(
+                        "归档可写 · {}",
+                        self.archive_side_label()
+                    ))),
+            );
+        }
+        if self.archive_busy() || self.archive_run.is_some() {
+            bar = bar.child(self.archive_progress(cx));
+        }
+        bar.into_any_element()
+    }
+
+    /// 文件视图的按钮组：差异导航 + 显示过滤 + 整份复制，全部图标化。
+    fn file_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let lines_view = matches!(self.file, Some(FileView::Lines { .. }));
+        let kind = self
+            .file
+            .as_ref()
+            .map(|view| view.kind_label())
+            .unwrap_or("文件");
+        let mut bar = div().flex().items_center().gap_1().min_w_0().flex_shrink_0();
+        bar = bar
+            .child(
+                div()
+                    .px_1()
+                    .min_w_0()
+                    .max_w(px(240.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_sm()
+                    .text_color(rgb(FG))
+                    .child(SharedString::from(
+                        self.selected.clone().unwrap_or_else(|| "文件".to_string()),
+                    )),
+            )
+            .child(
+                div()
+                    .px_1()
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .bg(rgb(FIELD))
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(kind)),
+            )
+            .child(sep());
+
+        if lines_view {
+            bar = bar
+                .child(glyph_button(
+                    "icons/prev.svg",
+                    "prev-diff",
+                    "上一处差异",
+                    false,
+                    true,
+                    |this, cx| this.jump_line(false, cx),
+                    cx,
+                ))
+                .child(glyph_button(
+                    "icons/next.svg",
+                    "next-diff",
+                    "下一处差异",
+                    false,
+                    true,
+                    |this, cx| this.jump_line(true, cx),
+                    cx,
+                ))
+                .child(sep());
+            for (filter, id) in [
+                (LineFilter::All, "lf-all"),
+                (LineFilter::Diff, "lf-diff"),
+                (LineFilter::Same, "lf-same"),
+            ] {
+                bar = bar.child(seg_text(
+                    filter.label(),
+                    id,
+                    self.line_filter == filter,
+                    move |this, cx| {
+                        this.line_filter = filter;
+                        this.line_focus = 0;
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+            bar = bar
+                .child(sep())
+                .child(glyph_button(
+                    "icons/sections.svg",
+                    "sections-toggle",
+                    "分段显示差异",
+                    self.sections_on,
+                    true,
+                    |this, cx| {
+                        this.sections_on = !this.sections_on;
+                        this.line_focus = 0;
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(glyph_button(
+                    "icons/numbers.svg",
+                    "line-numbers",
+                    "显示行号",
+                    self.show_numbers,
+                    true,
+                    |this, cx| {
+                        this.show_numbers = !this.show_numbers;
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(glyph_button(
+                    "icons/syntax.svg",
+                    "syntax-toggle",
+                    "语法着色",
+                    self.syntax,
+                    true,
+                    |this, cx| {
+                        this.syntax = !this.syntax;
+                        this.lang_menu = None;
+                        cx.notify();
+                    },
+                    cx,
+                ));
+
+            // 语言下拉：值是状态不是动作，保持文字 + 小三角。
+            let auto = self.lang_override.is_none();
+            let auto_label = match self.selected.as_deref() {
+                Some(rel) => format!("自动（{}）", highlight::lang_of(Path::new(rel)).label()),
+                None => "自动".to_string(),
+            };
+            let lang_label = self
+                .lang_override
+                .map(|lang| lang.label().to_string())
+                .unwrap_or(auto_label);
+            bar = bar.child(
+                div()
+                    .id("lang-menu-button")
+                    .px_2()
+                    .h(px(26.0))
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if self.lang_menu.is_some() { ACCENT } else { BORDER }))
+                    .bg(rgb(FIELD))
+                    .text_xs()
+                    .text_color(rgb(if auto && self.syntax { DIM } else { FG }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child(SharedString::from(format!("{lang_label} ▾")))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                            this.lang_menu =
+                                Some((f32::from(event.position.x), f32::from(event.position.y)));
+                            cx.notify();
+                        }),
+                    ),
+            );
+            if !self.open_gaps.is_empty() {
+                let gaps = self.open_gaps.len();
+                bar = bar.child(
+                    div()
+                        .id("gaps-reset")
+                        .px_2()
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                        .child(SharedString::from(format!("收起 {gaps} 段")))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| this.close_gaps(cx)),
+                        ),
+                );
+            }
+        }
+
+        bar = bar.child(sep());
+        // 整份复制：按选中的那半栏决定方向，只给一个按钮。
+        if self.selected.is_some() {
+            let row = self.selected_row();
+            let in_left = row.as_ref().is_some_and(|row| row.verdict != Verdict::RightOnly);
+            let in_right = row.as_ref().is_some_and(|row| row.verdict != Verdict::LeftOnly);
+            let toward_right = match self.selected_side {
+                Some(Side::Right) => false,
+                Some(Side::Left) => true,
+                None => in_left,
+            };
+            let copyable = !matches!(self.file, Some(FileView::Note(_)));
+            if copyable && in_left && toward_right {
+                bar = bar.child(glyph_button(
+                    "icons/copy-right.svg",
+                    "copy-whole-right",
+                    "整份复制到右侧",
+                    false,
+                    true,
+                    |this, cx| this.copy_whole(true, cx),
+                    cx,
+                ));
+            }
+            if copyable && in_right && !toward_right {
+                bar = bar.child(glyph_button(
+                    "icons/copy-left.svg",
+                    "copy-whole-left",
+                    "整份复制到左侧",
+                    false,
+                    true,
+                    |this, cx| this.copy_whole(false, cx),
+                    cx,
+                ));
+            }
+            bar = bar
+                .child(glyph_button(
+                    "icons/refresh.svg",
+                    "file-refresh",
+                    "重新读取",
+                    false,
+                    true,
+                    |this, cx| this.refresh_file(cx),
+                    cx,
+                ))
+                .child(glyph_button(
+                    "icons/swap.svg",
+                    "file-swap",
+                    "交换左右",
+                    false,
+                    true,
+                    |this, cx| this.swap_sides(cx),
+                    cx,
+                ));
+        }
+
+        // 未保存的行改动：保存 / 放弃。
+        if !self.overrides.is_empty() {
+            let count = self.overrides.len();
+            bar = bar
+                .child(sep())
+                .child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgb(0xe0b050))
+                        .child(SharedString::from(format!("未保存 {count} 行"))),
+                )
+                .child(glyph_button(
+                    "icons/save.svg",
+                    "save-edits",
+                    "保存修改（Ctrl+S）",
+                    false,
+                    true,
+                    |this, cx| this.save_edits(cx),
+                    cx,
+                ))
+                .child(glyph_button(
+                    "icons/close.svg",
+                    "discard-edits",
+                    "放弃修改",
+                    false,
+                    true,
+                    |this, cx| this.discard_edits(cx),
+                    cx,
+                ));
+        }
+        bar.into_any_element()
+    }
+
+    /// 三方合并视图的按钮组。
+    fn merge_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child("基准 / 左 / 右三个文件，逐块选择后写回结果"),
+            )
+            .child(sep())
+            .child(glyph_button(
+                "icons/merge.svg",
+                "merge-run",
+                "开始合并",
+                false,
+                true,
+                |this, cx| this.run_merge(cx),
+                cx,
+            ))
+            .into_any_element()
+    }
+
 
     /// 当前选中文件的语言，工具栏和行内渲染共用。手动指定优先于扩展名判定。
     fn current_lang(&self) -> Lang {
@@ -5948,7 +5880,7 @@ impl Fcmp {
                 .py_1()
                 .rounded_t_md()
                 .border_1()
-                .border_color(if active { rgb(BORDER) } else { rgb(0x00000000) })
+                .border_color(if active { rgb(BORDER) } else { gpui::rgba(0x00000000) })
                 .bg(if active { rgb(PANEL) } else { rgb(0x14171c) })
                 .text_color(rgb(if active { FG } else { DIM }))
                 .cursor_pointer()
@@ -6682,85 +6614,6 @@ impl Fcmp {
     }
 
     /// 顶部标签栏：目录 / 文件，和 Tauri 版一样用标签切换主区域。
-    fn view_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let has_file = self.file.is_some();
-        let tab = |label: &'static str, target: View, enabled: bool| -> AnyElement {
-            let active = self.view == target;
-            let color = if active {
-                FG
-            } else if enabled {
-                DIM
-            } else {
-                0x4a505a
-            };
-            let mut item = div()
-                .id(SharedString::from(format!("tab-{label}")))
-                .flex()
-                .items_center()
-                .px_3()
-                .py_1()
-                .text_sm()
-                .text_color(rgb(color))
-                .border_b_1()
-                .border_color(if active { rgb(ACCENT) } else { rgb(0x00000000) });
-            if active {
-                item = item.bg(rgb(0x1f232b));
-            } else if enabled {
-                item = item
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x1f232b)));
-            }
-            if enabled && !active {
-                item = item.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, _window, cx| {
-                        this.view = target;
-                        if target != View::Merge {
-                            this.merge_focus = None;
-                        } else {
-                            // 进合并页时，把当前比较的两侧文件顺手填进去。
-                            if this.merge_left.trim().is_empty()
-                                && std::path::Path::new(this.left_path.trim()).is_file()
-                            {
-                                this.merge_left = this.left_path.trim().to_string();
-                            }
-                            if this.merge_right.trim().is_empty()
-                                && std::path::Path::new(this.right_path.trim()).is_file()
-                            {
-                                this.merge_right = this.right_path.trim().to_string();
-                            }
-                        }
-                        cx.notify();
-                    }),
-                );
-            }
-            item.child(label).into_any_element()
-        };
-
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
-            .child(tab("目录", View::Dir, true))
-            .child(tab("文件", View::File, has_file))
-            .child(tab("三方合并", View::Merge, true))
-            .child(div().flex_1())
-            .child(
-                div()
-                    .pr_2()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(SharedString::from(
-                        self.selected.clone().unwrap_or_else(|| "未选中文件".to_string()),
-                    )),
-            )
-            .into_any_element()
-    }
-
     /// 目录视图：左右两栏对齐的表格，和 Tauri 版一致（名称 / 大小 / 修改时间 ×2）。
     fn dir_table(&self, cx: &mut Context<Self>) -> AnyElement {
         let header_half = |title: &str| -> AnyElement {
@@ -6838,8 +6691,6 @@ impl Fcmp {
             .h_full()
             .min_w_0()
             .overflow_hidden()
-            .child(self.filter_bar(cx))
-            .child(self.action_bar(cx))
             .child(header)
             .child(
                 div()
@@ -6854,18 +6705,6 @@ impl Fcmp {
 
     /// 文件视图：按文件类型分派（文本 / Word、表格、图片、二进制），带返回目录的按钮。
     fn file_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let title = self.selected.clone().unwrap_or_else(|| "文件".to_string());
-        let kind = self
-            .file
-            .as_ref()
-            .map(|view| view.kind_label())
-            .unwrap_or("文件");
-        let summary = self
-            .file
-            .as_ref()
-            .map(|view| view.summary())
-            .unwrap_or_default();
-
         let body = match &self.file {
             None => div()
                 .p_4()
@@ -6984,26 +6823,6 @@ impl Fcmp {
                 .into_any_element(),
         };
 
-        let back = div()
-            .id("back-to-dir")
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_0p5()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(BORDER))
-            .text_xs()
-            .text_color(rgb(FG))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-            .child("← 返回目录")
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
-                this.view = View::Dir;
-                cx.notify();
-            }));
-
         div()
             .flex()
             .flex_col()
@@ -7012,42 +6831,6 @@ impl Fcmp {
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(back)
-                    .child(
-                        div()
-                            .px_1()
-                            .rounded_md()
-                            .bg(rgb(FIELD))
-                            .text_xs()
-                            .text_color(rgb(DIM))
-                            .child(SharedString::from(kind)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_sm()
-                            .text_color(rgb(FG))
-                            .child(SharedString::from(title)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(DIM))
-                            .child(SharedString::from(summary)),
-                    ),
-            )
-            .child(self.file_toolbar(cx))
             .child(div().flex_1().min_h_0().min_w_0().child(body))
             .into_any_element()
     }
@@ -7425,6 +7208,179 @@ fn parent_of_dir(value: &str) -> Option<String> {
         return None;
     }
     Some(parent.to_string_lossy().to_string())
+}
+
+/// 临时诊断页（`FCMP_ICONS=1` 启动）：把全部图标按 56px 铺开，确认 gpui 能画出这些 SVG。
+fn icon_grid() -> AnyElement {
+    const NAMES: [&str; 27] = [
+        "folder", "file", "merge", "refresh", "swap", "expand", "collapse", "copy-right",
+        "copy-left", "move-right", "move-left", "plus", "pencil", "trash", "eye", "undo", "redo",
+        "prev", "next", "sections", "numbers", "syntax", "filter", "save", "close", "up", "archive",
+    ];
+    let mut grid = div().flex().flex_wrap().gap_3().p_4();
+    for name in NAMES {
+        let path: &'static str = match name {
+            "folder" => "icons/folder.svg",
+            "file" => "icons/file.svg",
+            "merge" => "icons/merge.svg",
+            "refresh" => "icons/refresh.svg",
+            "swap" => "icons/swap.svg",
+            "expand" => "icons/expand.svg",
+            "collapse" => "icons/collapse.svg",
+            "copy-right" => "icons/copy-right.svg",
+            "copy-left" => "icons/copy-left.svg",
+            "move-right" => "icons/move-right.svg",
+            "move-left" => "icons/move-left.svg",
+            "plus" => "icons/plus.svg",
+            "pencil" => "icons/pencil.svg",
+            "trash" => "icons/trash.svg",
+            "eye" => "icons/eye.svg",
+            "undo" => "icons/undo.svg",
+            "redo" => "icons/redo.svg",
+            "prev" => "icons/prev.svg",
+            "next" => "icons/next.svg",
+            "sections" => "icons/sections.svg",
+            "numbers" => "icons/numbers.svg",
+            "syntax" => "icons/syntax.svg",
+            "filter" => "icons/filter.svg",
+            "save" => "icons/save.svg",
+            "close" => "icons/close.svg",
+            "up" => "icons/up.svg",
+            _ => "icons/archive.svg",
+        };
+        grid = grid.child(
+            div()
+                .w(px(96.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .text_color(rgb(FG))
+                .child(gpui::svg().path(path).w(px(56.0)).h(px(56.0)).text_color(rgb(FG)))
+                .child(div().text_xs().text_color(rgb(DIM)).child(name)),
+        );
+    }
+    div()
+        .size_full()
+        .bg(rgb(BG))
+        .text_color(rgb(FG))
+        .child(div().p_3().text_sm().child("图标诊断（FCMP_ICONS=1）"))
+        .child(grid)
+        .into_any_element()
+}
+
+/// 工具栏里的竖分隔线，把按钮按功能分组——和 Beyond Compare 的分组习惯一致。
+fn sep() -> AnyElement {
+    div()
+        .w(px(1.0))
+        .h(px(18.0))
+        .mx_1()
+        .flex_shrink_0()
+        .bg(rgb(BORDER))
+        .into_any_element()
+}
+
+/// 悬停提示的内容：一行小字。gpui 的 tooltip 要一个 View，这里做一个最小的。
+struct Hint {
+    text: SharedString,
+}
+
+impl Render for Hint {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0x2c313a))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_xs()
+            .text_color(rgb(FG))
+            .whitespace_nowrap()
+            .child(self.text.clone())
+    }
+}
+
+/// 图标按钮：16px 线性图标 + 悬停提示，28×26 的点击区。
+/// `active` 用于开关类（当前视图 / 分段 / 行号 / 着色），`enabled` 为 false 时变灰且不响应。
+fn glyph_button(
+    icon: &'static str,
+    id: &'static str,
+    tip: &'static str,
+    active: bool,
+    enabled: bool,
+    action: impl Fn(&mut Fcmp, &mut Context<Fcmp>) + 'static,
+    cx: &mut Context<Fcmp>,
+) -> AnyElement {
+    let color = if !enabled {
+        0x4a505a
+    } else if active {
+        FG
+    } else {
+        DIM
+    };
+    let mut item = div()
+        .id(id)
+        .w(px(28.0))
+        .h(px(26.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .bg(if active { rgb(FIELD) } else { gpui::rgba(0x00000000) })
+        .text_color(rgb(color))
+        .tooltip(move |_window, cx| cx.new(|_| Hint { text: tip.into() }).into())
+        .child(gpui::svg().path(icon).w(px(16.0)).h(px(16.0)).text_color(rgb(color)));
+    if enabled {
+        item = item
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, _window, cx| action(this, cx)),
+            );
+    }
+    item.into_any_element()
+}
+
+/// 文字型分段按钮（全部 / 仅差异 / 仅相同）：这类是模式名，保留文字比图标好认。
+fn seg_text(
+    label: &'static str,
+    id: &'static str,
+    active: bool,
+    action: impl Fn(&mut Fcmp, &mut Context<Fcmp>) + 'static,
+    cx: &mut Context<Fcmp>,
+) -> AnyElement {
+    div()
+        .id(id)
+        .px_2()
+        .h(px(24.0))
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .rounded_md()
+        .bg(if active { rgb(ACCENT) } else { gpui::rgba(0x00000000) })
+        .text_xs()
+        .text_color(rgb(if active { FG } else { DIM }))
+        .cursor_pointer()
+        .hover(move |style| {
+            if active {
+                style.opacity(0.9)
+            } else {
+                style.bg(rgb(FIELD_ACTIVE))
+            }
+        })
+        .child(label)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _event, _window, cx| action(this, cx)),
+        )
+        .into_any_element()
 }
 
 /// 路径框旁边的小方按钮（↑ 上一层、📁 选目录、🗜 选归档）。
@@ -7979,6 +7935,9 @@ impl Fcmp {
 
 impl Render for Fcmp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::env::temp_dir().join("fcmp-icons.flag").exists() {
+            return icon_grid();
+        }
         let mut root = div()
             .relative()
             .flex()
@@ -7999,7 +7958,7 @@ impl Render for Fcmp {
             .child(self.title_bar(cx))
             .child(self.tab_bar(cx))
             .child(self.toolbar(cx))
-            .child(self.view_tabs(cx))
+            .child(self.main_toolbar(cx))
             .child(
                 div()
                     .flex()
@@ -8053,7 +8012,7 @@ fn main() {
         return;
     }
 
-    Application::new().run(|cx: &mut App| {
+    Application::new().with_assets(icons::Icons).run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
