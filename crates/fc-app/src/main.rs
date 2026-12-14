@@ -14,6 +14,7 @@ mod fileview;
 mod highlight;
 mod model;
 mod ops;
+mod pattern;
 mod store;
 
 use std::collections::HashSet;
@@ -253,6 +254,8 @@ struct Fcmp {
     /// 手动指定的着色语言；`None` 表示按扩展名自动判定。
     lang_override: Option<Lang>,
     lang_menu: Option<(f32, f32)>,
+    /// 跨文件跳差异时记下方向：文件读完后自动滚到首处（或末处）差异。
+    jump_after_load: Option<bool>,
     /// 名称过滤框是否处于输入状态。
     filtering: bool,
     /// 名称过滤框的内容（大小写不敏感的子串匹配）。
@@ -321,6 +324,7 @@ impl Fcmp {
             filter_menu: None,
             lang_override: None,
             lang_menu: None,
+            jump_after_load: None,
             filtering: false,
             filter_text: String::new(),
             ops: Ops::new(),
@@ -344,6 +348,10 @@ impl Fcmp {
         };
         // 会话列表和上次的路径一起读进来。
         app.saved = store::load();
+        // 截图 / 验收用：`FCMP_DEBUG_FILTER_TEXT=*.rs` 预填过滤框。
+        if let Ok(text) = std::env::var("FCMP_DEBUG_FILTER_TEXT") {
+            app.filter_text = text;
+        }
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.len() >= 2 {
             app.left_path = args[0].clone();
@@ -464,12 +472,12 @@ impl Fcmp {
                 build_rows(session, &self.expanded, &mut self.rows);
                 let filter = self.filter;
                 self.rows.retain(|row| filter.matches(row));
-                let needle = self.filter_text.trim().to_lowercase();
-                if !needle.is_empty() {
+                let patterns = pattern::Patterns::parse(&self.filter_text);
+                if !patterns.is_empty() {
                     // 命中行留下，同时留下它的祖先目录，否则看不出层级。
                     let mut keep = vec![false; self.rows.len()];
                     for (ix, row) in self.rows.iter().enumerate() {
-                        if row.name.to_lowercase().contains(&needle) {
+                        if patterns.keeps(&row.rel, row.is_dir) {
                             keep[ix] = true;
                             let mut depth = row.depth;
                             let mut at = ix;
@@ -957,6 +965,14 @@ impl Fcmp {
                     _ => {}
                 }
             }
+            // `FCMP_DEBUG_JUMP=next|prev`：直接演一次跨文件跳差异。
+            if let Ok(dir) = std::env::var("FCMP_DEBUG_JUMP") {
+                match dir.as_str() {
+                    "next" => self.jump_next_file(true, cx),
+                    "prev" => self.jump_next_file(false, cx),
+                    _ => {}
+                }
+            }
         } else {
             self.status = format!("{want} 不在两侧的结果里").into();
             cx.notify();
@@ -1064,6 +1080,11 @@ impl Fcmp {
                 }
                 this.status = view.summary().into();
                 this.file = Some(view);
+                // 跨文件跳过来时，落地就滚到第一处（或最后一处）差异。
+                if let Some(forward) = this.jump_after_load.take() {
+                    this.line_focus = if forward { usize::MAX } else { 0 };
+                    this.jump_line(forward, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -1133,11 +1154,41 @@ impl Fcmp {
                 self.status = label.into();
                 cx.notify();
             }
-            None => {
-                self.status = "这个视图里没有差异行".into();
-                cx.notify();
-            }
+            // 这一份文件看完了：接着跳到下一对 / 上一对「有差异的文件」。
+            None => self.jump_next_file(forward, cx),
         }
+    }
+
+    /// 从当前文件往后（或往前）找下一个有差异的文件行。
+    fn next_diff_file(&self, forward: bool) -> Option<usize> {
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|rel| self.rows.iter().position(|row| &row.rel == rel));
+        let is_diff_file = |row: &TreeRow| !row.is_dir && row.verdict != Verdict::Same;
+        match (forward, current) {
+            (true, Some(at)) => (at + 1..self.rows.len())
+                .find(|ix| is_diff_file(&self.rows[*ix]))
+                .or_else(|| (0..at).find(|ix| is_diff_file(&self.rows[*ix]))),
+            (false, Some(at)) => (0..at)
+                .rev()
+                .find(|ix| is_diff_file(&self.rows[*ix]))
+                .or_else(|| (at + 1..self.rows.len()).rev().find(|ix| is_diff_file(&self.rows[*ix]))),
+            _ => (0..self.rows.len()).find(|ix| is_diff_file(&self.rows[*ix])),
+        }
+    }
+
+    /// 跨文件跳差异：打开相邻的差异文件，到位后自动滚到第一处（或最后一处）差异。
+    fn jump_next_file(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(index) = self.next_diff_file(forward) else {
+            self.status = "没有其它有差异的文件了".into();
+            cx.notify();
+            return;
+        };
+        let rel = self.rows[index].rel.clone();
+        self.jump_after_load = Some(forward);
+        self.status = format!("跳到 {} · {rel}", if forward { "下一个" } else { "上一个" }).into();
+        self.open_diff(index, cx);
     }
 
     /// 展开一段折叠掉的相同行。
