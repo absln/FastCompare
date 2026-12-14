@@ -10,6 +10,7 @@
 //! actual comparison logic lives in `fc-core`, which the Tauri build uses too.
 
 mod dpi;
+mod edit;
 mod fileview;
 mod highlight;
 mod model;
@@ -168,6 +169,16 @@ enum Side {
     Right,
 }
 
+/// 正在就地编辑的那一行：哪一侧、哪个差异行、缓冲区与光标。
+#[derive(Clone, Debug)]
+struct LineEdit {
+    index: usize,
+    side: Side,
+    text: String,
+    /// 光标位置，按字符算（不是字节）。
+    caret: usize,
+}
+
 /// 右键菜单：记下弹出位置和它作用的那一行。
 #[derive(Clone)]
 struct Menu {
@@ -256,6 +267,10 @@ struct Fcmp {
     lang_menu: Option<(f32, f32)>,
     /// 跨文件跳差异时记下方向：文件读完后自动滚到首处（或末处）差异。
     jump_after_load: Option<bool>,
+    /// 未保存的行改动（键是原始行号），和正在编辑的那一行。
+    overrides: edit::Overrides,
+    line_edit: Option<LineEdit>,
+    last_file_click: Option<(std::time::Instant, usize, Side)>,
     /// 名称过滤框是否处于输入状态。
     filtering: bool,
     /// 名称过滤框的内容（大小写不敏感的子串匹配）。
@@ -325,6 +340,9 @@ impl Fcmp {
             lang_override: None,
             lang_menu: None,
             jump_after_load: None,
+            overrides: edit::Overrides::default(),
+            line_edit: None,
+            last_file_click: None,
             filtering: false,
             filter_text: String::new(),
             ops: Ops::new(),
@@ -1039,6 +1057,11 @@ impl Fcmp {
         let Some(row) = self.rows.get(index).cloned() else {
             return;
         };
+        // 换了文件就把上一份文件的未保存改动丢掉，免得写到别的文件上。
+        if self.selected.as_deref() != Some(row.rel.as_str()) {
+            self.overrides.clear();
+            self.line_edit = None;
+        }
         self.selected = Some(row.rel.clone());
         self.view = View::File;
         self.hex_start = 0;
@@ -1062,15 +1085,22 @@ impl Fcmp {
         };
         let left = side_of(&session.left_label);
         let right = side_of(&session.right_label);
+        let local_left = PathBuf::from(&session.left_label).join(&rel);
+        let local_right = PathBuf::from(&session.right_label).join(&rel);
+        let overrides = self.overrides.clone();
         self.status = format!("读取 {rel} …").into();
         self.file = None;
         self.persist();
         cx.notify();
 
         let token = self.token;
-        let task = cx
-            .background_executor()
-            .spawn(async move { fileview::build_sides(left, right) });
+        let task = cx.background_executor().spawn(async move {
+            if overrides.is_empty() {
+                fileview::build_sides(left, right)
+            } else {
+                fileview::build_edited(&local_left, &local_right, &overrides)
+            }
+        });
 
         cx.spawn(async move |this, cx| {
             let view = task.await;
@@ -1085,11 +1115,225 @@ impl Fcmp {
                     this.line_focus = if forward { usize::MAX } else { 0 };
                     this.jump_line(forward, cx);
                 }
+                // `FCMP_DEBUG_EDIT=left:2` / `right:4`：读完之后直接进编辑态（截图用）。
+                if let Ok(spec) = std::env::var("FCMP_DEBUG_EDIT") {
+                    this.debug_start_edit(&spec, cx);
+                    // `FCMP_DEBUG_SAVE=1`：接着改一段并落盘，验整条保存链路（只跑一次）。
+                    static SAVED: std::sync::Once = std::sync::Once::new();
+                    if std::env::var("FCMP_DEBUG_SAVE").is_ok() {
+                        let mut fire = false;
+                        SAVED.call_once(|| fire = true);
+                        if fire {
+                            if let Some(edit) = this.line_edit.as_mut() {
+                                edit.text.push_str(" // fcmp");
+                                edit.caret = edit.text.chars().count();
+                            }
+                            this.commit_line_edit(cx);
+                            this.save_edits(cx);
+                        }
+                    }
+                }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// 截图用：按 `left:3` / `right:4` / `3` 直接进入某一行编辑态。
+    fn debug_start_edit(&mut self, spec: &str, cx: &mut Context<Self>) {
+        let (side, rest) = match spec.split_once(':') {
+            Some(("right", rest)) => (Side::Right, rest),
+            Some(("left", rest)) => (Side::Left, rest),
+            _ => (Side::Left, spec),
+        };
+        let Ok(no) = rest.trim().parse::<usize>() else {
+            return;
+        };
+        let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+            return;
+        };
+        let Some(ix) = diff.lines.iter().position(|line| match side {
+            Side::Left => line.left_no == Some(no),
+            Side::Right => line.right_no == Some(no),
+        }) else {
+            return;
+        };
+        self.start_line_edit(ix, side, cx);
+    }
+
+    /// 文件视图里点一行：单击记住位置，双击就地编辑那一侧的行。
+    fn file_click(&mut self, diff_ix: usize, pos: usize, side: Side, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        let double = matches!(self.last_file_click, Some((at, ix, s))
+            if ix == diff_ix && s == side && now.duration_since(at).as_millis() < 450);
+        self.last_file_click = Some((now, diff_ix, side));
+        self.line_focus = pos;
+        self.selected_side = Some(side);
+        if double {
+            self.start_line_edit(diff_ix, side, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// 进入某一行的就地编辑。
+    fn start_line_edit(&mut self, diff_ix: usize, side: Side, cx: &mut Context<Self>) {
+        if self.archive_mode() {
+            self.status = "归档是只读的，改不了里面的成员".into();
+            cx.notify();
+            return;
+        }
+        let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+            self.status = "只有文本视图可以编辑".into();
+            cx.notify();
+            return;
+        };
+        let Some(line) = diff.lines.get(diff_ix) else {
+            return;
+        };
+        let no = match side {
+            Side::Left => line.left_no,
+            Side::Right => line.right_no,
+        };
+        let Some(no) = no else {
+            self.status = "这一行在这一侧没有内容，换一侧编辑，或先在对面添一行".into();
+            cx.notify();
+            return;
+        };
+        let text = self
+            .overrides
+            .of(side)
+            .get(&no)
+            .cloned()
+            .unwrap_or_else(|| line.text.clone());
+        let caret = text.chars().count();
+        self.line_edit = Some(LineEdit {
+            index: diff_ix,
+            side,
+            text,
+            caret,
+        });
+        // 编辑的那一行滚进视野中央。
+        if let Some(pos) = self
+            .visible_rows()
+            .iter()
+            .position(|row| *row == SectionRow::Line(diff_ix))
+        {
+            self.line_focus = pos;
+            self.line_scroll.scroll_to_item(pos, ScrollStrategy::Center);
+        }
+        self.status = format!(
+            "编辑第 {no} 行（{}）· Enter 确认，Esc 取消，Ctrl+S 保存",
+            if side == Side::Left { "左" } else { "右" }
+        )
+        .into();
+        cx.notify();
+    }
+
+    /// 把编辑框里的文本记成该行的改动，然后重算这一份文件的差异。
+    fn commit_line_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.line_edit.take() else {
+            return;
+        };
+        let no = {
+            let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+                return;
+            };
+            let Some(line) = diff.lines.get(edit.index) else {
+                return;
+            };
+            match edit.side {
+                Side::Left => line.left_no,
+                Side::Right => line.right_no,
+            }
+        };
+        let Some(no) = no else {
+            return;
+        };
+        self.overrides.of_mut(edit.side).insert(no, edit.text.clone());
+        self.refresh_edited(cx);
+        self.status = format!(
+            "第 {no} 行已改（未保存 {} 行）· Ctrl+S 写回",
+            self.overrides.len()
+        )
+        .into();
+        cx.notify();
+    }
+
+    /// 改动只在内存里：把改动套进去重新对齐一遍，界面立刻反应。
+    fn refresh_edited(&mut self, cx: &mut Context<Self>) {
+        let (Some(session), Some(rel)) = (self.session.as_ref(), self.selected.clone()) else {
+            return;
+        };
+        let left = PathBuf::from(&session.left_label).join(&rel);
+        let right = PathBuf::from(&session.right_label).join(&rel);
+        let overrides = self.overrides.clone();
+        let view = fileview::build_edited(&left, &right, &overrides);
+        self.status = view.summary().into();
+        self.file = Some(view);
+        self.open_gaps.clear();
+        cx.notify();
+    }
+
+    /// Ctrl+S：把两侧的改动按行号写回各自文件（写前备份）。
+    fn save_edits(&mut self, cx: &mut Context<Self>) {
+        if self.overrides.is_empty() {
+            self.status = "没有要保存的修改".into();
+            cx.notify();
+            return;
+        }
+        if self.archive_mode() {
+            self.status = "归档只读，不能写回；请先解出来再改".into();
+            cx.notify();
+            return;
+        }
+        let (Some(session), Some(rel)) = (self.session.as_ref(), self.selected.clone()) else {
+            return;
+        };
+        let left = PathBuf::from(&session.left_label).join(&rel);
+        let right = PathBuf::from(&session.right_label).join(&rel);
+        let backup = std::env::temp_dir().join("fcmp-undo");
+        let mut saved = Vec::new();
+        let mut failed = Vec::new();
+        for (side, path) in [(Side::Left, &left), (Side::Right, &right)] {
+            let changes = self.overrides.of(side).clone();
+            if changes.is_empty() {
+                continue;
+            }
+            match edit::save(path, &changes, &backup) {
+                Ok(count) if count > 0 => {
+                    saved.push(format!("{} {} 行", if side == Side::Left { "左" } else { "右" }, count))
+                }
+                Ok(_) => {}
+                Err(err) => failed.push(err),
+            }
+        }
+        self.overrides.clear();
+        self.line_edit = None;
+        if let Some(index) = self.cursor_index() {
+            self.open_diff(index, cx);
+        }
+        self.status = if failed.is_empty() {
+            format!("已保存：{} · 原文备份在 %TEMP%\\fcmp-undo", saved.join("，")).into()
+        } else {
+            format!("保存失败：{}", failed.join("；")).into()
+        };
+        cx.notify();
+    }
+
+    /// 丢掉未保存的改动。
+    fn discard_edits(&mut self, cx: &mut Context<Self>) {
+        if self.overrides.is_empty() {
+            return;
+        }
+        self.overrides.clear();
+        self.line_edit = None;
+        if let Some(index) = self.cursor_index() {
+            self.open_diff(index, cx);
+        }
+        self.status = "已放弃未保存的改动".into();
+        cx.notify();
     }
 
     /// 任意一侧是归档（zip / rar / 7z）时，写操作与「整份复制」都不适用。
@@ -1423,6 +1667,56 @@ impl Fcmp {
         }
 
         bar = bar.child(div().flex_1());
+
+        // 未保存的行改动：保存 / 放弃，和状态提示放一起。
+        if !self.overrides.is_empty() {
+            let count = self.overrides.len();
+            bar = bar.child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgb(0xe0b050))
+                    .child(SharedString::from(format!("未保存 {count} 行"))),
+            );
+            if !self.archive_mode() {
+                bar = bar.child(
+                    div()
+                        .id("save-edits")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(rgb(ACCENT))
+                        .text_xs()
+                        .text_color(rgb(FG))
+                        .cursor_pointer()
+                        .hover(|style| style.opacity(0.85))
+                        .child("保存 Ctrl+S")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| this.save_edits(cx)),
+                        ),
+                );
+            }
+            bar = bar.child(
+                div()
+                    .id("discard-edits")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child("放弃")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| this.discard_edits(cx)),
+                    ),
+            );
+            bar = bar.child(div().w(px(8.0)));
+        }
 
         // 整文件复制：按选中的那半栏决定方向，只给一个按钮。
         let row = self.selected_row();
@@ -1963,8 +2257,82 @@ impl Fcmp {
         self.rows.iter().position(|row| &row.rel == rel)
     }
 
+    /// 编辑框里的按键：字符插入、退格、左右移动、Enter 确认、Esc 取消、Ctrl+S 保存。
+    fn edit_key(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) {
+        if keystroke.modifiers.control && keystroke.key == "s" {
+            return self.save_edits(cx);
+        }
+        let Some(mut edit) = self.line_edit.take() else {
+            return;
+        };
+        let mut close = false;
+        match keystroke.key.as_str() {
+            "escape" => {
+                close = true;
+                self.status = "已取消这一行的编辑".into();
+            }
+            "enter" => {
+                self.line_edit = Some(edit);
+                return self.commit_line_edit(cx);
+            }
+            "backspace" => {
+                if edit.caret > 0 {
+                    let mut chars: Vec<char> = edit.text.chars().collect();
+                    chars.remove(edit.caret - 1);
+                    edit.caret -= 1;
+                    edit.text = chars.into_iter().collect();
+                }
+            }
+            "delete" => {
+                let mut chars: Vec<char> = edit.text.chars().collect();
+                if edit.caret < chars.len() {
+                    chars.remove(edit.caret);
+                    edit.text = chars.into_iter().collect();
+                }
+            }
+            "left" => edit.caret = edit.caret.saturating_sub(1),
+            "right" => {
+                let len = edit.text.chars().count();
+                edit.caret = (edit.caret + 1).min(len);
+            }
+            "home" => edit.caret = 0,
+            "end" => edit.caret = edit.text.chars().count(),
+            _ => {
+                if let Some(text) = keystroke.key_char.clone() {
+                    if !text.is_empty() && !keystroke.modifiers.control && !keystroke.modifiers.platform
+                    {
+                        let mut chars: Vec<char> = edit.text.chars().collect();
+                        for ch in text.chars() {
+                            if ch.is_control() {
+                                continue;
+                            }
+                            let at = edit.caret.min(chars.len());
+                            chars.insert(at, ch);
+                            edit.caret = at + 1;
+                        }
+                        edit.text = chars.into_iter().collect();
+                    }
+                }
+            }
+        }
+        if !close {
+            self.line_edit = Some(edit);
+        }
+        cx.notify();
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
+
+        // 行内编辑时，按键都归编辑框（Ctrl+S 仍然能保存）。
+        if self.line_edit.is_some() {
+            return self.edit_key(keystroke, cx);
+        }
+
+        // Ctrl+S：保存行内改动。
+        if keystroke.modifiers.control && keystroke.key == "s" {
+            return self.save_edits(cx);
+        }
 
         // Ctrl+Z：撤销最近一次复制 / 移动 / 删除。
         if keystroke.modifiers.control && keystroke.key == "z" {
@@ -3327,9 +3695,6 @@ impl Fcmp {
                 .child("空文件")
                 .into_any_element(),
             Some(FileView::Lines { .. }) => {
-                let lang = self.current_lang();
-                let syntax = self.syntax;
-                let numbers = self.show_numbers;
                 let rows = self.visible_rows();
                 if rows.is_empty() {
                     div()
@@ -3346,14 +3711,18 @@ impl Fcmp {
                         move |this, range: Range<usize>, _window, cx| {
                             let mut items = Vec::with_capacity(range.len());
                             let rows = this.visible_rows();
-                            let Some(FileView::Lines { diff, .. }) = this.file.as_ref() else {
+                            let Some(FileView::Lines { .. }) = this.file.as_ref() else {
                                 return items;
                             };
                             for pos in range {
                                 match rows.get(pos).copied() {
                                     Some(SectionRow::Line(ix)) => {
-                                        if let Some(line) = diff.lines.get(ix) {
-                                            items.push(diff_row(line, lang, syntax, numbers));
+                                        if let Some(line) = this.file.as_ref().and_then(|view| match view {
+                                            FileView::Lines { diff, .. } => diff.lines.get(ix),
+                                            _ => None,
+                                        }) {
+                                            let row = this.diff_row(ix, pos, line, cx);
+                                            items.push(row);
                                         }
                                     }
                                     Some(SectionRow::Gap { start, len }) => {
@@ -3990,84 +4359,104 @@ fn tree_row(index: usize, row: &TreeRow, selected: bool, cx: &mut Context<Fcmp>)
         .into_any_element()
 }
 /// 文件视图的一行：左栏一行、右栏一行，行号各自独立，样式对齐 Tauri 版。
-fn diff_row(line: &model::DiffLine, lang: Lang, syntax: bool, numbers: bool) -> AnyElement {
-    let (left_bg, right_bg, symbol, fg) = match line.kind {
-        LineKind::Same => (None, None, " ", FG),
-        LineKind::Removed => (Some(0x3a2024), None, "-", 0xffb3b3),
-        LineKind::Added => (None, Some(0x1f3324), "+", 0xb4e3b4),
-        LineKind::Note => (Some(0x24292f), Some(0x24292f), "·", DIM),
-    };
-    // 行内改动再加一层更明显的底色，和整行底色区分开。
-    let changed_bg = match line.kind {
-        LineKind::Removed => 0x7a3138,
-        LineKind::Added => 0x2f6b3d,
-        _ => 0x4a4a20,
-    };
-    // 这一行自己的行内差分掩码（配对过的行才有）。
-    let mask = line
-        .segments
-        .as_deref()
-        .map(|segments| changed_mask(&line.text, segments));
-    let toks = if syntax && lang != Lang::Plain {
-        highlight::tokens(lang, &line.text)
-    } else {
-        Vec::new()
-    };
+impl Fcmp {
+    /// 画一行，并接上「单击定位 / 双击就地编辑」。
+    fn diff_row(
+        &self,
+        diff_ix: usize,
+        pos: usize,
+        line: &model::DiffLine,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lang = self.current_lang();
+        let syntax = self.syntax;
+        let numbers = self.show_numbers;
 
-    let cell = |no: Option<usize>, bg: Option<u32>, text: &str| -> AnyElement {
-        let Some(no) = no else {
-            // 这一侧没有对应的行：留空，不画行号和 +/-，否则会多出一个孤零零的符号。
-            let mut blank = div().flex().flex_1().min_w_0().items_center().py_0p5();
-            if let Some(bg) = bg {
-                blank = blank.bg(rgb(bg));
-            }
-            return blank.into_any_element();
+        let (left_bg, right_bg, symbol, fg) = match line.kind {
+            LineKind::Same => (None, None, " ", FG),
+            LineKind::Removed => (Some(0x3a2024), None, "-", 0xffb3b3),
+            LineKind::Added => (None, Some(0x1f3324), "+", 0xb4e3b4),
+            LineKind::Note => (Some(0x24292f), Some(0x24292f), "·", DIM),
         };
-        let spans: Vec<AnyElement> = pieces(text, &toks, mask.as_deref(), fg)
-            .into_iter()
-            .map(|piece| {
-                let mut span = div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_color(rgb(piece.color));
-                if piece.changed {
-                    span = span.bg(rgb(changed_bg));
-                }
-                span.child(SharedString::from(piece.text)).into_any_element()
-            })
-            .collect();
+        let changed_bg = match line.kind {
+            LineKind::Removed => 0x7a3138,
+            LineKind::Added => 0x2f6b3d,
+            _ => 0x4a4a20,
+        };
 
-        let mut cell = div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .py_0p5()
-            .pl_1()
-            .pr_2()
-            .font_family("Consolas")
-            .text_sm();
-        if numbers {
-            cell = cell.child(
+        let edit_for = |side: Side, no: usize| -> Option<(String, usize)> {
+            match self.line_edit.as_ref() {
+                Some(edit) if edit.index == diff_ix && edit.side == side => {
+                    // 行号也要对上，免得错行。
+                    let matches_no = match side {
+                        Side::Left => line.left_no == Some(no),
+                        Side::Right => line.right_no == Some(no),
+                    };
+                    if matches_no {
+                        Some((edit.text.clone(), edit.caret))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        let override_for = |side: Side, no: usize| -> Option<String> {
+            self.overrides.of(side).get(&no).cloned()
+        };
+
+        let cell = |side: Side, no: Option<usize>, bg: Option<u32>, fallback: &str| -> AnyElement {
+            let Some(no) = no else {
+                let mut blank = div().flex().flex_1().min_w_0().items_center().py_0p5();
+                if let Some(bg) = bg {
+                    blank = blank.bg(rgb(bg));
+                }
+                return blank.into_any_element();
+            };
+            let text = override_for(side, no).unwrap_or_else(|| fallback.to_string());
+            let editing = edit_for(side, no);
+            let is_editing = editing.is_some();
+            // 行内改动的掩码只在「没被改过」时有效，改了以后按新内容画。
+            let mask = if text == line.text {
+                line.segments
+                    .as_deref()
+                    .map(|segments| changed_mask(&line.text, segments))
+            } else {
+                None
+            };
+            let toks = if syntax && lang != Lang::Plain {
+                highlight::tokens(lang, &text)
+            } else {
+                Vec::new()
+            };
+
+            let body: AnyElement = if let Some((buffer, caret)) = editing {
+                let chars: Vec<char> = buffer.chars().collect();
+                let at = caret.min(chars.len());
+                let before: String = chars[..at].iter().collect();
+                let after: String = chars[at..].iter().collect();
                 div()
-                    .w(px(48.0))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(SharedString::from(no.to_string())),
-            );
-        }
-        cell = cell
-            .child(
-                div()
-                    .w(px(8.0))
-                    .flex_shrink_0()
-                    .text_color(rgb(fg))
-                    .child(symbol),
-            )
-            .child(
+                    .flex()
+                    .items_center()
+                    .gap_0()
+                    .child(div().whitespace_nowrap().child(SharedString::from(before)))
+                    .child(div().w(px(2.0)).h(px(16.0)).bg(rgb(ACCENT)).flex_shrink_0())
+                    .child(div().whitespace_nowrap().child(SharedString::from(after)))
+                    .into_any_element()
+            } else {
+                let spans: Vec<AnyElement> = pieces(&text, &toks, mask.as_deref(), fg)
+                    .into_iter()
+                    .map(|piece| {
+                        let mut span = div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(rgb(piece.color));
+                        if piece.changed {
+                            span = span.bg(rgb(changed_bg));
+                        }
+                        span.child(SharedString::from(piece.text)).into_any_element()
+                    })
+                    .collect();
                 div()
                     .flex()
                     .flex_1()
@@ -4075,40 +4464,92 @@ fn diff_row(line: &model::DiffLine, lang: Lang, syntax: bool, numbers: bool) -> 
                     .items_center()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .children(spans),
-            );
-        if let Some(bg) = bg {
-            cell = cell.bg(rgb(bg));
-        }
-        cell.into_any_element()
-    };
+                    .children(spans)
+                    .into_any_element()
+            };
 
-    let left_text = if matches!(line.kind, LineKind::Added) {
-        ""
-    } else {
-        line.text.as_str()
-    };
-    let right_text = if matches!(line.kind, LineKind::Removed) {
-        ""
-    } else {
-        line.text.as_str()
-    };
+            let mut cell = div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .py_0p5()
+                .pl_1()
+                .pr_2()
+                .font_family("Consolas")
+                .text_sm()
+                .when(is_editing, |style| style.bg(rgb(0x1c2b3f)));
+            if numbers {
+                cell = cell.child(
+                    div()
+                        .w(px(48.0))
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_xs()
+                        .text_color(rgb(if override_for(side, no).is_some() { 0xe0b050 } else { DIM }))
+                        .child(SharedString::from(no.to_string())),
+                );
+            }
+            cell = cell
+                .child(
+                    div()
+                        .w(px(8.0))
+                        .flex_shrink_0()
+                        .text_color(rgb(fg))
+                        .child(symbol),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(body),
+                );
+            if let Some(bg) = bg {
+                cell = cell.bg(rgb(bg));
+            }
+            cell.into_any_element()
+        };
 
-    let id = format!(
-        "line-{}-{}",
-        line.left_no.unwrap_or(0),
-        line.right_no.unwrap_or(0)
-    );
+        let left_text = if matches!(line.kind, LineKind::Added) {
+            ""
+        } else {
+            line.text.as_str()
+        };
+        let right_text = if matches!(line.kind, LineKind::Removed) {
+            ""
+        } else {
+            line.text.as_str()
+        };
+        let id = format!(
+            "line-{}-{}-{}",
+            pos,
+            line.left_no.unwrap_or(0),
+            line.right_no.unwrap_or(0)
+        );
 
-    div()
-        .id(SharedString::from(id))
-        .flex()
-        .w_full()
-        .items_center()
-        .child(cell(line.left_no, left_bg, left_text))
-        .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(BORDER)))
-        .child(cell(line.right_no, right_bg, right_text))
-        .into_any_element()
+        div()
+            .id(SharedString::from(id))
+            .flex()
+            .w_full()
+            .items_center()
+            .child(cell(Side::Left, line.left_no, left_bg, left_text))
+            .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(BORDER)))
+            .child(cell(Side::Right, line.right_no, right_bg, right_text))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    let x = f32::from(event.position.x);
+                    let half = f32::from(window.viewport_size().width) / 2.0;
+                    let side = if x < half { Side::Left } else { Side::Right };
+                    this.file_click(diff_ix, pos, side, cx);
+                }),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for Fcmp {

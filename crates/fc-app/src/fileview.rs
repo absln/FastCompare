@@ -152,6 +152,27 @@ impl SideInput {
     }
 }
 
+/// 编辑过某些行之后重算：把内存里的改动套到读出来的行上，再逐行对齐。
+/// 读不到（缺失、二进制）就退回原样比较，避免编辑把视图弄丢。
+pub fn build_edited(left: &Path, right: &Path, overrides: &crate::edit::Overrides) -> FileView {
+    if overrides.is_empty() {
+        return build(left, right);
+    }
+    let (Some(left_lines), Some(right_lines)) =
+        (crate::edit::lines_of(left), crate::edit::lines_of(right))
+    else {
+        return build(left, right);
+    };
+    let left_lines = crate::edit::apply(left_lines, &overrides.left);
+    let right_lines = crate::edit::apply(right_lines, &overrides.right);
+    let truncated = left_lines.len() > crate::model::ALIGN_LIMIT
+        || right_lines.len() > crate::model::ALIGN_LIMIT;
+    FileView::Lines {
+        kind: "文本",
+        diff: diff_from_lines(left_lines, right_lines, truncated),
+    }
+}
+
 /// 两侧都从磁盘来就直接走 `build`；只要有一侧在归档里，就按字节取出来再比较。
 pub fn build_sides(left: SideInput, right: SideInput) -> FileView {
     if let (SideInput::Local(left), SideInput::Local(right)) = (&left, &right) {
