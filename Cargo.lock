@@ -1843,6 +1843,7 @@ dependencies = [
  "chrono",
  "encoding_rs",
  "filetime",
+ "image",
  "memmap2",
  "rar-reader",
  "rar-rs",

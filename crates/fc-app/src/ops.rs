@@ -11,6 +11,8 @@ enum Undo {
     RemoveCreated { base: PathBuf, rel: String },
     /// 移动：撤销就是移回去。
     MoveBack { from: PathBuf, to: PathBuf, rel: String },
+    /// 重命名：撤销就是改回原名。
+    RenameBack { base: PathBuf, from: String, to: String },
     /// 删除：撤销就是从备份里搬回来。
     Restore { backup: PathBuf, base: PathBuf, rel: String },
 }
@@ -53,6 +55,11 @@ impl Ops {
 
     pub fn depth(&self) -> usize {
         self.steps.len()
+    }
+
+    /// 行改动落盘时的备份目录（和复制 / 删除共用 `%TEMP%\fcmp-undo`）。
+    pub fn backup_root(&self) -> PathBuf {
+        self.backup_root.clone()
     }
 
     /// 复制：from 侧目录 + rel → to 侧目录 + rel。
@@ -114,6 +121,39 @@ impl Ops {
         Ok(format!("已删除 {rel}（可撤销）"))
     }
 
+    /// 新建目录：`parent` 是相对路径（空表示根），撤销就是删掉它。
+    pub fn create_dir(&mut self, base: &Path, parent: &str, name: &str) -> Result<String, String> {
+        let rel = fc_core::ops::create_dir(base, parent, name).map_err(|err| err.to_string())?;
+        self.steps.push(Step {
+            label: format!("新建 {rel}"),
+            undo: Undo::RemoveCreated {
+                base: PathBuf::from(base),
+                rel: rel.clone(),
+            },
+        });
+        Ok(format!("已新建目录 {rel}（Ctrl+Z 撤销）"))
+    }
+
+    /// 重命名：只改这一侧，名称留在同一目录里。撤销改回原名。
+    pub fn rename(&mut self, base: &Path, rel: &str, new_name: &str) -> Result<String, String> {
+        let renamed = fc_core::ops::rename(base, rel, new_name).map_err(|err| err.to_string())?;
+        self.steps.push(Step {
+            label: format!("重命名 {rel}"),
+            undo: Undo::RenameBack {
+                base: PathBuf::from(base),
+                from: renamed.clone(),
+                to: rel.to_string(),
+            },
+        });
+        Ok(format!("已重命名为 {renamed}（Ctrl+Z 撤销）"))
+    }
+
+    /// 移入回收站：能从资源管理器恢复，因此不进撤销栈。
+    pub fn recycle(&mut self, base: &Path, rel: &str) -> Result<String, String> {
+        fc_core::ops::recycle(base, rel).map_err(|err| err.to_string())?;
+        Ok(format!("已把 {rel} 移入回收站（去资源管理器可恢复）"))
+    }
+
     /// 撤销最近一步；成功时返回一条给状态行的说明。
     pub fn undo(&mut self) -> Result<String, String> {
         let Some(step) = self.steps.pop() else {
@@ -125,6 +165,14 @@ impl Ops {
                 if target.exists() {
                     fc_core::ops::delete(&base, &rel).map_err(|err| err.to_string())?;
                 }
+                Ok(format!("已撤销：{}", step.label))
+            }
+            Undo::RenameBack { base, from, to } => {
+                let name = Path::new(&to)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                fc_core::ops::rename(&base, &from, &name).map_err(|err| err.to_string())?;
                 Ok(format!("已撤销：{}", step.label))
             }
             Undo::MoveBack { from, to, rel } => {
@@ -207,5 +255,29 @@ mod tests {
 
         ops.undo().expect("undo");
         assert!(!right.join("a.txt").exists());
+    }
+
+    #[test]
+    fn create_dir_then_undo_removes_it() {
+        let root = sandbox("mkdir");
+        let mut ops = Ops::new();
+        ops.create_dir(&root, "", "新目录").expect("create");
+        assert!(root.join("新目录").is_dir());
+        ops.undo().expect("undo");
+        assert!(!root.join("新目录").exists());
+    }
+
+    #[test]
+    fn rename_then_undo_restores_the_old_name() {
+        let root = sandbox("rename");
+        std::fs::write(root.join("a.txt"), b"payload").unwrap();
+        let mut ops = Ops::new();
+        ops.rename(&root, "a.txt", "b.txt").expect("rename");
+        assert!(root.join("b.txt").exists());
+        assert!(!root.join("a.txt").exists());
+
+        ops.undo().expect("undo");
+        assert!(root.join("a.txt").exists());
+        assert!(!root.join("b.txt").exists());
     }
 }

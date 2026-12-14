@@ -89,8 +89,38 @@ pub fn save(path: &Path, changes: &BTreeMap<usize, String>, backup_dir: &Path) -
     if replaced == 0 {
         return Ok(0);
     }
+    write_lines(path, &bytes, &lines, backup_dir).map_err(|err| err.to_string())?;
+    let _ = total;
+    Ok(replaced)
+}
 
-    let eol = eol_of(&bytes);
+/// 把 `start..end`（0 基、右开）这段行整段换掉，行数可以不一样：
+/// 差异段写回对侧就是「删掉目标侧这一段、插入源侧那几行」。
+pub fn splice(
+    path: &Path,
+    start: usize,
+    end: usize,
+    new_lines: &[String],
+    backup_dir: &Path,
+) -> Result<usize, String> {
+    let bytes = std::fs::read(path).map_err(|err| format!("读不了 {}：{err}", path.display()))?;
+    let mut lines = lines_of(path).ok_or_else(|| format!("{} 不是文本文件", path.display()))?;
+    let start = start.min(lines.len());
+    let end = end.clamp(start, lines.len());
+    let removed = end - start;
+    let unchanged =
+        removed == new_lines.len() && lines[start..end].iter().zip(new_lines).all(|(a, b)| a == b);
+    if unchanged {
+        return Ok(0);
+    }
+    lines.splice(start..end, new_lines.iter().cloned());
+    write_lines(path, &bytes, &lines, backup_dir).map_err(|err| err.to_string())?;
+    Ok(new_lines.len().max(removed))
+}
+
+/// 按原文件的换行风格与末尾换行写回整份行；先备份原文。
+fn write_lines(path: &Path, bytes: &[u8], lines: &[String], backup_dir: &Path) -> std::io::Result<()> {
+    let eol = eol_of(bytes);
     let trailing = bytes.last() == Some(&b'\n');
     let mut out = lines.join(eol);
     if trailing && !lines.is_empty() {
@@ -98,7 +128,7 @@ pub fn save(path: &Path, changes: &BTreeMap<usize, String>, backup_dir: &Path) -
     }
 
     // 备份：只留第一次的原文，免得同一次会话里备份被自己的修改覆盖。
-    std::fs::create_dir_all(backup_dir).map_err(|err| format!("建不了备份目录：{err}"))?;
+    std::fs::create_dir_all(backup_dir)?;
     let stem = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -108,11 +138,9 @@ pub fn save(path: &Path, changes: &BTreeMap<usize, String>, backup_dir: &Path) -
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let backup: PathBuf = backup_dir.join(format!("{stamp}-{stem}"));
-    std::fs::write(&backup, &bytes).map_err(|err| format!("备份失败：{err}"))?;
+    std::fs::write(&backup, bytes)?;
 
-    std::fs::write(path, out.as_bytes()).map_err(|err| format!("写入失败：{err}"))?;
-    let _ = total;
-    Ok(replaced)
+    std::fs::write(path, out.as_bytes())
 }
 
 #[cfg(test)]
@@ -161,8 +189,29 @@ mod tests {
     }
 
     #[test]
-    fn crlf_files_stay_crlf() {
-        let path = std::env::temp_dir().join(format!(
+    fn splice_replaces_a_range_and_changes_the_line_count() {
+        let path = temp("splice");
+        let dir = std::env::temp_dir().join("fcmp-edit-backup");
+        let new_lines = vec!["two".to_string(), "extra".to_string()];
+        assert!(splice(&path, 1, 2, &new_lines, &dir).unwrap() > 0);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "one\ntwo\nextra\nthree\n"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn splice_that_changes_nothing_reports_zero() {
+        let path = temp("splice-same");
+        let dir = std::env::temp_dir().join("fcmp-edit-backup");
+        let same = vec!["two".to_string()];
+        assert_eq!(splice(&path, 1, 2, &same, &dir).unwrap(), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn crlf_files_stay_crlf() {        let path = std::env::temp_dir().join(format!(
             "fcmp-edit-crlf-{}-{:?}.txt",
             std::process::id(),
             std::thread::current().id()
