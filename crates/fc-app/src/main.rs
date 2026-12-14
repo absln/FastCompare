@@ -31,7 +31,8 @@ use std::sync::{Arc, Mutex};
 use gpui::prelude::*;
 use gpui::{
     div, px, size, uniform_list, App, Application, ClipboardItem, ScrollStrategy, UniformListScrollHandle, Bounds, Context, FocusHandle, Focusable,
-    img, AnyElement, KeyDownEvent, MouseButton, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    img, AnyElement, KeyDownEvent, MouseButton, SharedString, TitlebarOptions, Window, WindowBounds,
+    WindowControlArea, WindowOptions,
 };
 use model::{build_rows, LineKind, SectionRow, TreeRow, Verdict};
 use highlight::{changed_mask, pieces, Lang};
@@ -6094,6 +6095,107 @@ impl Fcmp {
         .into_any_element()
     }
 
+    /// 自绘标题栏：窗口用 `appears_transparent` 关掉系统标题栏，标题、拖动区
+    /// 和三个窗口按钮都由这里画，颜色跟着明暗主题走。
+    ///
+    /// 每个按钮先用 `window_control_area` 标成非客户区，最小化 / 最大化 / 关闭
+    /// 交给系统（这样双击标题区最大化、任务栏预览都跟原生一致）；同时留一个
+    /// 客户端兜底，万一系统没把点击当成非客户区，点按钮也照样生效。
+    fn title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let button = |id: &'static str,
+                      area: WindowControlArea,
+                      glyph: &'static str,
+                      close: bool,
+                      act: fn(&mut Window)| {
+            div()
+                .id(id)
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .w(px(46.0))
+                .h_full()
+                .text_xs()
+                .text_color(rgb(DIM))
+                .cursor_pointer()
+                .hover(move |style| {
+                    if close {
+                        style.bg(gpui::rgb(0xe81123)).text_color(gpui::rgb(0xffffff))
+                    } else {
+                        style.bg(rgb(0x1f232b)).text_color(rgb(FG))
+                    }
+                })
+                .window_control_area(area)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_this, _event, window: &mut Window, _cx| act(window)),
+                )
+                .child(glyph)
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .h(px(32.0))
+            .bg(rgb(BG))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            // 左边整块是拖动区；三个按钮单独成块，点它们不会顺手拖动窗口。
+            .child(
+                div()
+                    .id("title-drag")
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .h_full()
+                    .pl_3()
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _event, window: &mut Window, _cx| {
+                            window.start_window_move();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_xs().text_color(rgb(ACCENT)).child("◆"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .child(SharedString::from("fcmp · 文件与目录比较")),
+                            ),
+                    ),
+            )
+            .child(button(
+                "win-min",
+                WindowControlArea::Min,
+                "—",
+                false,
+                |window| window.minimize_window(),
+            ))
+            .child(button(
+                "win-max",
+                WindowControlArea::Max,
+                "▢",
+                false,
+                |window| window.zoom_window(),
+            ))
+            .child(button(
+                "win-close",
+                WindowControlArea::Close,
+                "✕",
+                true,
+                |window| window.remove_window(),
+            ))
+            .into_any_element()
+    }
+
     /// 会话面板：保存当前比较、列出已保存的会话、点击重开、× 删除。
     fn sessions_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -7894,6 +7996,7 @@ impl Render for Fcmp {
                     debug_event(&format!("window left down at {:?}", event.position));
                 }),
             )
+            .child(self.title_bar(cx))
             .child(self.tab_bar(cx))
             .child(self.toolbar(cx))
             .child(self.view_tabs(cx))
@@ -7964,6 +8067,9 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from("fcmp · 文件与目录比较")),
+                    // 系统标题栏关掉，改由 `Fcmp::title_bar` 自己画：明色主题下
+                    // 才不会出现一条深色的系统标题栏。
+                    appears_transparent: true,
                     ..Default::default()
                 }),
                 ..Default::default()
