@@ -21,7 +21,7 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     div, px, rgb, size, uniform_list, App, Application, ScrollStrategy, UniformListScrollHandle, Bounds, Context, FocusHandle, Focusable,
-    AnyElement, KeyDownEvent, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    AnyElement, KeyDownEvent, MouseButton, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use model::{build_diff, build_rows, FileDiff, LineKind, TreeRow, Verdict};
 
@@ -426,7 +426,7 @@ impl Fcmp {
                     .text_color(rgb(color))
                     .overflow_hidden()
                     .child(SharedString::from(shown))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _event, window, cx| {
                         this.editing = Some(side);
                         window.focus(&this.focus);
                         cx.notify();
@@ -463,7 +463,7 @@ impl Fcmp {
                             .text_color(rgb(FG))
                             .cursor_pointer()
                             .child(if self.busy { "扫描中…" } else { "比较" })
-                            .on_click(cx.listener(|this, _event, _window, cx| {
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
                                 this.start_scan(cx);
                             })),
                     )
@@ -479,7 +479,7 @@ impl Fcmp {
                             .text_color(rgb(DIM))
                             .cursor_pointer()
                             .child("交换")
-                            .on_click(cx.listener(|this, _event, _window, cx| {
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
                                 std::mem::swap(&mut this.left_path, &mut this.right_path);
                                 if this.session.is_some() {
                                     this.start_scan(cx);
@@ -531,6 +531,7 @@ impl Fcmp {
                 }),
             )
             .track_scroll(self.tree_scroll.clone())
+            .w_full()
             .h_full()
             .into_any_element()
         };
@@ -616,6 +617,19 @@ impl Fcmp {
     }
 }
 
+/// `FCMP_DEBUG_EVENTS=1` 时把鼠标事件追加到 `%TEMP%\fcmp-gpui-events.log`，
+/// 用来判断「点了没反应」是事件没到窗口，还是行没收到。
+fn debug_event(line: &str) {
+    if std::env::var_os("FCMP_DEBUG_EVENTS").is_none() {
+        return;
+    }
+    use std::io::Write as _;
+    let path = std::env::temp_dir().join("fcmp-gpui-events.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 fn human_size(size: Option<u64>) -> String {
     match size {
         None => String::new(),
@@ -675,11 +689,12 @@ fn tree_row(index: usize, row: &TreeRow, selected: bool, cx: &mut Context<Fcmp>)
     div()
         .id(("row", index))
         .flex()
+        .w_full()
         .items_center()
         .gap_2()
         .pl(indent)
         .pr_3()
-        .py_1()
+        .py_1p5()
         .text_sm()
         .cursor_pointer()
         .when(selected, |style| style.bg(rgb(0x25314a)))
@@ -704,9 +719,14 @@ fn tree_row(index: usize, row: &TreeRow, selected: bool, cx: &mut Context<Fcmp>)
                 .text_color(rgb(DIM))
                 .child(SharedString::from(hint)),
         )
-        .on_click(cx.listener(move |this, _event, _window, cx| {
-            this.on_row_click(index, cx);
-        })).into_any_element()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                debug_event(&format!("row {index} left down at {:?}", event.position));
+                this.on_row_click(index, cx);
+            }),
+        )
+        .into_any_element()
 }
 
 fn diff_row(index: usize, line: &model::DiffLine) -> AnyElement {
@@ -768,6 +788,12 @@ impl Render for Fcmp {
             .text_color(rgb(FG))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, event: &gpui::MouseDownEvent, _window, _cx| {
+                    debug_event(&format!("window left down at {:?}", event.position));
+                }),
+            )
             .child(self.toolbar(cx))
             .child(
                 div()
@@ -816,6 +842,10 @@ fn main() {
         cx.activate(true);
     });
 }
+
+
+
+
 
 
 
