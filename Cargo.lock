@@ -1868,6 +1868,8 @@ version = "0.1.0"
 dependencies = [
  "fc-core",
  "gpui",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

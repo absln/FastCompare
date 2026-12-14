@@ -204,6 +204,11 @@ pub fn build_diff(left: &Path, right: &Path) -> FileDiff {
         .collect();
 
     let truncated = left_lines.len() > ALIGN_LIMIT || right_lines.len() > ALIGN_LIMIT;
+    diff_from_lines(left_lines, right_lines, truncated)
+}
+
+/// 把两段文本按行对齐成 `FileDiff`；Word 段落、docx 正文等非纯文本来源也走这里。
+pub fn diff_from_lines(left_lines: Vec<String>, right_lines: Vec<String>, truncated: bool) -> FileDiff {
     let (left_lines, right_lines) = (trim_tail(left_lines), trim_tail(right_lines));
     let left_slice = &left_lines[..left_lines.len().min(ALIGN_LIMIT)];
     let right_slice = &right_lines[..right_lines.len().min(ALIGN_LIMIT)];
