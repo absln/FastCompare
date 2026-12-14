@@ -27,7 +27,7 @@ use gpui::{
     div, px, rgb, size, uniform_list, App, Application, ClipboardItem, ScrollStrategy, UniformListScrollHandle, Bounds, Context, FocusHandle, Focusable,
     img, AnyElement, KeyDownEvent, MouseButton, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
-use model::{build_rows, LineKind, TreeRow, Verdict};
+use model::{build_rows, LineKind, SectionRow, TreeRow, Verdict};
 use highlight::{changed_mask, pieces, Lang};
 
 use fileview::FileView;
@@ -54,6 +54,9 @@ const MINOR: u32 = 0x6fa8dc;
 /// rows, so this only bounds how much of a huge tree is indexed at all.
 const SCAN_LIMIT: usize = 200_000;
 
+/// 分段显示时差异块前后保留的相同行数。
+const SECTION_CONTEXT: usize = 3;
+
 /// 主区域显示目录表还是文件差异。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -69,17 +72,40 @@ enum Filter {
     Only,
     LeftOnly,
     RightOnly,
+    LeftNewer,
+    RightNewer,
     Same,
 }
 
 impl Filter {
-    fn matches(self, verdict: Verdict) -> bool {
+    /// 下拉里的全部选项，顺序照 `fc.md`。
+    const ALL: [Filter; 8] = [
+        Filter::All,
+        Filter::Diff,
+        Filter::Only,
+        Filter::LeftOnly,
+        Filter::RightOnly,
+        Filter::LeftNewer,
+        Filter::RightNewer,
+        Filter::Same,
+    ];
+
+    fn matches(self, row: &TreeRow) -> bool {
+        let verdict = row.verdict;
         match self {
             Filter::All => true,
             Filter::Diff => matches!(verdict, Verdict::Different | Verdict::Minor),
             Filter::Only => matches!(verdict, Verdict::LeftOnly | Verdict::RightOnly),
             Filter::LeftOnly => verdict == Verdict::LeftOnly,
             Filter::RightOnly => verdict == Verdict::RightOnly,
+            Filter::LeftNewer => match (row.left_mtime, row.right_mtime) {
+                (Some(left), Some(right)) => left > right,
+                _ => false,
+            },
+            Filter::RightNewer => match (row.left_mtime, row.right_mtime) {
+                (Some(left), Some(right)) => right > left,
+                _ => false,
+            },
             Filter::Same => verdict == Verdict::Same,
         }
     }
@@ -87,11 +113,13 @@ impl Filter {
     fn label(self) -> &'static str {
         match self {
             Filter::All => "全部",
-            Filter::Diff => "差异",
+            Filter::Diff => "仅差异",
             Filter::Only => "仅独有",
-            Filter::LeftOnly => "仅左",
-            Filter::RightOnly => "仅右",
-            Filter::Same => "相同",
+            Filter::LeftOnly => "仅左边独有",
+            Filter::RightOnly => "仅右边独有",
+            Filter::LeftNewer => "左边最新",
+            Filter::RightNewer => "右边最新",
+            Filter::Same => "仅相同",
         }
     }
 }
@@ -133,7 +161,7 @@ enum Action {
     Preview,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Side {
     Left,
     Right,
@@ -202,6 +230,8 @@ struct Fcmp {
     expanded: HashSet<String>,
     rows: Vec<TreeRow>,
     selected: Option<String>,
+    /// 选中的行是在左半栏还是右半栏点的，决定复制 / 移动只给一个方向。
+    selected_side: Option<Side>,
     /// 选中文件的内容视图：文本 / 表格 / 图片 / 二进制，由 `fileview` 决定。
     file: Option<FileView>,
     status: SharedString,
@@ -218,6 +248,8 @@ struct Fcmp {
     view: View,
     /// 目录表的筛选条件。
     filter: Filter,
+    /// 筛选下拉的弹出位置（窗口坐标），`None` 表示收着。
+    filter_menu: Option<(f32, f32)>,
     /// 名称过滤框是否处于输入状态。
     filtering: bool,
     /// 名称过滤框的内容（大小写不敏感的子串匹配）。
@@ -247,6 +279,9 @@ struct Fcmp {
     /// 文件视图的行过滤与行号开关。
     line_filter: LineFilter,
     show_numbers: bool,
+    /// 分段显示：只列差异块及其上下文，中间的相同行折叠。
+    sections_on: bool,
+    open_gaps: HashSet<usize>,
     /// 差异跳转记住的位置（过滤后列表里的下标）。
     line_focus: usize,
     line_scroll: UniformListScrollHandle,
@@ -270,6 +305,7 @@ impl Fcmp {
             expanded: HashSet::new(),
             rows: Vec::new(),
             selected: None,
+            selected_side: None,
             file: None,
             status: "填写左右路径后按回车或点「比较」".into(),
             busy: false,
@@ -279,6 +315,7 @@ impl Fcmp {
             preselect: None,
             view: View::Dir,
             filter: Filter::All,
+            filter_menu: None,
             filtering: false,
             filter_text: String::new(),
             ops: Ops::new(),
@@ -295,6 +332,8 @@ impl Fcmp {
             name_text: String::new(),
             line_filter: LineFilter::All,
             show_numbers: true,
+            sections_on: true,
+            open_gaps: HashSet::new(),
             line_focus: 0,
             line_scroll: UniformListScrollHandle::new(),
         };
@@ -419,7 +458,7 @@ impl Fcmp {
             Some(session) => {
                 build_rows(session, &self.expanded, &mut self.rows);
                 let filter = self.filter;
-                self.rows.retain(|row| filter.matches(row.verdict));
+                self.rows.retain(|row| filter.matches(row));
                 let needle = self.filter_text.trim().to_lowercase();
                 if !needle.is_empty() {
                     // 命中行留下，同时留下它的祖先目录，否则看不出层级。
@@ -500,7 +539,17 @@ impl Fcmp {
             item.into_any_element()
         };
 
-        div()
+        // 复制 / 移动只朝一个方向：点的是左栏就向右送，点的是右栏就向左送。
+        let row = self.selected_row();
+        let in_left = row.as_ref().is_some_and(|row| row.verdict != Verdict::RightOnly);
+        let in_right = row.as_ref().is_some_and(|row| row.verdict != Verdict::LeftOnly);
+        let toward_right = match self.selected_side {
+            Some(Side::Right) => false,
+            Some(Side::Left) => true,
+            None => in_left,
+        };
+
+        let mut bar = div()
             .flex()
             .items_center()
             .gap_1()
@@ -508,12 +557,17 @@ impl Fcmp {
             .py_1()
             .border_b_1()
             .border_color(rgb(BORDER))
-            .bg(rgb(BG))
-            .child(button("复制 →", Action::CopyToRight))
-            .child(button("← 复制", Action::CopyToLeft))
-            .child(button("移动 →", Action::MoveToRight))
-            .child(button("← 移动", Action::MoveToLeft))
-            .child(button("删除", Action::Delete))
+            .bg(rgb(BG));
+        if in_left && toward_right {
+            bar = bar
+                .child(button("复制 →", Action::CopyToRight))
+                .child(button("移动 →", Action::MoveToRight));
+        } else if in_right && !toward_right {
+            bar = bar
+                .child(button("← 复制", Action::CopyToLeft))
+                .child(button("← 移动", Action::MoveToLeft));
+        }
+        bar.child(button("删除", Action::Delete))
             .child(button("预览", Action::Preview))
             .child(div().w(px(1.0)).h(px(16.0)).bg(rgb(BORDER)))
             .child(undo)
@@ -532,8 +586,7 @@ impl Fcmp {
     }
 
     /// 名称过滤框：点击后直接输入，Esc 退出输入。
-    fn filter_box(&self, cx: &mut Context<Self>) -> AnyElement {
-        let active = self.filtering;
+    fn filter_box(&self, cx: &mut Context<Self>) -> AnyElement {        let active = self.filtering;
         let empty = self.filter_text.is_empty();
         let shown = if empty {
             "过滤名称…".to_string()
@@ -596,39 +649,8 @@ impl Fcmp {
             .into_any_element()
     }
 
-    /// 「全部 / 差异 / 仅左 / 仅右 / 相同」筛选条。
+    /// 目录工具栏：筛选下拉 + 展开 / 折叠 / 刷新 / 交换 + 名称过滤框。
     fn filter_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let chip = |target: Filter| -> AnyElement {
-            let active = self.filter == target;
-            let mut item = div()
-                .id(SharedString::from(format!("filter-{}", target.label())))
-                .flex()
-                .items_center()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .text_xs()
-                .text_color(rgb(if active { FG } else { DIM }))
-                .cursor_pointer();
-            if active {
-                item = item.bg(rgb(0x2a3140));
-            } else {
-                item = item.hover(|style| style.bg(rgb(0x22262e)).text_color(rgb(FG)));
-            }
-            item.child(target.label())
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, _window, cx| {
-                        if this.filter != target {
-                            this.filter = target;
-                            this.rebuild_rows();
-                            cx.notify();
-                        }
-                    }),
-                )
-                .into_any_element()
-        };
-
         let tool = |label: &'static str,
                     id: &'static str,
                     enabled: bool,
@@ -665,13 +687,39 @@ impl Fcmp {
             .border_b_1()
             .border_color(rgb(BORDER))
             .bg(rgb(BG))
-            .child(chip(Filter::All))
-            .child(chip(Filter::Diff))
-            .child(chip(Filter::Only))
-            .child(chip(Filter::LeftOnly))
-            .child(chip(Filter::RightOnly))
-            .child(chip(Filter::Same))
-            .child(div().w(px(10.0)))
+            .child(
+                div()
+                    .id("dir-filter")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if self.filter_menu.is_some() { ACCENT } else { BORDER }))
+                    .bg(rgb(FIELD))
+                    .text_xs()
+                    .text_color(rgb(FG))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child(SharedString::from(format!(
+                        "筛选：{} ▾",
+                        self.filter.label()
+                    )))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                            let at = (
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                            );
+                            this.filter_menu = Some(at);
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(div().w(px(8.0)))
             .child(tool("展开一层", "dir-expand", expandable, |this, cx| {
                 this.expand_visible(cx)
             }))
@@ -834,6 +882,10 @@ impl Fcmp {
                         if std::env::var("FCMP_DEBUG_SESSIONS").is_ok() {
                             this.show_sessions = true;
                         }
+                        // `FCMP_DEBUG_FILTER=1` 直接把筛选下拉摆出来。
+                        if std::env::var("FCMP_DEBUG_FILTER").is_ok() {
+                            this.filter_menu = Some((30.0, 300.0));
+                        }
                     }
                     Err(err) => this.status = format!("扫描失败：{err}").into(),
                 }
@@ -868,7 +920,7 @@ impl Fcmp {
                 cx.notify();
                 return;
             }
-            self.on_row_click(ix, cx);
+            self.on_row_click(ix, Side::Left, cx);
             // 截图 / 验收用：`FCMP_DEBUG_MENU=1` 时直接把右键菜单摆出来，
             // 因为合成的鼠标消息进不了 GPUI 窗口，菜单只能这样看。
             if std::env::var("FCMP_DEBUG_MENU").is_ok() && self.menu.is_none() {
@@ -890,7 +942,7 @@ impl Fcmp {
     }
 
     /// 过滤掉同一次点击被重复投递的事件，否则目录会展开又立刻收起。
-    fn row_pressed(&mut self, index: usize, x: f32, y: f32, cx: &mut Context<Self>) {
+    fn row_pressed(&mut self, index: usize, x: f32, y: f32, side: Side, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
         if let Some((at, last_index, last_x, last_y)) = self.last_press {
             let same_row = last_index == index;
@@ -901,10 +953,10 @@ impl Fcmp {
             }
         }
         self.last_press = Some((now, index, x, y));
-        self.on_row_click(index, cx);
+        self.on_row_click(index, side, cx);
     }
 
-    fn on_row_click(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn on_row_click(&mut self, index: usize, side: Side, cx: &mut Context<Self>) {
         debug_event(&format!(
             "on_row_click index={index} rows={} selected={:?}",
             self.rows.len(),
@@ -919,6 +971,7 @@ impl Fcmp {
             row.rel, row.is_dir, row.verdict
         ));
         if row.is_dir {
+            self.selected_side = Some(side);
             let opened = if self.expanded.contains(&row.rel) {
                 self.expanded.remove(&row.rel);
                 false
@@ -939,6 +992,7 @@ impl Fcmp {
         }
 
         self.selected = Some(row.rel.clone());
+        self.selected_side = Some(side);
         self.open_diff(index, cx);
     }
 
@@ -952,6 +1006,7 @@ impl Fcmp {
         self.hex_start = 0;
         self.line_focus = 0;
         self.line_filter = LineFilter::All;
+        self.open_gaps.clear();
         let (Some(session), rel) = (self.session.as_ref(), row.rel.clone()) else {
             return;
         };
@@ -982,42 +1037,59 @@ impl Fcmp {
         .detach();
     }
 
-    /// 当前过滤条件下要显示的行下标（对应 `FileView::Lines` 的原始行号）。
-    fn visible_lines(&self) -> Vec<usize> {
+    /// 当前要显示的行：分段视图下是「差异行 + 折叠段」，只看某类时就是纯行下标。
+    fn visible_rows(&self) -> Vec<SectionRow> {
         let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
             return Vec::new();
         };
-        diff.lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| self.line_filter.matches(line.kind))
-            .map(|(ix, _)| ix)
-            .collect()
+        if self.line_filter != LineFilter::All {
+            return diff
+                .lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| self.line_filter.matches(line.kind))
+                .map(|(ix, _)| SectionRow::Line(ix))
+                .collect();
+        }
+        if !self.sections_on {
+            return (0..diff.lines.len()).map(SectionRow::Line).collect();
+        }
+        model::sections(&diff.lines, SECTION_CONTEXT, &self.open_gaps)
     }
 
-    /// 跳上一处 / 下一处差异（在过滤后的列表里找），并把它滚进视野。
+    /// 跳上一处 / 下一处差异（在当前可见行里找），并把它滚进视野。
     fn jump_line(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let visible = self.visible_lines();
-        if visible.is_empty() {
+        let rows = self.visible_rows();
+        if rows.is_empty() {
             return;
         }
         let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
             return;
         };
-        let is_diff = |ix: usize| diff.lines.get(ix).is_some_and(|l| l.kind != LineKind::Same);
-        let from = self.line_focus.min(visible.len().saturating_sub(1));
+        let is_diff = |row: SectionRow| match row {
+            SectionRow::Line(ix) => diff.lines.get(ix).is_some_and(|l| l.kind != LineKind::Same),
+            SectionRow::Gap { .. } => false,
+        };
+        let from = self.line_focus.min(rows.len().saturating_sub(1));
         let hit = if forward {
-            (from + 1..visible.len()).find(|pos| is_diff(visible[*pos]))
-                .or_else(|| (0..visible.len()).find(|pos| is_diff(visible[*pos])))
+            (from + 1..rows.len())
+                .find(|pos| is_diff(rows[*pos]))
+                .or_else(|| (0..rows.len()).find(|pos| is_diff(rows[*pos])))
         } else {
-            (0..from).rev().find(|pos| is_diff(visible[*pos]))
-                .or_else(|| (0..visible.len()).rev().find(|pos| is_diff(visible[*pos])))
+            (0..from)
+                .rev()
+                .find(|pos| is_diff(rows[*pos]))
+                .or_else(|| (0..rows.len()).rev().find(|pos| is_diff(rows[*pos])))
         };
         match hit {
             Some(pos) => {
                 self.line_focus = pos;
                 self.line_scroll.scroll_to_item(pos, ScrollStrategy::Center);
-                self.status = format!("第 {} 处差异", visible[pos] + 1).into();
+                let label = match rows[pos] {
+                    SectionRow::Line(ix) => format!("第 {} 行", ix + 1),
+                    SectionRow::Gap { .. } => "差异处".to_string(),
+                };
+                self.status = label.into();
                 cx.notify();
             }
             None => {
@@ -1025,6 +1097,46 @@ impl Fcmp {
                 cx.notify();
             }
         }
+    }
+
+    /// 展开一段折叠掉的相同行。
+    fn open_gap(&mut self, start: usize, cx: &mut Context<Self>) {
+        if self.open_gaps.insert(start) {
+            cx.notify();
+        }
+    }
+
+    /// 收起所有手动展开的折叠段。
+    fn close_gaps(&mut self, cx: &mut Context<Self>) {
+        if !self.open_gaps.is_empty() {
+            self.open_gaps.clear();
+            cx.notify();
+        }
+    }
+
+    /// 折叠掉的一串相同行：一条窄条，点一下原地展开。
+    fn gap_row(&self, start: usize, len: usize, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id(SharedString::from(format!("gap-{start}")))
+            .w_full()
+            .py_0p5()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .border_y_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(0x181b21))
+            .text_xs()
+            .text_color(rgb(DIM))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(FG)))
+            .child(SharedString::from(format!("⋯ {len} 行相同，点击展开")))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, _window, cx| this.open_gap(start, cx)),
+            )
+            .into_any_element()
     }
 
     /// 整份文件复制到对侧（Tauri 版文件工具栏的「整文件左右复制」）。
@@ -1099,7 +1211,7 @@ impl Fcmp {
                         ),
                 );
             }
-            let count = self.visible_lines().len();
+            let count = self.visible_rows().len();
             bar = bar.child(
                 div()
                     .px_1()
@@ -1108,6 +1220,52 @@ impl Fcmp {
                     .child(SharedString::from(format!("{count} 行"))),
             );
             bar = bar.child(div().w(px(8.0)));
+
+            // 分段显示开关：只列差异块与上下文
+            let sections_on = self.sections_on;
+            bar = bar.child(
+                div()
+                    .id("sections-toggle")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if sections_on { ACCENT } else { BORDER }))
+                    .text_xs()
+                    .text_color(rgb(if sections_on { FG } else { DIM }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child("分段")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.sections_on = !this.sections_on;
+                            this.line_focus = 0;
+                            cx.notify();
+                        }),
+                    ),
+            );
+            if !self.open_gaps.is_empty() {
+                let gaps = self.open_gaps.len();
+                bar = bar.child(
+                    div()
+                        .id("gaps-reset")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                        .child(SharedString::from(format!("收起展开的 {gaps} 段")))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| this.close_gaps(cx)),
+                        ),
+                );
+            }
 
             // 行号开关
             let numbers = self.show_numbers;
@@ -1174,12 +1332,18 @@ impl Fcmp {
 
         bar = bar.child(div().flex_1());
 
-        // 整文件复制：只有对侧确实存在相反方向时才给出对应按钮。
+        // 整文件复制：按选中的那半栏决定方向，只给一个按钮。
         let row = self.selected_row();
         if self.selected.is_some() {
             let in_left = row.as_ref().is_some_and(|row| row.verdict != Verdict::RightOnly);
             let in_right = row.as_ref().is_some_and(|row| row.verdict != Verdict::LeftOnly);
-            if in_left && !matches!(self.file, Some(FileView::Note(_))) {
+            let toward_right = match self.selected_side {
+                Some(Side::Right) => false,
+                Some(Side::Left) => true,
+                None => in_left,
+            };
+            let copyable = !matches!(self.file, Some(FileView::Note(_)));
+            if copyable && in_left && toward_right {
                 bar = bar.child(
                     div()
                         .id("copy-whole-right")
@@ -1199,7 +1363,7 @@ impl Fcmp {
                         ),
                 );
             }
-            if in_right && !matches!(self.file, Some(FileView::Note(_))) {
+            if copyable && in_right && !toward_right {
                 bar = bar.child(
                     div()
                         .id("copy-whole-left")
@@ -1689,6 +1853,15 @@ impl Fcmp {
             return;
         }
 
+        // 筛选下拉开着时同理：Esc 收起，其它键交给它。
+        if self.filter_menu.is_some() {
+            if keystroke.key == "escape" {
+                self.filter_menu = None;
+                cx.notify();
+            }
+            return;
+        }
+
         // 会话面板：起名字的时候按键归输入框，否则只接 Esc 关闭。
         if self.show_sessions {
             if self.naming {
@@ -1763,7 +1936,8 @@ impl Fcmp {
                 "up" => return self.move_cursor(-1, cx),
                 "enter" | "space" => {
                     if let Some(ix) = self.cursor_index() {
-                        return self.on_row_click(ix, cx);
+                        let side = self.selected_side.unwrap_or(Side::Left);
+                        return self.on_row_click(ix, side, cx);
                     }
                 }
                 _ => {}
@@ -2588,6 +2762,72 @@ impl Fcmp {
             .into_any_element()
     }
 
+    /// 目录筛选的下拉：整屏透明接收层负责点空白关闭，列表按点击位置展开。
+    fn filter_menu_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((x, y)) = self.filter_menu else {
+            return div().into_any_element();
+        };
+        let items: Vec<AnyElement> = Filter::ALL
+            .iter()
+            .map(|filter| {
+                let target = *filter;
+                let active = self.filter == target;
+                div()
+                    .id(SharedString::from(format!("filter-{}", target.label())))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_1()
+                    .text_sm()
+                    .text_color(rgb(if active { ACCENT } else { FG }))
+                    .when(active, |style| style.bg(rgb(FIELD_ACTIVE)))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child(target.label())
+                    .child(if active { "✓" } else { "" })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            if this.filter != target {
+                                this.filter = target;
+                                this.rebuild_rows();
+                            }
+                            this.filter_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.filter_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y + 4.0))
+                    .w(px(190.0))
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .shadow_lg()
+                    .children(items),
+            )
+            .into_any_element()
+    }
+
     /// 顶部标签栏：目录 / 文件，和 Tauri 版一样用标签切换主区域。
     fn view_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let has_file = self.file.is_some();
@@ -2778,8 +3018,8 @@ impl Fcmp {
                 let lang = self.current_lang();
                 let syntax = self.syntax;
                 let numbers = self.show_numbers;
-                let visible = self.visible_lines();
-                if visible.is_empty() {
+                let rows = self.visible_rows();
+                if rows.is_empty() {
                     div()
                         .p_4()
                         .text_sm()
@@ -2790,19 +3030,24 @@ impl Fcmp {
                         )))
                         .into_any_element()
                 } else {
-                    uniform_list("lines", visible.len(), cx.processor(
-                        move |this, range: Range<usize>, _window, _cx| {
+                    uniform_list("lines", rows.len(), cx.processor(
+                        move |this, range: Range<usize>, _window, cx| {
                             let mut items = Vec::with_capacity(range.len());
-                            let visible = this.visible_lines();
+                            let rows = this.visible_rows();
                             let Some(FileView::Lines { diff, .. }) = this.file.as_ref() else {
                                 return items;
                             };
                             for pos in range {
-                                let Some(ix) = visible.get(pos).copied() else {
-                                    continue;
-                                };
-                                if let Some(line) = diff.lines.get(ix) {
-                                    items.push(diff_row(pos, line, lang, syntax, numbers));
+                                match rows.get(pos).copied() {
+                                    Some(SectionRow::Line(ix)) => {
+                                        if let Some(line) = diff.lines.get(ix) {
+                                            items.push(diff_row(line, lang, syntax, numbers));
+                                        }
+                                    }
+                                    Some(SectionRow::Gap { start, len }) => {
+                                        items.push(this.gap_row(start, len, cx));
+                                    }
+                                    None => {}
                                 }
                             }
                             items
@@ -3407,13 +3652,16 @@ fn tree_row(index: usize, row: &TreeRow, selected: bool, cx: &mut Context<Fcmp>)
         .child(cell(row.verdict != Verdict::LeftOnly, &right_size, &right_time))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 let (x, y) = (
                     f32::from(event.position.x),
                     f32::from(event.position.y),
                 );
-                debug_event(&format!("row {index} left down at {x},{y}"));
-                this.row_pressed(index, x, y, cx);
+                // 点的是左半栏还是右半栏，决定复制/移动只朝哪个方向。
+                let half = f32::from(window.viewport_size().width) / 2.0;
+                let side = if x < half { Side::Left } else { Side::Right };
+                debug_event(&format!("row {index} left down at {x},{y} side={side:?}"));
+                this.row_pressed(index, x, y, side, cx);
             }),
         )
         .on_mouse_down(
@@ -3430,7 +3678,7 @@ fn tree_row(index: usize, row: &TreeRow, selected: bool, cx: &mut Context<Fcmp>)
         .into_any_element()
 }
 /// 文件视图的一行：左栏一行、右栏一行，行号各自独立，样式对齐 Tauri 版。
-fn diff_row(index: usize, line: &model::DiffLine, lang: Lang, syntax: bool, numbers: bool) -> AnyElement {
+fn diff_row(line: &model::DiffLine, lang: Lang, syntax: bool, numbers: bool) -> AnyElement {
     let (left_bg, right_bg, symbol, fg) = match line.kind {
         LineKind::Same => (None, None, " ", FG),
         LineKind::Removed => (Some(0x3a2024), None, "-", 0xffb3b3),
@@ -3534,8 +3782,14 @@ fn diff_row(index: usize, line: &model::DiffLine, lang: Lang, syntax: bool, numb
         line.text.as_str()
     };
 
+    let id = format!(
+        "line-{}-{}",
+        line.left_no.unwrap_or(0),
+        line.right_no.unwrap_or(0)
+    );
+
     div()
-        .id(("line", index))
+        .id(SharedString::from(id))
         .flex()
         .w_full()
         .items_center()
@@ -3585,6 +3839,9 @@ impl Render for Fcmp {
         }
         if self.menu.is_some() {
             root = root.child(self.menu_overlay(cx));
+        }
+        if self.filter_menu.is_some() {
+            root = root.child(self.filter_menu_overlay(cx));
         }
         if self.show_sessions {
             root = root.child(self.sessions_panel(cx));

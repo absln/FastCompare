@@ -146,6 +146,60 @@ pub struct FileDiff {
     pub summary: String,
 }
 
+/// 分段视图的一行：真实的差异行，或一整段被折叠的相同行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionRow {
+    /// 指向 `FileDiff::lines` 的下标。
+    Line(usize),
+    /// 折叠掉的相同行：从 `start` 开始共 `len` 行。
+    Gap { start: usize, len: usize },
+}
+
+/// 把逐行差异折成分段：差异行前后各留 `context` 行，中间大段相同折叠成 `Gap`。
+/// `expanded` 里记着已展开的折叠段起点，那些段照原样展开。
+pub fn sections(lines: &[DiffLine], context: usize, expanded: &HashSet<usize>) -> Vec<SectionRow> {
+    let mut keep = vec![false; lines.len()];
+    let mut has_diff = false;
+    for (ix, line) in lines.iter().enumerate() {
+        if line.kind == LineKind::Same {
+            continue;
+        }
+        has_diff = true;
+        let from = ix.saturating_sub(context);
+        let to = (ix + context).min(lines.len().saturating_sub(1));
+        for slot in keep.iter_mut().take(to + 1).skip(from) {
+            *slot = true;
+        }
+    }
+    // 整篇相同就没有分段的必要，原样列出更直观。
+    if !has_diff {
+        return (0..lines.len()).map(SectionRow::Line).collect();
+    }
+
+    let mut out = Vec::new();
+    let mut ix = 0;
+    while ix < lines.len() {
+        if keep[ix] {
+            out.push(SectionRow::Line(ix));
+            ix += 1;
+            continue;
+        }
+        let start = ix;
+        while ix < lines.len() && !keep[ix] {
+            ix += 1;
+        }
+        let len = ix - start;
+        if expanded.contains(&start) {
+            for at in start..start + len {
+                out.push(SectionRow::Line(at));
+            }
+        } else {
+            out.push(SectionRow::Gap { start, len });
+        }
+    }
+    out
+}
+
 /// Line-by-line view of two files: unchanged lines line up, removed lines sit on
 /// the left number, added lines on the right one.
 pub fn build_diff(left: &Path, right: &Path) -> FileDiff {
@@ -417,6 +471,57 @@ mod tests {
         assert_eq!(diff.lines[1].right_no, Some(2));
         let _ = std::fs::remove_file(left);
         let _ = std::fs::remove_file(right);
+    }
+
+    fn line(kind: LineKind, text: &str) -> DiffLine {
+        DiffLine {
+            left_no: None,
+            right_no: None,
+            kind,
+            text: text.to_string(),
+            segments: None,
+        }
+    }
+
+    #[test]
+    fn long_same_runs_collapse_into_gaps() {
+        let mut lines: Vec<DiffLine> = (0..10).map(|ix| line(LineKind::Same, &format!("s{ix}"))).collect();
+        lines.push(line(LineKind::Removed, "old"));
+        lines.push(line(LineKind::Added, "new"));
+        lines.extend((0..10).map(|ix| line(LineKind::Same, &format!("t{ix}"))));
+
+        let rows = sections(&lines, 2, &HashSet::new());
+
+        let gaps: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                SectionRow::Gap { start, len } => Some((*start, *len)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gaps, vec![(0, 8), (14, 8)]);
+        // 差异行本身与前后各 2 行上下文都要留着。
+        assert!(rows.contains(&SectionRow::Line(10)));
+        assert!(rows.contains(&SectionRow::Line(8)));
+    }
+
+    #[test]
+    fn expanded_gap_shows_its_lines() {
+        let mut lines: Vec<DiffLine> = (0..6).map(|ix| line(LineKind::Same, &format!("s{ix}"))).collect();
+        lines.push(line(LineKind::Added, "new"));
+        let mut expanded = HashSet::new();
+        expanded.insert(0);
+        let rows = sections(&lines, 0, &expanded);
+        assert_eq!(rows.first(), Some(&SectionRow::Line(0)));
+        assert_eq!(rows.last(), Some(&SectionRow::Line(6)));
+    }
+
+    #[test]
+    fn identical_files_stay_flat() {
+        let lines: Vec<DiffLine> = (0..20).map(|ix| line(LineKind::Same, &format!("s{ix}"))).collect();
+        let rows = sections(&lines, 3, &HashSet::new());
+        assert_eq!(rows.len(), 20);
+        assert!(rows.iter().all(|row| matches!(row, SectionRow::Line(_))));
     }
 }
 
