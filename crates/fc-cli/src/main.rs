@@ -354,6 +354,17 @@ fn binary_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         );
     }
 
+    // 和文本侧对齐：--stats-only 也要给一行结论，不能什么都不打。
+    if cli.stats_only {
+        match summary.first_diff {
+            None => println!("identical, {} bytes", summary.left_size),
+            Some(offset) => println!(
+                "differ, first difference at byte offset {offset}, {} differing byte(s) across {} block(s)",
+                summary.diff_bytes, summary.diff_blocks
+            ),
+        }
+    }
+
     if !cli.stats_only {
         println!(
             "\n{}",

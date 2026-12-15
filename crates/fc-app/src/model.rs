@@ -22,6 +22,10 @@ pub const MAX_ROWS: usize = 60_000;
 pub const MAX_DIFF_LINES: usize = 40_000;
 /// 超过这个行数就只对齐前多少行，避免 LCS 表爆内存。
 pub const ALIGN_LIMIT: usize = 2_000;
+/// 单个文本文件超过这么大就算「大文件」：只读开头一段比，不整份铺进内存。
+pub const BIG_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// 大文件参与对比的开头字节数（够铺满 `ALIGN_LIMIT` 行）。
+const HEAD_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -39,16 +43,6 @@ impl Verdict {
             Status::Different => Verdict::Different,
             Status::LeftOnly => Verdict::LeftOnly,
             Status::RightOnly => Verdict::RightOnly,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Verdict::Same => "相同",
-            Verdict::Different => "不同",
-            Verdict::LeftOnly => "仅左侧",
-            Verdict::RightOnly => "仅右侧",
-            Verdict::Minor => "时间不同",
         }
     }
 }
@@ -69,9 +63,6 @@ pub struct TreeRow {
     pub open: bool,
     /// Direct children on either side, used as the "N 项" hint.
     pub children: usize,
-    /// Descendants, for a folder that is only on one side.
-    pub collapsed: usize,
-    pub kind_mismatch: bool,
 }
 
 /// Flatten the session into the rows a list can draw: a depth-first walk that
@@ -107,8 +98,6 @@ fn walk(session: &mut DirSession, expanded: &HashSet<String>, rel: &str, out: &m
             right_mtime: node.right_mtime,
             open,
             children: node.children,
-            collapsed: node.collapsed,
-            kind_mismatch: node.kind_mismatch,
         });
         if open && out.len() < MAX_ROWS {
             walk(session, expanded, &node.rel, out);
@@ -300,6 +289,30 @@ pub fn diff_from_lines(
     }
 }
 
+/// 大文件：只读开头 1 MB 参与对比，避免把 1 GB 级文本整份铺成行数组。
+pub fn diff_head(left: &Path, right: &Path) -> FileDiff {
+    let read_head = |path: &Path| -> Option<Vec<String>> {
+        use std::io::Read as _;
+        let file = std::fs::File::open(path).ok()?;
+        let mut buf = Vec::new();
+        file.take(HEAD_BYTES).read_to_end(&mut buf).ok()?;
+        let text = TextFile::from_bytes(path.to_path_buf(), buf).ok()?;
+        Some(
+            (0..text.line_count().min(ALIGN_LIMIT))
+                .map(|ix| text.line(ix).to_string())
+                .collect(),
+        )
+    };
+    let left_lines = read_head(left).unwrap_or_default();
+    let right_lines = read_head(right).unwrap_or_default();
+    let mut diff = diff_from_lines(left_lines, right_lines, false);
+    diff.summary = format!("{ALIGN_LIMIT} 行以内 · {}", diff.summary);
+    diff.lines.push(note(format!(
+        "文件较大，界面只对比开头 {ALIGN_LIMIT} 行；整份比较请用 fcmp 命令行或 --mapped"
+    )));
+    diff
+}
+
 /// 文件末尾的换行会多出一个空行，对齐时去掉，免得差异面板最后多一行空白。
 fn trim_tail(mut lines: Vec<String>) -> Vec<String> {
     while lines.len() > 1 && lines.last().is_some_and(|line| line.is_empty()) {
@@ -453,6 +466,29 @@ mod tests {
         assert_eq!(removed[0].text, "two");
         assert_eq!(added[0].text, "TWO");
         assert!(diff.summary.contains("新增 1"), "{}", diff.summary);
+
+        let _ = std::fs::remove_file(left);
+        let _ = std::fs::remove_file(right);
+    }
+
+    /// 大文件走「只比开头」：正常出差异，并明确说明只比了前几行。
+    #[test]
+    fn the_head_of_a_big_file_is_enough() {
+        let big = "line\n".repeat(4_000) + "tail\n";
+        let left = temp_file("big-l", &big);
+        let right = temp_file("big-r", &big.replace("tail", "TAIL"));
+
+        let diff = diff_head(&left, &right);
+
+        assert!(diff.summary.starts_with("2000 行以内"), "{}", diff.summary);
+        assert!(
+            diff.lines
+                .iter()
+                .any(|line| line.text.contains("只对比开头")),
+            "note missing"
+        );
+        // 差异在 4001 行上，开头这段里看不到它——这正是「只比前几行」的代价。
+        assert!(diff.lines.iter().all(|line| !line.text.contains("TAIL")));
 
         let _ = std::fs::remove_file(left);
         let _ = std::fs::remove_file(right);

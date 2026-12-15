@@ -127,18 +127,6 @@ impl Ops {
         !self.redo.is_empty()
     }
 
-    pub fn last_label(&self) -> Option<&str> {
-        self.steps.last().map(|step| step.label.as_str())
-    }
-
-    pub fn redo_label(&self) -> Option<&str> {
-        self.redo.last().map(|step| step.label.as_str())
-    }
-
-    pub fn depth(&self) -> usize {
-        self.steps.len()
-    }
-
     /// 行改动落盘时的备份目录（和复制 / 删除共用 `%TEMP%\fcmp-undo`）。
     pub fn backup_root(&self) -> PathBuf {
         self.backup_root.clone()
@@ -268,12 +256,11 @@ impl Ops {
         let Some(snapshot) = self.snapshot_file(base).ok() else {
             return;
         };
-        if let Some(step) = self.steps.last_mut() {
-            if let Action::Archive { new, to, .. } = &mut step.action {
-                if to.as_path() == base {
-                    *new = snapshot;
-                }
-            }
+        if let Some(step) = self.steps.last_mut()
+            && let Action::Archive { new, to, .. } = &mut step.action
+            && to.as_path() == base
+        {
+            *new = snapshot;
         }
         self.save();
     }

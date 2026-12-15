@@ -11,7 +11,7 @@ use fc_core::hexdiff::{self, HexRow, HexSummary};
 use fc_core::image_info::{self, ImageInfo};
 use fc_core::office::{self, SheetDiff};
 
-use crate::model::{FileDiff, build_diff, diff_from_lines};
+use crate::model::{BIG_FILE_BYTES, FileDiff, build_diff, diff_from_lines, diff_head};
 
 /// 十六进制视图一次取多少行（后面的靠「下一处差异」或翻页补）。
 pub const HEX_PAGE: usize = 512;
@@ -145,6 +145,19 @@ fn is_text(path: &Path) -> bool {
     }
 }
 
+/// 同上，但只嗅开头 1 MB：几 GB 的文件整份读一遍只为判类型太亏。
+fn head_is_text(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file.take(1024 * 1024).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    fc_core::TextFile::from_bytes(path.to_path_buf(), buf).is_ok()
+}
+
 fn image_side(path: &Path) -> ImageSide {
     let exists = path.is_file();
     ImageSide {
@@ -191,34 +204,8 @@ impl SideInput {
             }
         }
     }
-
-    pub fn is_local(&self) -> bool {
-        matches!(self, SideInput::Local(_))
-    }
 }
 
-/// 编辑过某些行之后重算：把内存里的改动套到读出来的行上，再逐行对齐。
-/// 读不到（缺失、二进制）就退回原样比较，避免编辑把视图弄丢。
-pub fn build_edited(left: &Path, right: &Path, overrides: &crate::edit::Overrides) -> FileView {
-    if overrides.is_empty() {
-        return build(left, right);
-    }
-    let (Some(left_lines), Some(right_lines)) =
-        (crate::edit::lines_of(left), crate::edit::lines_of(right))
-    else {
-        return build(left, right);
-    };
-    let left_lines = crate::edit::apply(left_lines, &overrides.left);
-    let right_lines = crate::edit::apply(right_lines, &overrides.right);
-    let truncated = left_lines.len() > crate::model::ALIGN_LIMIT
-        || right_lines.len() > crate::model::ALIGN_LIMIT;
-    FileView::Lines {
-        kind: "文本",
-        diff: diff_from_lines(left_lines, right_lines, truncated),
-    }
-}
-
-/// 同 `build_edited`，但两侧可以是归档成员：按字节取出来再套改动。
 pub fn build_edited_sides(
     left: SideInput,
     right: SideInput,
@@ -343,6 +330,23 @@ pub fn build(left: &Path, right: &Path) -> FileView {
         };
     }
 
+    // 上 GB 的文件：只看开头一段，先按开头判断是不是文本，别整份读进内存。
+    let big = |path: &Path, ok: bool| {
+        ok && std::fs::metadata(path)
+            .map(|meta| meta.len() > BIG_FILE_BYTES)
+            .unwrap_or(false)
+    };
+    if big(left, left_ok) || big(right, right_ok) {
+        let text = (!left_ok || head_is_text(left)) && (!right_ok || head_is_text(right));
+        if text {
+            return FileView::Lines {
+                kind: "文本（大文件）",
+                diff: diff_head(left, right),
+            };
+        }
+        return hex_view(HexSource::Files(left.to_path_buf(), right.to_path_buf()));
+    }
+
     // 两边都是文本（或一侧缺失）：逐行对齐。
     let both_text = (!left_ok || is_text(left)) && (!right_ok || is_text(right));
     if both_text {
@@ -366,16 +370,6 @@ fn hex_view(source: HexSource) -> FileView {
         rows,
         start: 0,
     }))
-}
-
-/// 十六进制视图翻页 / 跳转后重新取一段行（数据源可能是归档里的字节）。
-pub fn hex_page(hex: &HexData, start: usize) -> Vec<HexRow> {
-    hex.source.rows(start, HEX_PAGE)
-}
-
-/// 从 `from` 开始找下一处差异所在的十六进制行号。
-pub fn hex_next_diff(hex: &HexData, from: usize) -> Option<usize> {
-    hex.source.next_diff(from)
 }
 
 #[cfg(test)]

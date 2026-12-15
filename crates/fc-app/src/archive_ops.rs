@@ -7,7 +7,9 @@
 //! 相对路径一律用 `/`，和 `fc_core::dirdiff` 的 UI 路径保持一致。
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use fc_core::archive::{ArchiveFormat, ArchiveProgress};
 
@@ -95,10 +97,13 @@ pub struct TreeContent {
 }
 
 impl TreeContent {
+    /// 仅测试用：数一数读出来的成员。
+    #[cfg(test)]
     pub fn files(&self) -> usize {
         self.files.len()
     }
 
+    #[cfg(test)]
     pub fn dirs(&self) -> usize {
         self.dirs.len()
     }
@@ -301,7 +306,8 @@ pub fn rewrite(
         })
 }
 
-/// 归档写入前的整份备份：重写是不可逆的，先留一份原封不动的容器。
+/// 归档写入前的整份备份：重写是不可逆的，先留一份原封不动的容器（目前只有测试在用）。
+#[cfg(test)]
 pub fn snapshot(base: &Path, dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
     let name = base

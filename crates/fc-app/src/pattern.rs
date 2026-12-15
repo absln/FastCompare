@@ -115,9 +115,7 @@ fn match_from(pat: &[String], path: &[String], si: usize) -> Option<usize> {
             }
             return None;
         }
-        let Some(seg) = path.get(si) else {
-            return None;
-        };
+        let seg = path.get(si)?;
         if !segment_match(&pat[pi], seg) {
             return None;
         }

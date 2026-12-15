@@ -493,6 +493,8 @@ struct Fcmp {
     selected_side: Option<Side>,
     /// 选中文件的内容视图：文本 / 表格 / 图片 / 二进制，由 `fileview` 决定。
     file: Option<FileView>,
+    /// 当前标签是「两个文件直接比」，没有目录会话，两侧就是路径框里的那两个文件。
+    pair: bool,
     status: SharedString,
     busy: bool,
     /// 正在开着「选目录 / 选归档」对话框，防止连点开出好几个。
@@ -618,6 +620,7 @@ impl Fcmp {
             selected: None,
             selected_side: None,
             file: None,
+            pair: false,
             status: "填写左右路径后按回车或点「比较」".into(),
             busy: false,
             picking: false,
@@ -773,12 +776,11 @@ impl Fcmp {
         // `FCMP_DEBUG_MERGE_CHOICE=0:0`：把第 1 处冲突定为「用左」，截图用。
         if let Ok(spec) = std::env::var("FCMP_DEBUG_MERGE_CHOICE") {
             let parts: Vec<&str> = spec.split(':').collect();
-            if parts.len() == 2 {
-                if let (Ok(conflict), Ok(choice)) =
+            if parts.len() == 2
+                && let (Ok(conflict), Ok(choice)) =
                     (parts[0].parse::<usize>(), parts[1].parse::<u8>())
-                {
-                    app.merge_choice(conflict, choice, cx);
-                }
+            {
+                app.merge_choice(conflict, choice, cx);
             }
         }
         // 单实例：占住端口，之后再有 fcmp-gpui 起来就把路径递到这里。
@@ -1294,28 +1296,6 @@ impl Fcmp {
         cx.notify();
     }
 
-    /// 把当前列表里能看到的目录都展开一层（大目录不会一次性挖到底）。
-    fn expand_visible(&mut self, cx: &mut Context<Self>) {
-        let dirs: Vec<String> = self
-            .rows
-            .iter()
-            .filter(|row| row.is_dir)
-            .map(|row| row.rel.clone())
-            .collect();
-        if dirs.is_empty() {
-            self.status = "当前列表里没有可展开的目录".into();
-            cx.notify();
-            return;
-        }
-        let count = dirs.len();
-        for rel in dirs {
-            self.expanded.insert(rel);
-        }
-        self.rebuild_rows();
-        self.status = format!("展开 {count} 个目录").into();
-        cx.notify();
-    }
-
     /// 折叠所有已展开的目录。
     fn collapse_all(&mut self, cx: &mut Context<Self>) {
         let count = self.expanded.len();
@@ -1334,10 +1314,25 @@ impl Fcmp {
     /// Shallow scan first so rows appear immediately, then the full scan in the
     /// background. Both run off the UI thread.
     fn start_scan(&mut self, cx: &mut Context<Self>) {
+        // 开始比较就离开主页：从资源管理器拖一对路径进来时不该还停在主页上。
+        self.home = false;
         let left = PathBuf::from(self.left_path.trim());
         let right = PathBuf::from(self.right_path.trim());
         if self.left_path.trim().is_empty() || self.right_path.trim().is_empty() {
             self.status = "左右两边都要有路径".into();
+            cx.notify();
+            return;
+        }
+        // 两侧都是普通文件（不是 zip / rar / 7z 这类容器）时直接比内容，
+        // 不再走目录面板——资源管理器里「比较」两个文件就是这条路。
+        if both_plain_files(&left, &right) {
+            self.open_files(left, right, cx);
+            return;
+        }
+        self.pair = false;
+        if left.is_file() != right.is_file() {
+            self.status = "两侧要同为文件，或同为目录 / 归档".into();
+            self.busy = false;
             cx.notify();
             return;
         }
@@ -1700,6 +1695,55 @@ impl Fcmp {
         self.open_diff(index, cx);
     }
 
+    /// 两个文件直接比：不进目录面板，按扩展名分派到文本 / 表格 / 图片 / 十六进制视图。
+    fn open_files(&mut self, left: PathBuf, right: PathBuf, cx: &mut Context<Self>) {
+        self.token += 1;
+        let token = self.token;
+        self.pair = true;
+        self.busy = true;
+        self.session = None;
+        self.rows.clear();
+        self.expanded.clear();
+        self.editing = None;
+        self.overrides.clear();
+        self.line_edit = None;
+        self.view = View::File;
+        self.hex_start = 0;
+        self.line_focus = 0;
+        self.line_filter = LineFilter::All;
+        self.open_gaps.clear();
+        self.heat = None;
+        self.file = None;
+        self.selected = left
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string());
+        self.selected_side = Some(Side::Left);
+        self.status = "读取…".into();
+        self.persist();
+        cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            fileview::build_sides(
+                fileview::SideInput::Local(left),
+                fileview::SideInput::Local(right),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let view = task.await;
+            this.update(cx, |this, cx| {
+                if this.token != token {
+                    return;
+                }
+                this.busy = false;
+                this.status = view.summary().into();
+                this.file = Some(view);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 选中某个文件行，并在后台准备它的内容视图（文本 / 表格 / 图片 / 二进制）。
     fn open_diff(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(index).cloned() else {
@@ -1795,29 +1839,29 @@ impl Fcmp {
                     }
                 }
                 // `FCMP_DEBUG_IMG=overlay|heat`：直接切图片看法（截图用）。
-                if let Ok(mode) = std::env::var("FCMP_DEBUG_IMG") {
-                    if matches!(this.file, Some(FileView::Image { .. })) {
-                        let want = match mode.as_str() {
-                            "overlay" => Some(ImageMode::Overlay),
-                            "heat" => Some(ImageMode::Heat),
-                            "side" => Some(ImageMode::Side),
-                            _ => None,
-                        };
-                        if let Some(want) = want {
-                            set_image_mode(this, want, cx);
-                        }
+                if let Ok(mode) = std::env::var("FCMP_DEBUG_IMG")
+                    && matches!(this.file, Some(FileView::Image { .. }))
+                {
+                    let want = match mode.as_str() {
+                        "overlay" => Some(ImageMode::Overlay),
+                        "heat" => Some(ImageMode::Heat),
+                        "side" => Some(ImageMode::Side),
+                        _ => None,
+                    };
+                    if let Some(want) = want {
+                        set_image_mode(this, want, cx);
                     }
                 }
                 // `FCMP_DEBUG_LINE_MENU=1`：直接摆出文件行的右键菜单（截图用）。
-                if std::env::var("FCMP_DEBUG_LINE_MENU").is_ok() {
-                    if let Some(FileView::Lines { diff, .. }) = this.file.as_ref() {
-                        let first = diff
-                            .lines
-                            .iter()
-                            .position(|line| !matches!(line.kind, LineKind::Same | LineKind::Note));
-                        if let Some(ix) = first {
-                            this.open_line_menu(ix, Side::Left, 520.0, 360.0, cx);
-                        }
+                if std::env::var("FCMP_DEBUG_LINE_MENU").is_ok()
+                    && let Some(FileView::Lines { diff, .. }) = this.file.as_ref()
+                {
+                    let first = diff
+                        .lines
+                        .iter()
+                        .position(|line| !matches!(line.kind, LineKind::Same | LineKind::Note));
+                    if let Some(ix) = first {
+                        this.open_line_menu(ix, Side::Left, 520.0, 360.0, cx);
                     }
                 }
                 // `FCMP_DEBUG_ROW=ins:left:2` / `del:right:3`：读完后插一行或删一行（验收用，只跑一次）。
@@ -2073,6 +2117,15 @@ impl Fcmp {
     /// 当前选中文件在两侧的读法：归档里当成员读，目录里当磁盘文件读。
     fn side_inputs(&self, rel: &str) -> (Option<fileview::SideInput>, Option<fileview::SideInput>) {
         let Some(session) = self.session.as_ref() else {
+            // 「两个文件直接比」没有会话，两侧就是路径框里的那两个文件。
+            if self.pair {
+                let left = PathBuf::from(self.left_path.trim());
+                let right = PathBuf::from(self.right_path.trim());
+                return (
+                    Some(fileview::SideInput::Local(left)),
+                    Some(fileview::SideInput::Local(right)),
+                );
+            }
             return (None, None);
         };
         let one = |label: &str| -> fileview::SideInput {
@@ -2097,6 +2150,41 @@ impl Fcmp {
         if self.overrides.is_empty() {
             self.status = "没有要保存的修改".into();
             cx.notify();
+            return;
+        }
+        // 「两个文件直接比」：改动直接按行号写回这两个文件。
+        if self.pair {
+            let backup = std::env::temp_dir().join("fcmp-undo");
+            let mut saved = Vec::new();
+            let mut failed = Vec::new();
+            for (side, path) in [
+                (Side::Left, PathBuf::from(self.left_path.trim())),
+                (Side::Right, PathBuf::from(self.right_path.trim())),
+            ] {
+                let changes = self.overrides.of(side).clone();
+                if changes.is_empty() {
+                    continue;
+                }
+                let name = if side == Side::Left { "左" } else { "右" };
+                match edit::save(&path, &changes, &backup) {
+                    Ok(count) if count > 0 => saved.push(format!("{name} {count} 行")),
+                    Ok(_) => {}
+                    Err(err) => failed.push(format!("{name}：{err}")),
+                }
+            }
+            self.overrides.clear();
+            self.line_edit = None;
+            if !failed.is_empty() {
+                self.status = format!("保存失败：{}", failed.join("；")).into();
+                cx.notify();
+                return;
+            }
+            self.status = format!("已保存（{}）", saved.join("，")).into();
+            self.open_files(
+                PathBuf::from(self.left_path.trim()),
+                PathBuf::from(self.right_path.trim()),
+                cx,
+            );
             return;
         }
         let (Some(session), Some(rel)) = (self.session.as_ref(), self.selected.clone()) else {
@@ -2267,13 +2355,13 @@ impl Fcmp {
         let label = job.label();
         let stage = job.stage();
         // 先把容器整份备份进撤销栈；备份不了就不写。
-        if let Some(target) = target.as_ref() {
-            if let Err(err) = self.ops.note_archive_write(target, label.clone()) {
-                self.archive_queue.clear();
-                self.status = format!("无法备份归档，未写入：{err}").into();
-                cx.notify();
-                return;
-            }
+        if let Some(target) = target.as_ref()
+            && let Err(err) = self.ops.note_archive_write(target, label.clone())
+        {
+            self.archive_queue.clear();
+            self.status = format!("无法备份归档，未写入：{err}").into();
+            cx.notify();
+            return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(JobProgress {
@@ -2356,7 +2444,7 @@ impl Fcmp {
                 };
                 (slot.stage.clone(), slot.done, slot.total, slot.name.clone())
             };
-            let percent = if total > 0 { done * 100 / total } else { 0 };
+            let percent = (done * 100).checked_div(total).unwrap_or(0);
             self.status = if total > 0 {
                 format!("{stage}：{done}/{total}（{percent}%） {name}").into()
             } else if name.is_empty() {
@@ -3216,6 +3304,36 @@ impl Fcmp {
 
     /// 整份文件复制到对侧（文件工具栏的「整文件左右复制」）。
     fn copy_whole(&mut self, to_right: bool, cx: &mut Context<Self>) {
+        // 「两个文件直接比」：整份复制就是把这个文件写到另一个路径上。
+        if self.pair {
+            let left = PathBuf::from(self.left_path.trim());
+            let right = PathBuf::from(self.right_path.trim());
+            let (from, to) = if to_right {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let label = if to_right {
+                "复制到右侧"
+            } else {
+                "复制到左侧"
+            };
+            return match std::fs::copy(&from, &to) {
+                Ok(_) => {
+                    self.status = format!("{label}：{}", to.display()).into();
+                    self.overrides.clear();
+                    self.open_files(
+                        PathBuf::from(self.left_path.trim()),
+                        PathBuf::from(self.right_path.trim()),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    self.status = format!("复制失败：{err}").into();
+                    cx.notify();
+                }
+            };
+        }
         let Some(rel) = self.selected.clone() else {
             return;
         };
@@ -3286,6 +3404,12 @@ impl Fcmp {
 
     /// 重新读取当前文件（外部改动后手动刷新）。
     fn refresh_file(&mut self, cx: &mut Context<Self>) {
+        if self.pair {
+            let left = PathBuf::from(self.left_path.trim());
+            let right = PathBuf::from(self.right_path.trim());
+            self.open_files(left, right, cx);
+            return;
+        }
         if let Some(index) = self.cursor_index() {
             self.open_diff(index, cx);
         }
@@ -4395,6 +4519,7 @@ impl Fcmp {
     /// 归档成员读出整份、换掉这一段、整份写回容器。
     /// `clear` 为真时顺手清掉未保存的行改动（整段写回用），行级增删传 false 保留。
     /// 返回是否真的写了盘。
+    #[allow(clippy::too_many_arguments)]
     fn write_span(
         &mut self,
         target: Side,
@@ -4776,22 +4901,21 @@ impl Fcmp {
             "home" => edit.caret = 0,
             "end" => edit.caret = edit.text.chars().count(),
             _ => {
-                if let Some(text) = keystroke.key_char.clone() {
-                    if !text.is_empty()
-                        && !keystroke.modifiers.control
-                        && !keystroke.modifiers.platform
-                    {
-                        let mut chars: Vec<char> = edit.text.chars().collect();
-                        for ch in text.chars() {
-                            if ch.is_control() {
-                                continue;
-                            }
-                            let at = edit.caret.min(chars.len());
-                            chars.insert(at, ch);
-                            edit.caret = at + 1;
+                if let Some(text) = keystroke.key_char.clone()
+                    && !text.is_empty()
+                    && !keystroke.modifiers.control
+                    && !keystroke.modifiers.platform
+                {
+                    let mut chars: Vec<char> = edit.text.chars().collect();
+                    for ch in text.chars() {
+                        if ch.is_control() {
+                            continue;
                         }
-                        edit.text = chars.into_iter().collect();
+                        let at = edit.caret.min(chars.len());
+                        chars.insert(at, ch);
+                        edit.caret = at + 1;
                     }
+                    edit.text = chars.into_iter().collect();
                 }
             }
         }
@@ -4820,18 +4944,17 @@ impl Fcmp {
                     cx.notify();
                 }
                 _ => {
-                    if let Some(text) = keystroke.key_char.clone() {
-                        if !text.is_empty()
-                            && !keystroke.modifiers.control
-                            && !keystroke.modifiers.platform
-                        {
-                            if let Some(prompt) = self.prompt.as_mut() {
-                                for ch in text.chars().filter(|ch| !ch.is_control()) {
-                                    prompt.text.push(ch);
-                                }
+                    if let Some(text) = keystroke.key_char.clone()
+                        && !text.is_empty()
+                        && !keystroke.modifiers.control
+                        && !keystroke.modifiers.platform
+                    {
+                        if let Some(prompt) = self.prompt.as_mut() {
+                            for ch in text.chars().filter(|ch| !ch.is_control()) {
+                                prompt.text.push(ch);
                             }
-                            cx.notify();
                         }
+                        cx.notify();
                     }
                 }
             }
@@ -4893,10 +5016,11 @@ impl Fcmp {
         }
 
         // Ctrl+N / Ctrl+P：下一处 / 上一处差异（文件视图里才有效）。
-        if keystroke.modifiers.control && matches!(keystroke.key.as_str(), "n" | "p") {
-            if matches!(self.file, Some(FileView::Lines { .. })) {
-                return self.jump_line(keystroke.key == "n", cx);
-            }
+        if keystroke.modifiers.control
+            && matches!(keystroke.key.as_str(), "n" | "p")
+            && matches!(self.file, Some(FileView::Lines { .. }))
+        {
+            return self.jump_line(keystroke.key == "n", cx);
         }
 
         // 合并页的三个路径框：输入状态时按键都归它。
@@ -4922,14 +5046,13 @@ impl Fcmp {
                     return;
                 }
                 _ => {
-                    if let Some(text) = keystroke.key_char.clone() {
-                        if !text.is_empty()
-                            && !keystroke.modifiers.control
-                            && !keystroke.modifiers.platform
-                        {
-                            self.merge_path_mut(index).push_str(&text);
-                            cx.notify();
-                        }
+                    if let Some(text) = keystroke.key_char.clone()
+                        && !text.is_empty()
+                        && !keystroke.modifiers.control
+                        && !keystroke.modifiers.platform
+                    {
+                        self.merge_path_mut(index).push_str(&text);
+                        cx.notify();
                     }
                     return;
                 }
@@ -4980,14 +5103,13 @@ impl Fcmp {
                     return;
                 }
                 _ => {
-                    if let Some(text) = keystroke.key_char.clone() {
-                        if !text.is_empty()
-                            && !keystroke.modifiers.control
-                            && !keystroke.modifiers.platform
-                        {
-                            self.name_text.push_str(&text);
-                            cx.notify();
-                        }
+                    if let Some(text) = keystroke.key_char.clone()
+                        && !text.is_empty()
+                        && !keystroke.modifiers.control
+                        && !keystroke.modifiers.platform
+                    {
+                        self.name_text.push_str(&text);
+                        cx.notify();
                     }
                     return;
                 }
@@ -5014,14 +5136,13 @@ impl Fcmp {
                         return;
                     }
                     _ => {
-                        if let Some(text) = keystroke.key_char.clone() {
-                            if !text.is_empty()
-                                && !keystroke.modifiers.control
-                                && !keystroke.modifiers.platform
-                            {
-                                self.name_text.push_str(&text);
-                                cx.notify();
-                            }
+                        if let Some(text) = keystroke.key_char.clone()
+                            && !text.is_empty()
+                            && !keystroke.modifiers.control
+                            && !keystroke.modifiers.platform
+                        {
+                            self.name_text.push_str(&text);
+                            cx.notify();
                         }
                         return;
                     }
@@ -5047,15 +5168,14 @@ impl Fcmp {
                     cx.notify();
                 }
                 _ => {
-                    if let Some(text) = keystroke.key_char.clone() {
-                        if !text.is_empty()
-                            && !keystroke.modifiers.control
-                            && !keystroke.modifiers.platform
-                        {
-                            self.filter_text.push_str(&text);
-                            self.rebuild_rows();
-                            cx.notify();
-                        }
+                    if let Some(text) = keystroke.key_char.clone()
+                        && !text.is_empty()
+                        && !keystroke.modifiers.control
+                        && !keystroke.modifiers.platform
+                    {
+                        self.filter_text.push_str(&text);
+                        self.rebuild_rows();
+                        cx.notify();
                     }
                 }
             }
@@ -5605,7 +5725,7 @@ impl Fcmp {
                     .text_ellipsis()
                     .text_xs()
                     .text_color(rgb(DIM))
-                    .child(SharedString::from(self.status.clone())),
+                    .child(self.status.clone()),
             )
             .into_any_element()
     }
@@ -6055,14 +6175,16 @@ impl Fcmp {
 
         bar = bar.child(sep());
         // 整份复制：按选中的那半栏决定方向，只给一个按钮。
-        if self.selected.is_some() {
+        if self.selected.is_some() || self.pair {
             let row = self.selected_row();
-            let in_left = row
-                .as_ref()
-                .is_some_and(|row| row.verdict != Verdict::RightOnly);
-            let in_right = row
-                .as_ref()
-                .is_some_and(|row| row.verdict != Verdict::LeftOnly);
+            let in_left = self.pair
+                || row
+                    .as_ref()
+                    .is_some_and(|row| row.verdict != Verdict::RightOnly);
+            let in_right = self.pair
+                || row
+                    .as_ref()
+                    .is_some_and(|row| row.verdict != Verdict::LeftOnly);
             let toward_right = match self.selected_side {
                 Some(Side::Right) => false,
                 Some(Side::Left) => true,
@@ -8410,6 +8532,24 @@ fn hex_row(row: &fc_core::HexRow) -> AnyElement {
 /// `%TEMP%\fcmp-gpui-events.log`，平时不产生任何 IO。
 fn debug_enabled() -> bool {
     std::env::var_os("FCMP_DEBUG_EVENTS").is_some()
+}
+
+/// 归档 / 包类文件按目录树看待（zip 对 zip 比成员），不当普通文件比字节。
+fn is_container(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "zip" | "jar" | "war" | "apk" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz"
+    )
+}
+
+/// 两侧都是磁盘上的普通文件：直接走文件视图，不用建目录会话。
+fn both_plain_files(left: &Path, right: &Path) -> bool {
+    left.is_file() && right.is_file() && !is_container(left) && !is_container(right)
 }
 
 fn debug_event(line: &str) {

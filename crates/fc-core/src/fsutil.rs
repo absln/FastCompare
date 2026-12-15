@@ -50,6 +50,17 @@ pub fn for_display(path: &Path) -> String {
     }
 }
 
+/// 毫秒时间戳 → `2026-12-09 18:40`，目录视图的「修改时间」列用。
+pub fn fmt_mtime(ms: i64) -> String {
+    match chrono::DateTime::from_timestamp_millis(ms) {
+        Some(at) => at
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,15 +80,5 @@ mod tests {
         assert_eq!(prefixed.to_string_lossy(), format!(r"\\?\{deep}"));
         assert_eq!(for_fs(&prefixed), prefixed);
         assert_eq!(for_display(&prefixed), deep);
-    }
-}
-/// 毫秒时间戳 → `2026-12-09 18:40`，目录视图的「修改时间」列用。
-pub fn fmt_mtime(ms: i64) -> String {
-    match chrono::DateTime::from_timestamp_millis(ms) {
-        Some(at) => at
-            .with_timezone(&chrono::Local)
-            .format("%Y-%m-%d %H:%M")
-            .to_string(),
-        None => String::new(),
     }
 }

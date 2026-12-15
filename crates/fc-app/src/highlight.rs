@@ -437,14 +437,14 @@ fn generic(lang: Lang, line: &str) -> Vec<Tok> {
         }
 
         // 块注释：单行内的 /* … */；没闭合就吃到行尾。
-        if let Some((open, close)) = rules.block_comment {
-            if starts_with(&chars, i, open) {
-                let end = find_from(&chars, i + open.chars().count(), close).unwrap_or(n);
-                let end = (end + close.chars().count()).min(n);
-                push(&mut out, i, end, Tone::Comment);
-                i = end;
-                continue;
-            }
+        if let Some((open, close)) = rules.block_comment
+            && starts_with(&chars, i, open)
+        {
+            let end = find_from(&chars, i + open.chars().count(), close).unwrap_or(n);
+            let end = (end + close.chars().count()).min(n);
+            push(&mut out, i, end, Tone::Comment);
+            i = end;
+            continue;
         }
 
         // Rust 的生命周期 `'a` 不是字符字面量，别当成没闭合的字符串。
@@ -500,9 +500,10 @@ fn generic(lang: Lang, line: &str) -> Vec<Tok> {
                 Tone::Macro
             } else if word.chars().next().is_some_and(|c| c.is_uppercase()) {
                 Tone::Type
-            } else if lang == Lang::Css && next_significant(&chars, end) == Some(':') {
-                Tone::Attr
-            } else if lang == Lang::Toml && next_significant(&chars, end) == Some('=') {
+            } else if (lang == Lang::Css && next_significant(&chars, end) == Some(':'))
+                || (lang == Lang::Toml && next_significant(&chars, end) == Some('='))
+            {
+                // CSS 的 `name:` / TOML 的 `name =`：都是属性名。
                 Tone::Attr
             } else {
                 Tone::Plain
@@ -607,12 +608,12 @@ fn markdown(line: &str) -> Vec<Tok> {
             i = end;
             continue;
         }
-        if chars[i] == '[' {
-            if let Some(close) = find_char(&chars, i + 1, ']') {
-                push(&mut out, i, close + 1, Tone::Type);
-                i = close + 1;
-                continue;
-            }
+        if chars[i] == '['
+            && let Some(close) = find_char(&chars, i + 1, ']')
+        {
+            push(&mut out, i, close + 1, Tone::Type);
+            i = close + 1;
+            continue;
         }
         i += 1;
     }
@@ -672,11 +673,12 @@ fn push(out: &mut Vec<Tok>, start: usize, end: usize, tone: Tone) {
     if end <= start || tone == Tone::Plain {
         return;
     }
-    if let Some(last) = out.last_mut() {
-        if last.tone == tone && last.end == start {
-            last.end = end;
-            return;
-        }
+    if let Some(last) = out.last_mut()
+        && last.tone == tone
+        && last.end == start
+    {
+        last.end = end;
+        return;
     }
     out.push(Tok { start, end, tone });
 }
@@ -686,7 +688,7 @@ pub fn changed_mask(text: &str, segments: &[Segment]) -> Vec<bool> {
     let mut mask = Vec::with_capacity(text.chars().count());
     for segment in segments {
         let len = segment.text.chars().count();
-        mask.extend(std::iter::repeat(segment.changed).take(len));
+        mask.extend(std::iter::repeat_n(segment.changed, len));
     }
     let want = text.chars().count();
     mask.resize(want, false);
