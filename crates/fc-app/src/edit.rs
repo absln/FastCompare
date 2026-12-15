@@ -47,7 +47,11 @@ impl Overrides {
 /// 把一侧的文本行读出来（读不了就 `None`）。
 pub fn lines_of(path: &Path) -> Option<Vec<String>> {
     let file = TextFile::open(path).ok()?;
-    Some((0..file.line_count()).map(|ix| file.line(ix).to_string()).collect())
+    Some(
+        (0..file.line_count())
+            .map(|ix| file.line(ix).to_string())
+            .collect(),
+    )
 }
 
 /// 把修改应用到读出来的行上，返回合并后的行。
@@ -70,7 +74,11 @@ fn eol_of(bytes: &[u8]) -> &'static str {
 }
 
 /// 把 `changes` 写回 `path`，返回替换了多少行；写之前先把原文件备份到 `backup_dir`。
-pub fn save(path: &Path, changes: &BTreeMap<usize, String>, backup_dir: &Path) -> Result<usize, String> {
+pub fn save(
+    path: &Path,
+    changes: &BTreeMap<usize, String>,
+    backup_dir: &Path,
+) -> Result<usize, String> {
     if changes.is_empty() {
         return Ok(0);
     }
@@ -96,7 +104,10 @@ pub fn save(path: &Path, changes: &BTreeMap<usize, String>, backup_dir: &Path) -
 
 /// 内存版保存：不给路径，只把改动套进原始字节，返回整份新字节和改了几行。
 /// 归档里的成员没法直接写文件，只能整份换成员，用它。
-pub fn patched_bytes(bytes: &[u8], changes: &BTreeMap<usize, String>) -> Result<(Vec<u8>, usize), String> {
+pub fn patched_bytes(
+    bytes: &[u8],
+    changes: &BTreeMap<usize, String>,
+) -> Result<(Vec<u8>, usize), String> {
     if changes.is_empty() {
         return Ok((bytes.to_vec(), 0));
     }
@@ -181,7 +192,12 @@ pub fn splice(
 }
 
 /// 按原文件的换行风格与末尾换行写回整份行；先备份原文。
-fn write_lines(path: &Path, bytes: &[u8], lines: &[String], backup_dir: &Path) -> std::io::Result<()> {
+fn write_lines(
+    path: &Path,
+    bytes: &[u8],
+    lines: &[String],
+    backup_dir: &Path,
+) -> std::io::Result<()> {
     let out = join_bytes(bytes, lines);
 
     // 备份：只留第一次的原文，免得同一次会话里备份被自己的修改覆盖。
@@ -221,7 +237,10 @@ mod tests {
         let lines = vec!["a".to_string(), "b".to_string()];
         let mut changes = BTreeMap::new();
         changes.insert(2usize, "B".to_string());
-        assert_eq!(apply(lines, &changes), vec!["a".to_string(), "B".to_string()]);
+        assert_eq!(
+            apply(lines, &changes),
+            vec!["a".to_string(), "B".to_string()]
+        );
     }
 
     #[test]
@@ -268,7 +287,8 @@ mod tests {
     }
 
     #[test]
-    fn crlf_files_stay_crlf() {        let path = std::env::temp_dir().join(format!(
+    fn crlf_files_stay_crlf() {
+        let path = std::env::temp_dir().join(format!(
             "fcmp-edit-crlf-{}-{:?}.txt",
             std::process::id(),
             std::thread::current().id()

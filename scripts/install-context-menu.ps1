@@ -5,7 +5,7 @@
 #
 #   .\scripts\install-context-menu.ps1              # register
 #   .\scripts\install-context-menu.ps1 -Uninstall   # remove
-#   .\scripts\install-context-menu.ps1 -Exe C:\path\to\fcmp-gui.exe
+#   .\scripts\install-context-menu.ps1 -Exe C:\path\to\fcmp-gpui.exe
 #
 # File/folder/drive menus only carry two static verbs:
 #   「选为左侧（fcmp）」 plants the comparison anchor.
@@ -26,8 +26,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
-$packageExe = Join-Path $PSScriptRoot "fcmp-gui.exe"
-$buildExe = Join-Path $root "fc-gui\src-tauri\target\release\fcmp-gui.exe"
+$packageExe = Join-Path $PSScriptRoot "fcmp-gpui.exe"
+$buildExe = Join-Path $root "target\release\fcmp-gpui.exe"
 if (-not $Exe) {
     if (Test-Path -LiteralPath $packageExe) {
         $Exe = $packageExe
@@ -68,7 +68,7 @@ if ($Uninstall) {
 }
 
 if (-not (Test-Path -LiteralPath $Exe)) {
-    throw "找不到可执行文件：$Exe`n先构建：cargo build --release --features custom-protocol --manifest-path fc-gui\src-tauri\Cargo.toml"
+    throw "找不到可执行文件：$Exe`n先构建：cargo build --release -p fcmp-gpui（产物 target\release\fcmp-gpui.exe）"
 }
 $exe = (Resolve-Path -LiteralPath $Exe).Path
 

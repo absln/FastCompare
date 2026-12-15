@@ -107,8 +107,18 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let left = dir.path().join("l.png");
         let right = dir.path().join("r.png");
-        make(&left, &[(0, 0, 0), (255, 255, 255), (10, 10, 10), (0, 0, 0)], 2, 2);
-        make(&right, &[(0, 0, 0), (0, 0, 0), (10, 10, 10), (30, 40, 50)], 2, 2);
+        make(
+            &left,
+            &[(0, 0, 0), (255, 255, 255), (10, 10, 10), (0, 0, 0)],
+            2,
+            2,
+        );
+        make(
+            &right,
+            &[(0, 0, 0), (0, 0, 0), (10, 10, 10), (30, 40, 50)],
+            2,
+            2,
+        );
 
         match heatmap(&left, &right, dir.path()).expect("heatmap") {
             HeatResult::Ok(map) => {

@@ -184,9 +184,16 @@ fn git_folder_is_skipped_by_default() {
 fn a_cancelled_scan_stops_before_listing() {
     let (_guard, left, right) = pair();
     let cancel = Arc::new(AtomicBool::new(true));
-    let err = dircmp::open(&left, &right, DirOptions::plain(), DEFAULT_LIMIT, cancel, &mut |_| {})
-        .err()
-        .expect("cancelled scan must fail");
+    let err = dircmp::open(
+        &left,
+        &right,
+        DirOptions::plain(),
+        DEFAULT_LIMIT,
+        cancel,
+        &mut |_| {},
+    )
+    .err()
+    .expect("cancelled scan must fail");
     assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
 }
 
@@ -210,7 +217,8 @@ fn folders_with_a_different_child_are_different() {
 #[ignore]
 fn perf_scan_and_pages() {
     use std::time::Instant;
-    let root = std::env::var("FCMP_BIG_TREE").expect("set FCMP_BIG_TREE to a folder with left/ and right/");
+    let root = std::env::var("FCMP_BIG_TREE")
+        .expect("set FCMP_BIG_TREE to a folder with left/ and right/");
     let left = std::path::Path::new(&root).join("left");
     let right = std::path::Path::new(&root).join("right");
     let cancel = Arc::new(AtomicBool::new(false));
@@ -249,8 +257,18 @@ fn perf_scan_and_pages() {
         s.truncated
     );
     let page = s.children("", 0, 200).expect("root page");
-    println!("root page {} entries, total {}", page.entries.len(), page.total);
-    let first_dir = page.entries.iter().find(|e| e.is_dir).expect("a folder").name.clone();
+    println!(
+        "root page {} entries, total {}",
+        page.entries.len(),
+        page.total
+    );
+    let first_dir = page
+        .entries
+        .iter()
+        .find(|e| e.is_dir)
+        .expect("a folder")
+        .name
+        .clone();
     let sub_started = Instant::now();
     let sub = s.children(&first_dir, 0, 1000).expect("sub page");
     println!(

@@ -124,7 +124,11 @@ pub fn probe(path: &Path, opts: &DiffOptions) -> Result<Probe> {
     if detect::looks_binary(head) {
         return Ok(Probe::Binary);
     }
-    let bom = if head.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
+    let bom = if head.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
     if !utf8_prefix_is_clean(&head[bom.min(filled)..]) {
         // Legacy encoding: chardetng needs the whole file to guess.
         return Ok(Probe::Fallback);

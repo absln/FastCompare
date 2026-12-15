@@ -67,12 +67,7 @@ pub fn delete(base: &Path, rel: &str) -> std::io::Result<OpResult> {
 /// parent the user pointed at.
 fn checked_name(new_name: &str) -> std::io::Result<&str> {
     let name = new_name.trim();
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-    {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("非法名称：{new_name}"),

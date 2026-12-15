@@ -91,13 +91,13 @@ fn adjacent_edits_apply_separately() {
 
 #[test]
 fn conflict_count_matches_the_blocks() {
-    let result = run(
-        "a\nx\nc\ny\ne",
-        "a\nL1\nc\nL2\ne",
-        "a\nR1\nc\nR2\ne",
-    );
+    let result = run("a\nx\nc\ny\ne", "a\nL1\nc\nL2\ne", "a\nR1\nc\nR2\ne");
     assert_eq!(result.conflicts, 2);
-    let conflicts: Vec<_> = result.blocks.iter().filter(|b| b.kind == MergeKind::Conflict).collect();
+    let conflicts: Vec<_> = result
+        .blocks
+        .iter()
+        .filter(|b| b.kind == MergeKind::Conflict)
+        .collect();
     assert_eq!(conflicts.len(), 2);
     assert_eq!(conflicts[0].conflict, Some(0));
     assert_eq!(conflicts[1].conflict, Some(1));

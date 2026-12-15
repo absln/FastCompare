@@ -139,9 +139,7 @@ pub fn open_rar(path: &Path) -> std::io::Result<Box<dyn Source>> {
         .iter()
         .enumerate()
         .filter(|(_, entry)| entry.is_file())
-        .filter_map(|(index, entry)| {
-            entry.sanitized_path().ok().map(|rel| (index, rel))
-        })
+        .filter_map(|(index, entry)| entry.sanitized_path().ok().map(|rel| (index, rel)))
         .collect();
     // Explicit directory members have no bytes, so they would otherwise be
     // lost: an empty folder inside the archive has to exist on disk or it never
@@ -748,9 +746,7 @@ fn update_sevenz_entries(
         .archive()
         .files
         .iter()
-        .filter(|entry| {
-            !is_removed(entry.name(), remove) && !replacing(entry.name())
-        })
+        .filter(|entry| !is_removed(entry.name(), remove) && !replacing(entry.name()))
         .count()
         + writes.len();
     let mut done = 0usize;

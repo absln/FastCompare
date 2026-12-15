@@ -72,7 +72,10 @@ fn create_dir_makes_empty_folders_at_the_root_and_under_a_parent() {
     assert!(left.join("at-root").is_dir());
     assert_eq!(create_dir(&left, "pkg", "inside").unwrap(), "pkg/inside");
     assert!(left.join("pkg/inside").is_dir());
-    assert!(create_dir(&left, "", "at-root").is_err(), "existing name is refused");
+    assert!(
+        create_dir(&left, "", "at-root").is_err(),
+        "existing name is refused"
+    );
     assert!(
         create_dir(&left, "solo.txt", "bad").is_err(),
         "a file cannot be a parent"
@@ -83,7 +86,10 @@ fn create_dir_makes_empty_folders_at_the_root_and_under_a_parent() {
 #[test]
 fn rename_moves_a_file_and_refuses_an_existing_target() {
     let (_dir, left, _right) = setup();
-    assert_eq!(rename(&left, "solo.txt", "renamed.txt").unwrap(), "renamed.txt");
+    assert_eq!(
+        rename(&left, "solo.txt", "renamed.txt").unwrap(),
+        "renamed.txt"
+    );
     assert!(left.join("renamed.txt").exists());
     assert!(!left.join("solo.txt").exists());
     assert!(

@@ -116,7 +116,8 @@ pub fn merge_slices(base: &[&str], left: &[&str], right: &[&str]) -> MergeResult
     let left_edits = edits(base, left);
     let right_edits = edits(base, right);
 
-    let mut events: Vec<(usize, usize, Side, usize)> = Vec::with_capacity(left_edits.len() + right_edits.len());
+    let mut events: Vec<(usize, usize, Side, usize)> =
+        Vec::with_capacity(left_edits.len() + right_edits.len());
     for (index, edit) in left_edits.iter().enumerate() {
         events.push((edit.start, edit.end, Side::Left, index));
     }
@@ -170,7 +171,10 @@ pub fn merge_slices(base: &[&str], left: &[&str], right: &[&str]) -> MergeResult
         if start > cursor {
             blocks.push(MergeBlock {
                 kind: MergeKind::Clean,
-                base: base[cursor..start].iter().map(|line| (*line).to_string()).collect(),
+                base: base[cursor..start]
+                    .iter()
+                    .map(|line| (*line).to_string())
+                    .collect(),
                 left: Vec::new(),
                 right: Vec::new(),
                 conflict: None,
@@ -214,7 +218,10 @@ pub fn merge_slices(base: &[&str], left: &[&str], right: &[&str]) -> MergeResult
     if cursor < base.len() {
         blocks.push(MergeBlock {
             kind: MergeKind::Clean,
-            base: base[cursor..].iter().map(|line| (*line).to_string()).collect(),
+            base: base[cursor..]
+                .iter()
+                .map(|line| (*line).to_string())
+                .collect(),
             left: Vec::new(),
             right: Vec::new(),
             conflict: None,

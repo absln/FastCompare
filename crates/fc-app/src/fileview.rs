@@ -1,17 +1,17 @@
 //! 文件视图的分派：按文件类型挑一种比较方式，并把结果整理成界面能直接画的结构。
 //!
-//! Tauri 版把这件事放在前端做（文本 / Word / 表格 / 图片 / 十六进制各一套组件），
+//! 早期的 Tauri 版把这件事放在前端做（文本 / Word / 表格 / 图片 / 十六进制各一套组件，已随 r24 移除），
 //! 这里做同样的事，但决定权在 Rust 侧，界面只负责画。
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use fc_core::Error;
 use fc_core::hexdiff::{self, HexRow, HexSummary};
 use fc_core::image_info::{self, ImageInfo};
 use fc_core::office::{self, SheetDiff};
-use fc_core::Error;
 
-use crate::model::{build_diff, diff_from_lines, FileDiff};
+use crate::model::{FileDiff, build_diff, diff_from_lines};
 
 /// 十六进制视图一次取多少行（后面的靠「下一处差异」或翻页补）。
 pub const HEX_PAGE: usize = 512;
@@ -40,16 +40,18 @@ pub enum HexSource {
 impl HexSource {
     pub fn summary(&self) -> HexSummary {
         match self {
-            HexSource::Files(left, right) => hexdiff::summary(left, right).unwrap_or_else(|_| {
-                hexdiff::summary_bytes(&[], &[])
-            }),
+            HexSource::Files(left, right) => {
+                hexdiff::summary(left, right).unwrap_or_else(|_| hexdiff::summary_bytes(&[], &[]))
+            }
             HexSource::Bytes(left, right) => hexdiff::summary_bytes(left, right),
         }
     }
 
     pub fn rows(&self, start: usize, count: usize) -> Vec<HexRow> {
         match self {
-            HexSource::Files(left, right) => hexdiff::rows(left, right, start, count).unwrap_or_default(),
+            HexSource::Files(left, right) => {
+                hexdiff::rows(left, right, start, count).unwrap_or_default()
+            }
             HexSource::Bytes(left, right) => hexdiff::rows_bytes(left, right, start, count),
         }
     }
@@ -64,17 +66,11 @@ impl HexSource {
 
 pub enum FileView {
     /// 逐行对齐：纯文本、Word 正文都走这一条。
-    Lines {
-        kind: &'static str,
-        diff: FileDiff,
-    },
+    Lines { kind: &'static str, diff: FileDiff },
     /// 表格：单元格级差异。
     Sheet(SheetDiff),
     /// 图片：左右各自显示原图，附尺寸与体积。
-    Image {
-        left: ImageSide,
-        right: ImageSide,
-    },
+    Image { left: ImageSide, right: ImageSide },
     /// 二进制：十六进制并排。
     Hex(Box<HexData>),
     /// 只有一句说明（缺文件、读不了等）。
@@ -102,7 +98,11 @@ impl FileView {
                 sheet.left_only,
                 sheet.right_only,
                 sheet.same,
-                if sheet.truncated { "（已截断）" } else { "" }
+                if sheet.truncated {
+                    "（已截断）"
+                } else {
+                    ""
+                }
             ),
             FileView::Image { left, right } => {
                 let side = |label: &str, side: &ImageSide| match (&side.info, side.missing) {
@@ -119,7 +119,11 @@ impl FileView {
                 "左 {} 字节 / 右 {} 字节 · {} · 差异 {} 字节 / {} 行{}",
                 hex.summary.left_size,
                 hex.summary.right_size,
-                if hex.summary.identical { "完全相同" } else { "存在差异" },
+                if hex.summary.identical {
+                    "完全相同"
+                } else {
+                    "存在差异"
+                },
                 hex.summary.diff_bytes,
                 hex.summary.diff_rows,
                 match hex.summary.first_diff_offset {
@@ -145,7 +149,11 @@ fn image_side(path: &Path) -> ImageSide {
     let exists = path.is_file();
     ImageSide {
         path: path.to_path_buf(),
-        info: if exists { image_info::info(path).ok() } else { None },
+        info: if exists {
+            image_info::info(path).ok()
+        } else {
+            None
+        },
         missing: !exists,
     }
 }
@@ -163,7 +171,10 @@ impl SideInput {
         match self {
             SideInput::Local(path) => path.display().to_string(),
             SideInput::Member { archive, rel } => {
-                format!("{} :: {rel}", archive.file_name().unwrap_or_default().to_string_lossy())
+                format!(
+                    "{} :: {rel}",
+                    archive.file_name().unwrap_or_default().to_string_lossy()
+                )
             }
         }
     }
@@ -295,7 +306,8 @@ pub fn build(left: &Path, right: &Path) -> FileView {
     }
 
     // 图片：任意一侧是图片就走图片视图，另一侧缺失也能看出对比。
-    let looks_image = (left_ok && image_info::is_image(left)) || (right_ok && image_info::is_image(right));
+    let looks_image =
+        (left_ok && image_info::is_image(left)) || (right_ok && image_info::is_image(right));
     if looks_image {
         return FileView::Image {
             left: image_side(left),

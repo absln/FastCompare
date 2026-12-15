@@ -22,6 +22,9 @@ pub struct Session {
     /// 最近一次打开 / 保存的时间（Unix 秒）。
     #[serde(default)]
     pub updated: i64,
+    /// 置顶：星标过的会话排在列表最前面。
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl Session {
@@ -84,14 +87,35 @@ pub struct Saved {
 }
 
 impl Saved {
-    /// 把一条会话写进去：同 id 覆盖，否则插到最前；列表按更新时间倒序。
+    /// 把一条会话写进去：同 id 覆盖，否则插到最前；置顶的一律排在前面。
     pub fn upsert_session(&mut self, session: Session) {
         if let Some(existing) = self.sessions.iter_mut().find(|item| item.id == session.id) {
             *existing = session;
         } else {
             self.sessions.insert(0, session);
         }
-        self.sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
+        self.sort_sessions();
+    }
+
+    /// 列表顺序：置顶优先，其次按更新时间倒序。
+    pub fn sort_sessions(&mut self) {
+        self.sessions
+            .sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.updated.cmp(&a.updated)));
+    }
+
+    /// 星标 / 取消星标一条会话。
+    pub fn toggle_pin(&mut self, id: &str) {
+        if let Some(item) = self.sessions.iter_mut().find(|item| item.id == id) {
+            item.pinned = !item.pinned;
+        }
+        self.sort_sessions();
+    }
+
+    /// 给一条会话改名字（空名字表示回到「按路径自动取名」）。
+    pub fn rename_session(&mut self, id: &str, name: &str) {
+        if let Some(item) = self.sessions.iter_mut().find(|item| item.id == id) {
+            item.name = name.trim().to_string();
+        }
     }
 
     pub fn remove_session(&mut self, id: &str) {
@@ -162,6 +186,7 @@ mod tests {
             left: left.to_string(),
             right: right.to_string(),
             updated,
+            pinned: false,
         }
     }
 
@@ -193,7 +218,8 @@ mod tests {
 
     #[test]
     fn old_file_without_sessions_still_loads() {
-        let back: Saved = serde_json::from_str(r#"{"left":"a","right":"b","selected":"c"}"#).unwrap();
+        let back: Saved =
+            serde_json::from_str(r#"{"left":"a","right":"b","selected":"c"}"#).unwrap();
         assert_eq!(back.left, "a");
         assert!(back.sessions.is_empty());
         assert!(back.tabs.is_empty(), "旧文件没有标签页记录");
@@ -222,6 +248,24 @@ mod tests {
         assert!(saved.find_pair("a", "b").is_some());
         saved.remove_session("s1");
         assert!(saved.find_pair("a", "b").is_none());
+    }
+
+    #[test]
+    fn pin_and_rename() {
+        let mut saved = Saved::default();
+        saved.upsert_session(session("s1", "a", "b", 10));
+        saved.upsert_session(session("s2", "c", "d", 20));
+        saved.toggle_pin("s1");
+        assert_eq!(saved.sessions[0].id, "s1", "置顶的排最前");
+
+        saved.rename_session("s1", "  发布对比  ");
+        assert_eq!(saved.sessions[0].name, "发布对比", "名字去掉首尾空格");
+
+        saved.rename_session("s1", "");
+        assert_eq!(saved.sessions[0].title(), "a ↔ b", "留空回到按路径取名");
+
+        saved.toggle_pin("s1");
+        assert_eq!(saved.sessions[0].id, "s2", "取消置顶后回到按时间排");
     }
 
     #[test]

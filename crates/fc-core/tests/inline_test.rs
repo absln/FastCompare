@@ -22,7 +22,11 @@ fn empty_lines_produce_no_segments() {
 #[test]
 fn digit_change_is_isolated() {
     let (l, r) = inline_segments("value = 1;", "value = 2;");
-    let changed_left: Vec<&str> = l.iter().filter(|s| s.changed).map(|s| s.text.as_str()).collect();
+    let changed_left: Vec<&str> = l
+        .iter()
+        .filter(|s| s.changed)
+        .map(|s| s.text.as_str())
+        .collect();
     assert_eq!(changed_left, vec!["1"]);
     assert_eq!(joined(&l), "value = 1;");
     assert_eq!(joined(&r), "value = 2;");
@@ -38,7 +42,11 @@ fn identifier_change_widens_to_the_whole_word() {
     // painted as a single token rather than just the trailing letter.
     assert_eq!(joined(&l), "user_id");
     assert!(!l.iter().any(|s| s.changed));
-    let changed: Vec<&str> = r.iter().filter(|s| s.changed).map(|s| s.text.as_str()).collect();
+    let changed: Vec<&str> = r
+        .iter()
+        .filter(|s| s.changed)
+        .map(|s| s.text.as_str())
+        .collect();
     assert_eq!(changed, vec!["user_idx"]);
 }
 
@@ -47,7 +55,11 @@ fn deletion_leaves_right_side_unmarked() {
     let (l, r) = inline_segments("abcdef", "abdef");
     assert_eq!(joined(&l), "abcdef");
     // Widening pulls the whole token in, not just the dropped "c".
-    let changed: Vec<&str> = l.iter().filter(|s| s.changed).map(|s| s.text.as_str()).collect();
+    let changed: Vec<&str> = l
+        .iter()
+        .filter(|s| s.changed)
+        .map(|s| s.text.as_str())
+        .collect();
     assert_eq!(changed, vec!["abcdef"]);
     assert_eq!(joined(&r), "abdef");
     assert!(!r.iter().any(|s| s.changed));
@@ -57,7 +69,11 @@ fn deletion_leaves_right_side_unmarked() {
 fn insertion_leaves_left_side_unmarked() {
     let (l, r) = inline_segments("abdef", "abcdef");
     assert!(!l.iter().any(|s| s.changed));
-    let changed: Vec<&str> = r.iter().filter(|s| s.changed).map(|s| s.text.as_str()).collect();
+    let changed: Vec<&str> = r
+        .iter()
+        .filter(|s| s.changed)
+        .map(|s| s.text.as_str())
+        .collect();
     assert_eq!(changed, vec!["abcdef"]);
 }
 
@@ -68,7 +84,11 @@ fn cjk_hunk_marks_only_the_new_char() {
     let (l, r) = inline_segments("今天下雨", "今天下雨了");
     assert_eq!(joined(&l), "今天下雨");
     assert!(!l.iter().any(|s| s.changed));
-    let changed: Vec<&str> = r.iter().filter(|s| s.changed).map(|s| s.text.as_str()).collect();
+    let changed: Vec<&str> = r
+        .iter()
+        .filter(|s| s.changed)
+        .map(|s| s.text.as_str())
+        .collect();
     assert_eq!(changed, vec!["了"]);
 }
 

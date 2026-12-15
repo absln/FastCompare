@@ -168,7 +168,10 @@ fn walk_local(root: &Path, out: &mut Vec<ManifestEntry>) -> std::io::Result<()> 
         let file_type = entry.file_type()?;
         let metadata = entry.metadata().ok();
         let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
-        let mtime = metadata.as_ref().and_then(|m| m.modified().ok()).and_then(to_millis);
+        let mtime = metadata
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(to_millis);
         if file_type.is_dir() {
             out.push(ManifestEntry {
                 rel: child_rel.clone(),
@@ -230,10 +233,7 @@ pub fn open_source(path: &Path) -> std::io::Result<Box<dyn Source>> {
         )),
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!(
-                "{} 既不是目录，也不是可识别的归档",
-                path.display()
-            ),
+            format!("{} 既不是目录，也不是可识别的归档", path.display()),
         )),
     }
 }
@@ -378,8 +378,8 @@ impl<'a> Builder<'a> {
                     }
                 }
                 (Some((false, l_size, l_time)), Some((false, r_size, r_time))) => {
-                    let same = l_size == r_size
-                        && (!self.opts.content_check || self.same_content(&rel));
+                    let same =
+                        l_size == r_size && (!self.opts.content_check || self.same_content(&rel));
                     let minor = same
                         && matches!((l_time, r_time), (Some(a), Some(b)) if (a - b).abs() > MINOR_TOLERANCE_MS);
                     if minor {
@@ -390,7 +390,11 @@ impl<'a> Builder<'a> {
                         name,
                         depth: depth + 1,
                         is_dir: false,
-                        status: if same { Status::Same } else { Status::Different },
+                        status: if same {
+                            Status::Same
+                        } else {
+                            Status::Different
+                        },
                         left_size: Some(l_size),
                         right_size: Some(r_size),
                         left_mtime: l_time,

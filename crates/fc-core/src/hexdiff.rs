@@ -80,7 +80,11 @@ pub fn summary_bytes(left: &[u8], right: &[u8]) -> HexSummary {
         let row_end = (i + ROW_BYTES).min(span);
         let mut dirty = false;
         for j in i..row_end {
-            let differs = if j < common { left[j] != right[j] } else { true };
+            let differs = if j < common {
+                left[j] != right[j]
+            } else {
+                true
+            };
             if differs {
                 diff_bytes += 1;
                 dirty = true;
@@ -121,8 +125,12 @@ pub fn rows_bytes(left: &[u8], right: &[u8], start: usize, count: usize) -> Vec<
     for index in start..end {
         let offset = index as u64 * ROW_BYTES as u64;
         let at = offset as usize;
-        let l = left.get(at..(at + ROW_BYTES).min(left.len())).unwrap_or(&[]);
-        let r = right.get(at..(at + ROW_BYTES).min(right.len())).unwrap_or(&[]);
+        let l = left
+            .get(at..(at + ROW_BYTES).min(left.len()))
+            .unwrap_or(&[]);
+        let r = right
+            .get(at..(at + ROW_BYTES).min(right.len()))
+            .unwrap_or(&[]);
         let width = l.len().max(r.len());
 
         let mut left_cells = Vec::with_capacity(width);
@@ -158,8 +166,12 @@ pub fn jump_bytes(left: &[u8], right: &[u8], from: usize, forward: bool) -> Opti
     }
     let dirty = |row: usize| -> bool {
         let at = row * ROW_BYTES;
-        let l = left.get(at..(at + ROW_BYTES).min(left.len())).unwrap_or(&[]);
-        let r = right.get(at..(at + ROW_BYTES).min(right.len())).unwrap_or(&[]);
+        let l = left
+            .get(at..(at + ROW_BYTES).min(left.len()))
+            .unwrap_or(&[]);
+        let r = right
+            .get(at..(at + ROW_BYTES).min(right.len()))
+            .unwrap_or(&[]);
         let width = l.len().max(r.len());
         (0..width).any(|i| l.get(i) != r.get(i))
     };
@@ -246,9 +258,7 @@ pub fn rows(left: &Path, right: &Path, start: usize, count: usize) -> io::Result
     let total = total_rows(left_size, right_size);
 
     let start = start.min(total);
-    let end = start
-        .saturating_add(count.min(MAX_WINDOW))
-        .min(total);
+    let end = start.saturating_add(count.min(MAX_WINDOW)).min(total);
 
     let mut a = File::open(left)?;
     let mut b = File::open(right)?;
@@ -311,7 +321,12 @@ pub fn jump(left: &Path, right: &Path, from: usize, forward: bool) -> io::Result
     }
 }
 
-fn scan_forward(left: &Path, right: &Path, start_row: usize, total: usize) -> io::Result<Option<usize>> {
+fn scan_forward(
+    left: &Path,
+    right: &Path,
+    start_row: usize,
+    total: usize,
+) -> io::Result<Option<usize>> {
     let mut a = BufReader::with_capacity(SCAN_CHUNK, File::open(left)?);
     let mut b = BufReader::with_capacity(SCAN_CHUNK, File::open(right)?);
     let start_off = start_row as u64 * ROW_BYTES as u64;
@@ -549,7 +564,11 @@ mod tests {
         right[40] = 1;
         left[10] = 2;
         // 有差异的行是 0、1、2，第 3 行干净。
-        assert_eq!(jump_bytes(&left, &right, 0, true), Some(1), "从第 0 行往下是第 1 行");
+        assert_eq!(
+            jump_bytes(&left, &right, 0, true),
+            Some(1),
+            "从第 0 行往下是第 1 行"
+        );
         assert_eq!(jump_bytes(&left, &right, 0, false), None);
         assert_eq!(jump_bytes(&left, &right, 3, true), None);
         // 一路往下的行号序列。
@@ -562,4 +581,3 @@ mod tests {
         assert_eq!(rows, vec![1, 2]);
     }
 }
-

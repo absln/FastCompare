@@ -33,7 +33,8 @@ pub fn file_label(base: &Path) -> String {
         .unwrap_or_else(|| base.display().to_string())
 }
 
-pub fn safe_rel(rel: &str) -> Result<(), String> {    if rel.is_empty()
+pub fn safe_rel(rel: &str) -> Result<(), String> {
+    if rel.is_empty()
         || rel.starts_with('/')
         || rel.starts_with('\\')
         || rel
@@ -170,9 +171,9 @@ pub fn tree_is_dir(base: &Path, rel: &str) -> Result<bool, String> {
     let mut source = fc_core::dirdiff::open_source(base).map_err(|err| err.to_string())?;
     let manifest = source.scan().map_err(|err| err.to_string())?;
     let prefix = format!("{}/", rel.trim_end_matches('/'));
-    Ok(manifest.iter().any(|entry| {
-        (entry.is_dir && entry.rel == rel) || entry.rel.starts_with(&prefix)
-    }))
+    Ok(manifest
+        .iter()
+        .any(|entry| (entry.is_dir && entry.rel == rel) || entry.rel.starts_with(&prefix)))
 }
 
 /// 读真实目录里的一棵子树（目录 → 归档的复制 / 移动要先读出来）。
@@ -202,12 +203,15 @@ pub fn read_dir_tree(root: &Path, rel: &str) -> Result<TreeContent, String> {
         if content.dirs.len() > 4000 {
             return Err("目录太大（超过 4000 个子目录），先打包成归档再比".to_string());
         }
-        let entries = std::fs::read_dir(&path).map_err(|err| format!("{}：{err}", path.display()))?;
+        let entries =
+            std::fs::read_dir(&path).map_err(|err| format!("{}：{err}", path.display()))?;
         for entry in entries {
             let entry = entry.map_err(|err| format!("{}：{err}", path.display()))?;
             let name = entry.file_name().to_string_lossy().to_string();
             let child = entry.path();
-            let file_type = entry.file_type().map_err(|err| format!("{}：{err}", child.display()))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|err| format!("{}：{err}", child.display()))?;
             let child_rel = format!("{rel_path}/{name}");
             if file_type.is_dir() {
                 stack.push((child_rel, child, true));
@@ -446,6 +450,9 @@ mod tests {
         let dir = sandbox("snap");
         let zip = sample_zip(&dir);
         let backup = snapshot(&zip, &dir.join("undo")).unwrap();
-        assert_eq!(std::fs::read(&backup).unwrap(), std::fs::read(&zip).unwrap());
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            std::fs::read(&zip).unwrap()
+        );
     }
 }

@@ -106,7 +106,10 @@ fn jump_scans_forward_and_backward_across_chunks() {
     assert_eq!(hexdiff::jump(&left, &right, 9000, true).unwrap(), None);
     assert_eq!(hexdiff::jump(&left, &right, 9001, true).unwrap(), None);
 
-    assert_eq!(hexdiff::jump(&left, &right, 9001, false).unwrap(), Some(9000));
+    assert_eq!(
+        hexdiff::jump(&left, &right, 9001, false).unwrap(),
+        Some(9000)
+    );
     assert_eq!(hexdiff::jump(&left, &right, 9000, false).unwrap(), Some(10));
     assert_eq!(hexdiff::jump(&left, &right, 10, false).unwrap(), None);
     assert_eq!(hexdiff::jump(&left, &right, 0, false).unwrap(), None);
@@ -120,8 +123,14 @@ fn jump_finds_a_difference_on_each_side_of_a_chunk_boundary() {
     b[4096 * ROW_BYTES] = 9; // exactly the 64 KiB boundary
     let (left, right) = pair(&a, &b);
 
-    assert_eq!(hexdiff::jump(&left, &right, 4095, true).unwrap(), Some(4096));
-    assert_eq!(hexdiff::jump(&left, &right, 4097, false).unwrap(), Some(4096));
+    assert_eq!(
+        hexdiff::jump(&left, &right, 4095, true).unwrap(),
+        Some(4096)
+    );
+    assert_eq!(
+        hexdiff::jump(&left, &right, 4097, false).unwrap(),
+        Some(4096)
+    );
 }
 
 #[test]

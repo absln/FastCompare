@@ -76,7 +76,11 @@ pub fn install() -> Result<(), String> {
         let pick = format!(r"HKCU\{parent}\fcmp");
         let with = format!(r"HKCU\{parent}\fcmp.with");
         let ok = add(&pick, None, PICK_LEGEND)
-            && add(&format!(r"{pick}\command"), None, &format!("\"{exe}\" --left \"%1\""))
+            && add(
+                &format!(r"{pick}\command"),
+                None,
+                &format!("\"{exe}\" --left \"%1\""),
+            )
             && add(&with, None, WITH_LEGEND)
             && add(
                 &format!(r"{with}\command"),

@@ -1,13 +1,13 @@
 //! 单实例 + 路径队列。
 //!
 //! 第二个 `fcmp-gpui` 起来时，如果已经有一个窗口在跑，就把命令行里的路径通过本机
-//! 端口交给它，自己直接退出——和 Tauri 版一样，资源管理器里连点多下只留一个窗口。
+//! 端口交给它，自己直接退出——资源管理器里连点多下只留一个窗口。
 //! 端口写在 `%TEMP%\fcmp-gpui.port`，谁先起来谁占。
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 /// 端口号存在这里，后起的实例读它。
@@ -115,7 +115,10 @@ mod tests {
     #[test]
     fn bare_paths_stay_bare() {
         let raw: Vec<String> = [r"C:\a", r"C:\b"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(launch_lines(&raw), vec!["C:\\a".to_string(), "C:\\b".to_string()]);
+        assert_eq!(
+            launch_lines(&raw),
+            vec!["C:\\a".to_string(), "C:\\b".to_string()]
+        );
     }
 
     #[test]

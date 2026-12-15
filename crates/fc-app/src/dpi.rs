@@ -26,5 +26,3 @@ unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(value: isize) -> i32;
     fn SetProcessDPIAware() -> i32;
 }
-
-

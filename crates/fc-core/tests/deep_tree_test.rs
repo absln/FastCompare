@@ -56,7 +56,9 @@ fn deep_tree_is_capped_not_fatal() {
     )
     .expect("deep tree scans without overflow");
 
-    let page = session.children("", 0, 200).expect("root listing is readable");
+    let page = session
+        .children("", 0, 200)
+        .expect("root listing is readable");
     assert_eq!(page.entries.len(), 1, "the chain has a single root folder");
 
     let mut rel = String::new();
@@ -92,7 +94,10 @@ fn deep_tree_survives_the_cli_report_path() {
 
     let reported = report.entries.len();
     assert!(reported > 0, "entries are reported up to the cap");
-    assert!(reported <= MAX_DEPTH + 4, "depth is capped, got {reported} rows");
+    assert!(
+        reported <= MAX_DEPTH + 4,
+        "depth is capped, got {reported} rows"
+    );
 
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&shallow);

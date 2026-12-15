@@ -70,11 +70,7 @@ fn matches_the_mapped_path_with_whitespace_options() {
         "left.txt",
         b"alpha\n  beta  \ngamma\t\n\ndelta\n",
     );
-    let right = write(
-        dir.path(),
-        "right.txt",
-        b"alpha\nbeta\t\n gamma\n\ndelta\n",
-    );
+    let right = write(dir.path(), "right.txt", b"alpha\nbeta\t\n gamma\n\ndelta\n");
 
     for ws in [WsPolicy::None, WsPolicy::Trailing, WsPolicy::All] {
         let opts = DiffOptions {

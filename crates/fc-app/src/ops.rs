@@ -5,7 +5,7 @@
 //! 路径、删除先把条目备份到临时目录再动手，删除和复制都靠反向动作实现重做。
 //!
 //! 账本落在 `%APPDATA%\fcmp\ops-journal.json`，重启以后还能撤销上一轮的改动——这点
-//! 和 Tauri 版的 `undo.rs` 对齐。
+//! 语义与早期的 `undo.rs` 一致。
 
 use std::path::{Path, PathBuf};
 
@@ -17,16 +17,42 @@ const LIMIT: usize = 200;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum Action {
     /// 复制：撤销是删掉副本，重做是从源再复制一次。
-    Copy { from: PathBuf, to: PathBuf, rel: String },
+    Copy {
+        from: PathBuf,
+        to: PathBuf,
+        rel: String,
+    },
     /// 移动：撤销是移回去。
-    Move { from: PathBuf, to: PathBuf, rel: String },
-    MkDir { base: PathBuf, rel: String },
-    RmDir { base: PathBuf, rel: String },
-    Rename { base: PathBuf, from: String, to: String },
+    Move {
+        from: PathBuf,
+        to: PathBuf,
+        rel: String,
+    },
+    MkDir {
+        base: PathBuf,
+        rel: String,
+    },
+    RmDir {
+        base: PathBuf,
+        rel: String,
+    },
+    Rename {
+        base: PathBuf,
+        from: String,
+        to: String,
+    },
     /// 物理删除；`backup` 里的副本留着，重做后还能再撤销。
-    Delete { backup: PathBuf, base: PathBuf, rel: String },
+    Delete {
+        backup: PathBuf,
+        base: PathBuf,
+        rel: String,
+    },
     /// 从备份搬回来；反向就是再删一次，备份不清。
-    Restore { backup: PathBuf, base: PathBuf, rel: String },
+    Restore {
+        backup: PathBuf,
+        base: PathBuf,
+        rel: String,
+    },
     /// 整份覆盖一个文件：归档重写用它——容器没法按行回退，只能整份换回旧容器。
     /// `old` / `new` 是重写前后的两份快照，撤销用 `old`，重做用 `new`。
     Archive {
@@ -119,7 +145,13 @@ impl Ops {
     }
 
     /// 复制：from 侧目录 + rel → to 侧目录 + rel。
-    pub fn copy(&mut self, from: &Path, to: &Path, rel: &str, verb: &str) -> Result<String, String> {
+    pub fn copy(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        rel: &str,
+        verb: &str,
+    ) -> Result<String, String> {
         let result = fc_core::ops::copy(from, to, rel).map_err(|err| err.to_string())?;
         let target = PathBuf::from(to).join(rel);
         self.record(Step {
@@ -214,7 +246,11 @@ impl Ops {
     /// 归档写入前的整份备份：容器重写没法按行回退，只能留一份原封不动的旧容器。
     /// 写成功调用 [`Ops::complete_archive_write`] 补上「写完的样子」当重做点；
     /// 写失败 / 取消调用 [`Ops::forget_last`] 丢掉这一步。
-    pub fn note_archive_write(&mut self, base: &Path, label: impl Into<String>) -> Result<(), String> {
+    pub fn note_archive_write(
+        &mut self,
+        base: &Path,
+        label: impl Into<String>,
+    ) -> Result<(), String> {
         let old = self.snapshot_file(base)?;
         self.record(Step {
             label: label.into(),
@@ -313,7 +349,9 @@ impl Ops {
                 "这一笔的旧容器备份不在了".to_string()
             });
         }
-        std::fs::copy(source, to).map(|_| ()).map_err(|err| format!("{}：{err}", to.display()))
+        std::fs::copy(source, to)
+            .map(|_| ())
+            .map_err(|err| format!("{}：{err}", to.display()))
     }
 
     /// 执行一个动作；撤销与重做都从这里走。
@@ -684,7 +722,8 @@ mod tests {
         std::fs::write(&archive, b"v1-old-container").unwrap();
 
         let mut ops = Ops::new();
-        ops.note_archive_write(&archive, "保存到 bundle.zip").expect("note");
+        ops.note_archive_write(&archive, "保存到 bundle.zip")
+            .expect("note");
         // 模拟容器重写完成。
         std::fs::write(&archive, b"v2-new-container").unwrap();
         ops.complete_archive_write(&archive);
@@ -704,7 +743,8 @@ mod tests {
         std::fs::write(&archive, b"v1").unwrap();
 
         let mut ops = Ops::new();
-        ops.note_archive_write(&archive, "保存到 bundle.zip").expect("note");
+        ops.note_archive_write(&archive, "保存到 bundle.zip")
+            .expect("note");
         assert!(ops.can_undo());
         ops.forget_last();
         assert!(!ops.can_undo());

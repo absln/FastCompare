@@ -1,6 +1,6 @@
 # fcmp
 
-跨平台文件对比工具，开源 + 自用。Rust 引擎负责解析与差分，界面有两套：Tauri 2 + Vue 3（功能完整）和原生的 GPUI 版（`crates/fc-app`，见 [docs/GPUI-界面.md](docs/GPUI-界面.md)）。
+跨平台文件对比工具，开源 + 自用。Rust 引擎负责解析与差分，界面是原生的 GPUI 版（`crates/fc-app`，见 [docs/GPUI-界面.md](docs/GPUI-界面.md)）。早期那套 Tauri 2 + Vue 3 界面已在 r24 移除（完整源码留在 git 标签 `tauri-final`），现在只剩一套界面。
 
 > 本项目全部功能自研，不反编译、不复制任何商业软件（如 Beyond Compare）的代码、资源与界面，也不读取其私有格式。
 
@@ -16,7 +16,7 @@
 | 二进制比较：首个差异偏移、差异字节与块数 | ✅ |
 | 大文件：流式哈希比较（1 GB 峰值 106 MB / 界面 146 MB），小文件 mmap + 行索引 | ✅ |
 | CLI（文本 / JSON 报告 / 退出码） | ✅ |
-| Tauri + Vue 3 双栏界面：虚拟滚动、两侧行号对齐、跳到首处差异 | ✅ |
+| GPUI 双栏界面：虚拟滚动、两侧行号对齐、跳到首处差异 | ✅ |
 | 行内字符级高亮（改动行内精确标出变了哪些字） | ✅ |
 | 目录比较：文件夹 ↔ 文件夹、文件夹 ↔ 归档、归档 ↔ 归档 | ✅ |
 | 归档当目录：zip / jar / war / apk（含 docx / xlsx / pptx）、rar、7z | ✅ |
@@ -46,33 +46,15 @@ cargo build --release -p fcmp   # CLI
 cargo build --release -p fcmp-gpui   # 原生 GPUI 界面
 ```
 
-需要 Rust 1.95+（写 RAR 用的 `rar-rs` 要求）；Node 侧用 pnpm。
+需要 Rust 1.95+（写 RAR 用的 `rar-rs` 要求）。界面就是同一个二进制，不需要 Node / pnpm / WebView。
 
-界面：
-
-```bash
-cd fc-gui
-pnpm install
-pnpm build        # vue-tsc 类型检查 + vite 打包
-pnpm tauri dev    # 开发运行（需要 WebView2 / 系统 WebView）
-```
-
-打成可独立运行的 exe（不依赖 dev server）：
+直接带上两个路径启动，省去手动选择：
 
 ```powershell
-pnpm --dir fc-gui build
-cargo build --release --features custom-protocol `
-  --manifest-path fc-gui/src-tauri/Cargo.toml
-# 产物：fc-gui/src-tauri/target/release/fcmp-gui.exe
+target\release\fcmp-gpui.exe corpus\demo_a.txt corpus\demo_b.txt
 ```
 
-`--features custom-protocol` 不能省：缺了它二进制仍指向 `http://localhost:1420`，启动后只会显示「localhost refused to connect」的空页面。
-
-也可以直接带上两个文件路径启动，省去手动选择：
-
-```powershell
-fcmp-gui.exe corpus\demo_a.txt corpus\demo_b.txt
-```
+加一个路径则是「与左侧比较」的待配状态：下次再启动一个带路径的实例，两者自动配对并在新标签里比较。
 
 ## CLI
 
@@ -106,7 +88,7 @@ JSON 报告字段：`mode`、`left`/`right`（路径、大小、行数、编码�
 
 顶部左侧是视图切换（文件 / 目录 / 表格 / 图片 / 合并）与比较器；文件视图另有「显示」下拉（显示所有 / 仅差异 / 仅相同）和「语法」下拉（默认按扩展名），右侧是左右复制、上一差异 / 下一差异、交换、刷新；目录视图的工具栏只留展开、折叠、刷新、交换、gitignore 过滤与主题。两侧扩展名决定默认视图：都是 `.xlsx` 进「表格」，都是图片进「图片」，都是 `.docx` 仍用「文件」但按段落比较，其余进「文件」。手动点过视图按钮后不再自动切换。
 
-**主页会话**：每次比较落一条会话，记住左右路径、比较器、视图和名称过滤器。加星的会话单独列在最上面，不参与日期分组，也不受 50 条上限影响；其余按本地日期分成今天 / 昨天 / 具体日期。每条都能用 `✎` 重命名，回车或点别处保存、`Esc` 取消，留空则回到「左名 ↔ 右名」；重命名不改变它所属的日期。`✕` 只从列表移除，不删文件。
+**主页会话**：标签栏最左常驻一个「主页」，左边是四张卡（比较文件夹 / 比较归档 / 三方合并 / 空白比较），右边是保存过的会话。会话记住两侧路径，点一下就在新标签里重新比较；`★` 置顶（置顶的一直排在前面，不受时间影响），`✎` 重命名（回车确认、`Esc` 取消，留空回到「左名 ↔ 右名」），`×` 只从列表移除、不删文件。同一对路径重复保存会覆盖原来那条，星标保留。
 
 **文件视图**：顶部给两侧的编码、换行符、行数，右端是 `+新增 -删除 N 处修改`、`▲ 上一处 / ▼ 下一处`（Ctrl+P / Ctrl+N，也认 F7 / F8）、`行号`开关与 `N 处标记`；行内字符级高亮标出具体改了哪几个字，每个差异块的第一行有一条橙色分隔线。显示范围由 Rust 侧 `get_view_rows` 过滤，切换时行号仍是原文行号，概览条与差异跳转跟着换。语法高亮只标注释、字符串、数字、关键字和 C 系预处理指令，不做语法解析；默认按扩展名选 C / C++、Java、Python、JS / TS、Rust、Go、C#、JSON、XML、Shell、SQL，也可手动覆盖。
 
@@ -169,8 +151,7 @@ powershell -File scripts/install-context-menu.ps1 -Uninstall # 移除
 ```
 crates/fc-core     引擎：编码探测、行索引、差分、二进制比较、目录/归档比较、Office 解析、图片元信息、三方合并
 crates/fc-cli      fcmp 命令行
-fc-gui             Tauri 2 外壳 + Vue 3 前端
-fc-gui/src-tauri   命令层（compare_files / compare_docx / compare_xlsx / compare_hex / compare_merge / image_pair / get_rows / compare_dirs / row_delete / row_copy / row_move / copy_into_archive / copy_out_of_archive / save_text / load_text / file_stamp）
+crates/fc-app      GPUI 界面（唯一界面；会话/撤销/桌面集成都在 src 里，图标与字体在 assets）
 scripts            图标生成、右键菜单安装脚本
 corpus             测试样本
 docs               功能说明书与截图
@@ -210,7 +191,7 @@ docs               功能说明书与截图
 - 复制都是逐文件串行复制，没有断点续传、没有整批事务：中途断电可能留下半个文件。对重要目录建议先手动备份；目录行的复制 / 移动明确不记撤销。
 - Peek 只读文件开头 64 KiB，也不做语法着色；二进制文件只显示大小。
 - zip / rar / 7z 都可作为复制、移动、删除与文本保存目标。每次预览归档内文件都会重新解包该归档，大归档会有明显延迟。
-- 单实例的端口文件写在 `%TEMP%\fcmp-gui.port`，异常退出后可能残留；此时连接失败会按「没有实例」处理并直接开新窗口，不会卡住。
+- 单实例的端口文件写在 `%TEMP%\fcmp-gpui.port`，异常退出后可能残留；此时连接失败会按「没有实例」处理并直接开新窗口，不会卡住。
 - 右键菜单只写 `HKCU`，对当前用户生效；只做 Windows，macOS / Linux 的右键集成按产品决定不做。卸载脚本会删掉三处父键下的全部 fcmp 动词（含旧「比较两项」），不会动其他软件的菜单项。
 
 ## 许可

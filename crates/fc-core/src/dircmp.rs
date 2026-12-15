@@ -217,7 +217,10 @@ impl Walk {
             let file_type = entry.file_type()?;
             let metadata = entry.metadata().ok();
             let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
-            let mtime = metadata.as_ref().and_then(|m| m.modified().ok()).and_then(to_millis);
+            let mtime = metadata
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(to_millis);
             let is_dir = file_type.is_dir();
 
             self.map.entry(rel.clone()).or_default().push(Child {
@@ -332,14 +335,20 @@ fn scan_archive_side(
             rel = up;
         }
         if total.is_multiple_of(PROGRESS_STEP) {
-            progress(DirProgress { side, scanned: total });
+            progress(DirProgress {
+                side,
+                scanned: total,
+            });
         }
     }
 
     for list in map.values_mut() {
         list.sort_by(|a, b| a.name.cmp(&b.name));
     }
-    progress(DirProgress { side, scanned: total });
+    progress(DirProgress {
+        side,
+        scanned: total,
+    });
     Ok(SideScan {
         total,
         truncated,
@@ -548,7 +557,11 @@ impl DirSession {
             self.stats.minor += delta.minor;
             self.dir_status.insert(
                 rel,
-                if all_same { Status::Same } else { Status::Different },
+                if all_same {
+                    Status::Same
+                } else {
+                    Status::Different
+                },
             );
         }
     }
@@ -611,7 +624,8 @@ impl DirSession {
                     .map(|v| v.len())
                     .unwrap_or(0)
                     .max(self.right.get(&child_rel).map(|v| v.len()).unwrap_or(0));
-                let is_dir = a.map(|v| v.is_dir).unwrap_or(false) || b.map(|v| v.is_dir).unwrap_or(false);
+                let is_dir =
+                    a.map(|v| v.is_dir).unwrap_or(false) || b.map(|v| v.is_dir).unwrap_or(false);
 
                 let mut status = Status::Different;
                 let mut kind_mismatch = false;
@@ -630,7 +644,11 @@ impl DirSession {
                     }
                     (Some(a), Some(b)) if !a.is_dir && !b.is_dir => {
                         let same_size = a.size == b.size;
-                        status = if same_size { Status::Same } else { Status::Different };
+                        status = if same_size {
+                            Status::Same
+                        } else {
+                            Status::Different
+                        };
                         // Archives have no path on disk to reopen, so they keep
                         // the quick verdict (size, then mtime) only.
                         if same_size

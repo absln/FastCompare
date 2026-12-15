@@ -7,7 +7,7 @@
 //!
 //! Scans and file reads run on GPUI's background executor, so typing and
 //! scrolling stay responsive while a 100k-entry folder is being read. All the
-//! actual comparison logic lives in `fc-core`, which the Tauri build uses too.
+//! actual comparison logic lives in `fc-core`, which the CLI uses too.
 
 mod archive_ops;
 mod dpi;
@@ -31,12 +31,13 @@ use std::sync::{Arc, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, size, uniform_list, App, Application, ClipboardItem, ScrollStrategy, UniformListScrollHandle, Bounds, Context, FocusHandle, Focusable,
-    img, AnyElement, KeyDownEvent, MouseButton, SharedString, TitlebarOptions, Window, WindowBounds,
-    WindowControlArea, WindowOptions,
+    AnyElement, App, Application, Bounds, ClipboardItem, Context, FocusHandle, Focusable,
+    KeyDownEvent, MouseButton, ScrollStrategy, SharedString, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, div, img, px,
+    size, uniform_list,
 };
-use model::{build_rows, LineKind, SectionRow, TreeRow, Verdict};
-use highlight::{changed_mask, pieces, Lang};
+use highlight::{Lang, changed_mask, pieces};
+use model::{LineKind, SectionRow, TreeRow, Verdict, build_rows};
 use shellmenu::{PICK_LEGEND, WITH_LEGEND};
 
 /// 界面里所有颜色都从这里出：暗色主题原样，明色主题把亮度翻过来（见 `theme`）。
@@ -44,10 +45,10 @@ fn rgb(hex: u32) -> gpui::Rgba {
     gpui::rgb(theme::color(hex))
 }
 
-use fileview::FileView;
 use fc_core::dircmp::{self, DirSession};
 use fc_core::dirdiff::DirOptions;
 use fc_core::preview::Preview;
+use fileview::FileView;
 use ops::Ops;
 
 const BG: u32 = 0x14161a;
@@ -122,7 +123,7 @@ impl MergeOut {
     }
 }
 
-/// 目录表的筛选：只看差异、只看某一侧等，对应 Tauri 版顶部的筛选条。
+/// 目录表的筛选：只看差异、只看某一侧等，对应工具栏上的筛选条。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
     All,
@@ -182,7 +183,7 @@ impl Filter {
     }
 }
 
-/// 文件视图的行过滤：全部 / 只看差异 / 只看相同，对应 Tauri 版文件工具栏。
+/// 文件视图的行过滤：全部 / 只看差异 / 只看相同，对应文件工具栏。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LineFilter {
     All,
@@ -208,7 +209,7 @@ impl LineFilter {
     }
 }
 
-/// 目录行上的操作，对应 Tauri 版操作条上的按钮。
+/// 目录行上的操作，对应操作条上的按钮。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     CopyToRight,
@@ -280,10 +281,7 @@ enum Job {
         rels: Vec<String>,
     },
     /// 从容器里删掉这些成员（目录含整棵子树）。
-    Remove {
-        target: PathBuf,
-        rels: Vec<String>,
-    },
+    Remove { target: PathBuf, rels: Vec<String> },
     /// 容器内改名：整棵子树搬到新名字下。
     Rename {
         target: PathBuf,
@@ -316,13 +314,25 @@ impl Job {
     fn label(&self) -> String {
         match self {
             Job::CopyIn { target, rels, .. } => {
-                format!("写入 {}（{} 项）", archive_ops::file_label(target), rels.len())
+                format!(
+                    "写入 {}（{} 项）",
+                    archive_ops::file_label(target),
+                    rels.len()
+                )
             }
             Job::CopyOut { source, rels, .. } => {
-                format!("从 {} 取出 {} 项", archive_ops::file_label(source), rels.len())
+                format!(
+                    "从 {} 取出 {} 项",
+                    archive_ops::file_label(source),
+                    rels.len()
+                )
             }
             Job::Remove { target, rels } => {
-                format!("删除 {}（{} 项）", archive_ops::file_label(target), rels.len())
+                format!(
+                    "删除 {}（{} 项）",
+                    archive_ops::file_label(target),
+                    rels.len()
+                )
             }
             Job::Rename { target, from, .. } => {
                 format!("重命名 {from}（{}）", archive_ops::file_label(target))
@@ -348,9 +358,16 @@ impl Job {
     }
 
     /// 真正干活：读 → 拼 writes / dirs / removes → 交给引擎重写。
-    fn run(&self, progress: &mut dyn FnMut(fc_core::archive::ArchiveProgress) -> bool) -> Result<(), String> {
+    fn run(
+        &self,
+        progress: &mut dyn FnMut(fc_core::archive::ArchiveProgress) -> bool,
+    ) -> Result<(), String> {
         match self {
-            Job::CopyIn { source, target, rels } => {
+            Job::CopyIn {
+                source,
+                target,
+                rels,
+            } => {
                 let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
                 let mut dirs: Vec<String> = Vec::new();
                 let mut remove: Vec<String> = Vec::new();
@@ -384,13 +401,9 @@ impl Job {
             Job::Mkdir { target, rel } => {
                 archive_ops::rewrite(target, &[], std::slice::from_ref(rel), &[], progress)
             }
-            Job::WriteMember { target, rel, bytes } => archive_ops::rewrite(
-                target,
-                &[(rel.clone(), bytes.clone())],
-                &[],
-                &[],
-                progress,
-            ),
+            Job::WriteMember { target, rel, bytes } => {
+                archive_ops::rewrite(target, &[(rel.clone(), bytes.clone())], &[], &[], progress)
+            }
         }
     }
 }
@@ -439,7 +452,7 @@ enum PromptKind {
 }
 
 /// 一个比较标签页只记住两侧路径和选中的文件，切回来时重新扫描，
-/// 和 Tauri 版一样可以同时挂多个比较任务。展开过的目录也记着，切回来照样展开。
+/// 可以同时挂多个比较任务。展开过的目录也记着，切回来照样展开。
 #[derive(Clone, Default)]
 struct Tab {
     left: String,
@@ -537,6 +550,8 @@ struct Fcmp {
     show_sessions: bool,
     /// 会话面板里正在给当前比较起名字。
     naming: bool,
+    /// 正在改名的那条会话（主页 / 会话面板共用 `name_text` 当输入缓冲）。
+    renaming: Option<String>,
     name_text: String,
     /// 文件视图的行过滤与行号开关。
     line_filter: LineFilter,
@@ -634,6 +649,7 @@ impl Fcmp {
             home: false,
             show_sessions: false,
             naming: false,
+            renaming: None,
             name_text: String::new(),
             line_filter: LineFilter::All,
             show_numbers: true,
@@ -736,7 +752,7 @@ impl Fcmp {
                 app.start_scan(cx);
             }
         } else if !app.saved.left.trim().is_empty() && !app.saved.right.trim().is_empty() {
-            // 没有参数时恢复上一次的比较，和 Tauri 版一样接着干。
+            // 没有参数时恢复上一次的比较，接着上次的路径干。
             app.left_path = app.saved.left.clone();
             app.right_path = app.saved.right.clone();
             if !app.saved.selected.trim().is_empty() {
@@ -758,7 +774,9 @@ impl Fcmp {
         if let Ok(spec) = std::env::var("FCMP_DEBUG_MERGE_CHOICE") {
             let parts: Vec<&str> = spec.split(':').collect();
             if parts.len() == 2 {
-                if let (Ok(conflict), Ok(choice)) = (parts[0].parse::<usize>(), parts[1].parse::<u8>()) {
+                if let (Ok(conflict), Ok(choice)) =
+                    (parts[0].parse::<usize>(), parts[1].parse::<u8>())
+                {
                     app.merge_choice(conflict, choice, cx);
                 }
             }
@@ -776,9 +794,11 @@ impl Fcmp {
             && app.right_path.trim().is_empty()
             && app.merge.is_none()
             && app.preview.is_none()
-            && app.saved.tabs.iter().all(|rec| {
-                rec.left.trim().is_empty() && rec.right.trim().is_empty()
-            });
+            && app
+                .saved
+                .tabs
+                .iter()
+                .all(|rec| rec.left.trim().is_empty() && rec.right.trim().is_empty());
         app.sync_tab();
         app.start_watch(cx);
         app
@@ -819,10 +839,9 @@ impl Fcmp {
         for line in lines {
             if let Some(path) = line.strip_prefix("left\t") {
                 self.pending_left = Some(path.to_string());
-                self.status = format!(
-                    "已把 {path} 记为左侧：去资源管理器里对另一项点「{WITH_LEGEND}」"
-                )
-                .into();
+                self.status =
+                    format!("已把 {path} 记为左侧：去资源管理器里对另一项点「{WITH_LEGEND}」")
+                        .into();
             } else if let Some(path) = line.strip_prefix("with\t") {
                 match self.pending_left.take() {
                     Some(left) => {
@@ -830,10 +849,8 @@ impl Fcmp {
                         paired = true;
                     }
                     None => {
-                        self.status = format!(
-                            "还没有左侧比较项：先对 {path} 点「{PICK_LEGEND}」"
-                        )
-                        .into();
+                        self.status =
+                            format!("还没有左侧比较项：先对 {path} 点「{PICK_LEGEND}」").into();
                     }
                 }
             } else {
@@ -844,7 +861,8 @@ impl Fcmp {
                     }
                     None => {
                         self.pending_left = Some(line.clone());
-                        self.status = format!("已把 {line} 记为左侧，再给一个路径就开始比较").into();
+                        self.status =
+                            format!("已把 {line} 记为左侧，再给一个路径就开始比较").into();
                     }
                 }
             }
@@ -858,7 +876,12 @@ impl Fcmp {
     /// 拿一对路径开一个比较：当前标签是空白页就就地用它，否则新开一个。
     fn open_pair(&mut self, left: String, right: String, cx: &mut Context<Self>) {
         self.sync_tab();
-        if !self.tabs.get(self.active).map(|tab| tab.blank).unwrap_or(true) {
+        if !self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.blank)
+            .unwrap_or(true)
+        {
             self.tabs.push(Tab {
                 blank: true,
                 ..Default::default()
@@ -879,8 +902,17 @@ impl Fcmp {
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         let light = !theme::is_light();
         theme::set_light(light);
-        self.saved.theme = if light { "light".to_string() } else { String::new() };
-        self.status = if light { "已切到明色主题" } else { "已切回暗色主题" }.into();
+        self.saved.theme = if light {
+            "light".to_string()
+        } else {
+            String::new()
+        };
+        self.status = if light {
+            "已切到明色主题"
+        } else {
+            "已切回暗色主题"
+        }
+        .into();
         self.persist();
         cx.notify();
     }
@@ -1153,7 +1185,8 @@ impl Fcmp {
 
     /// 目录行的操作条：复制 / 移动 / 删除 / 预览 / 撤销。
     /// 名称过滤框：点击后直接输入，Esc 退出输入。
-    fn filter_box(&self, cx: &mut Context<Self>) -> AnyElement {        let active = self.filtering;
+    fn filter_box(&self, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.filtering;
         let empty = self.filter_text.is_empty();
         let shown = if empty {
             "过滤名称…".to_string()
@@ -1219,7 +1252,7 @@ impl Fcmp {
     }
 
     /// 目录工具栏：筛选下拉 + 展开 / 折叠 / 刷新 / 交换 + 名称过滤框。
-    /// 全部展开：沿目录树把能看到的目录都展开，最多 400 个——和 Tauri 版的预算一致，
+    /// 全部展开：沿目录树把能看到的目录都展开，最多 400 个——预算与早期实现一致，
     /// 免得一棵几万节点的树一次铺成全表把界面拖死。
     fn expand_all(&mut self, cx: &mut Context<Self>) {
         const BUDGET: usize = 400;
@@ -1357,10 +1390,11 @@ impl Fcmp {
                         this.status = format!("首层 {} 项，后台继续扫描…", session.left_total)
                             .replace("{} 项", "")
                             .into();
-                        this.status =
-                            format!("首层已就绪（左 {} 项，右 {} 项），后台继续…",
-                                session.left_total, session.right_total)
-                            .into();
+                        this.status = format!(
+                            "首层已就绪（左 {} 项，右 {} 项），后台继续…",
+                            session.left_total, session.right_total
+                        )
+                        .into();
                         this.session = Some(session);
                         this.apply_pending_expanded();
                         this.rebuild_rows();
@@ -1777,9 +1811,10 @@ impl Fcmp {
                 // `FCMP_DEBUG_LINE_MENU=1`：直接摆出文件行的右键菜单（截图用）。
                 if std::env::var("FCMP_DEBUG_LINE_MENU").is_ok() {
                     if let Some(FileView::Lines { diff, .. }) = this.file.as_ref() {
-                        let first = diff.lines.iter().position(|line| {
-                            !matches!(line.kind, LineKind::Same | LineKind::Note)
-                        });
+                        let first = diff
+                            .lines
+                            .iter()
+                            .position(|line| !matches!(line.kind, LineKind::Same | LineKind::Note));
                         if let Some(ix) = first {
                             this.open_line_menu(ix, Side::Left, 520.0, 360.0, cx);
                         }
@@ -2006,7 +2041,9 @@ impl Fcmp {
         let Some(no) = no else {
             return;
         };
-        self.overrides.of_mut(edit.side).insert(no, edit.text.clone());
+        self.overrides
+            .of_mut(edit.side)
+            .insert(no, edit.text.clone());
         self.refresh_edited(cx);
         self.status = format!(
             "第 {no} 行已改（未保存 {} 行）· Ctrl+S 写回",
@@ -2120,7 +2157,11 @@ impl Fcmp {
         if let Some(index) = self.cursor_index() {
             self.open_diff(index, cx);
         }
-        self.status = format!("已保存：{} · 原文备份在 %TEMP%\\fcmp-undo", saved.join("，")).into();
+        self.status = format!(
+            "已保存：{} · 原文备份在 %TEMP%\\fcmp-undo",
+            saved.join("，")
+        )
+        .into();
         cx.notify();
     }
 
@@ -2164,7 +2205,8 @@ impl Fcmp {
 
     /// 某一侧是不是归档容器。
     fn side_is_archive(&self, side: Side) -> bool {
-        self.base(side).is_some_and(|base| archive_ops::is_archive(&base))
+        self.base(side)
+            .is_some_and(|base| archive_ops::is_archive(&base))
     }
 
     /// 这一侧有没有这个成员 / 文件（归档看成员表，目录看磁盘）。
@@ -2286,7 +2328,9 @@ impl Fcmp {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(120))
                     .await;
-                let stop = this.update(cx, |this, cx| this.poll_archive_run(cx)).unwrap_or(true);
+                let stop = this
+                    .update(cx, |this, cx| this.poll_archive_run(cx))
+                    .unwrap_or(true);
                 if stop {
                     break;
                 }
@@ -2412,13 +2456,21 @@ impl Fcmp {
                     .h(px(6.0))
                     .rounded_full()
                     .bg(rgb(FIELD_ACTIVE))
-                    .child(div().w(px(120.0 * ratio)).h(px(6.0)).rounded_full().bg(rgb(ACCENT))),
+                    .child(
+                        div()
+                            .w(px(120.0 * ratio))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(rgb(ACCENT)),
+                    ),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(rgb(FG))
-                    .child(SharedString::from(format!("{stage} {done}/{total} {percent}% · {elapsed:.1}s"))),
+                    .child(SharedString::from(format!(
+                        "{stage} {done}/{total} {percent}% · {elapsed:.1}s"
+                    ))),
             )
             .child(
                 div()
@@ -2647,7 +2699,13 @@ impl Fcmp {
     }
 
     /// 合并页的「选文件」小按钮。
-    fn merge_pick(&self, index: usize, id: &'static str, title: &'static str, cx: &mut Context<Self>) -> AnyElement {
+    fn merge_pick(
+        &self,
+        index: usize,
+        id: &'static str,
+        title: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         icon_button(
             "📄",
             id,
@@ -2800,26 +2858,28 @@ impl Fcmp {
                     } else {
                         (&block.right, FG, 0x141f30)
                     };
-                    let mut items: Vec<AnyElement> = vec![div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_0p5()
-                        .text_xs()
-                        .text_color(rgb(if block.kind == fc_core::merge::MergeKind::Left {
-                            RIGHT_ONLY
-                        } else {
-                            MINOR
-                        }))
-                        .child(SharedString::from(if block.kind
-                            == fc_core::merge::MergeKind::Left
-                        {
-                            "仅左侧改动"
-                        } else {
-                            "仅右侧改动"
-                        }))
-                        .into_any_element()];
+                    let mut items: Vec<AnyElement> = vec![
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_0p5()
+                            .text_xs()
+                            .text_color(rgb(if block.kind == fc_core::merge::MergeKind::Left {
+                                RIGHT_ONLY
+                            } else {
+                                MINOR
+                            }))
+                            .child(SharedString::from(
+                                if block.kind == fc_core::merge::MergeKind::Left {
+                                    "仅左侧改动"
+                                } else {
+                                    "仅右侧改动"
+                                },
+                            ))
+                            .into_any_element(),
+                    ];
                     items.extend(lines.iter().map(|text| line(text, color, bg)));
                     blocks.push(
                         div()
@@ -2860,7 +2920,11 @@ impl Fcmp {
                             )
                             .into_any_element()
                     };
-                    let pane = |title: &'static str, lines: &[String], bg: u32, color: u32| -> AnyElement {
+                    let pane = |title: &'static str,
+                                lines: &[String],
+                                bg: u32,
+                                color: u32|
+                     -> AnyElement {
                         let body = if lines.is_empty() {
                             "‹空›".to_string()
                         } else {
@@ -2911,12 +2975,9 @@ impl Fcmp {
                                     .gap_2()
                                     .text_xs()
                                     .child(
-                                        div()
-                                            .text_color(rgb(LEFT_ONLY))
-                                            .child(SharedString::from(format!(
-                                                "冲突 {}",
-                                                number + 1
-                                            ))),
+                                        div().text_color(rgb(LEFT_ONLY)).child(SharedString::from(
+                                            format!("冲突 {}", number + 1),
+                                        )),
                                     )
                                     .child(chip("用左", fc_core::merge::CHOICE_LEFT))
                                     .child(chip("用右", fc_core::merge::CHOICE_RIGHT))
@@ -2957,7 +3018,10 @@ impl Fcmp {
                 merge.result.right_changes
             )))
             .child(if merge.result.conflicts == 0 {
-                div().text_color(rgb(RIGHT_ONLY)).child("无冲突").into_any_element()
+                div()
+                    .text_color(rgb(RIGHT_ONLY))
+                    .child("无冲突")
+                    .into_any_element()
             } else {
                 div()
                     .text_color(rgb(LEFT_ONLY))
@@ -3088,7 +3152,11 @@ impl Fcmp {
             (false, Some(at)) => (0..at)
                 .rev()
                 .find(|ix| is_diff_file(&self.rows[*ix]))
-                .or_else(|| (at + 1..self.rows.len()).rev().find(|ix| is_diff_file(&self.rows[*ix]))),
+                .or_else(|| {
+                    (at + 1..self.rows.len())
+                        .rev()
+                        .find(|ix| is_diff_file(&self.rows[*ix]))
+                }),
             _ => (0..self.rows.len()).find(|ix| is_diff_file(&self.rows[*ix])),
         }
     }
@@ -3146,7 +3214,7 @@ impl Fcmp {
             .into_any_element()
     }
 
-    /// 整份文件复制到对侧（Tauri 版文件工具栏的「整文件左右复制」）。
+    /// 整份文件复制到对侧（文件工具栏的「整文件左右复制」）。
     fn copy_whole(&mut self, to_right: bool, cx: &mut Context<Self>) {
         let Some(rel) = self.selected.clone() else {
             return;
@@ -3158,7 +3226,11 @@ impl Fcmp {
             cx.notify();
             return;
         };
-        let label = if to_right { "复制到右侧" } else { "复制到左侧" };
+        let label = if to_right {
+            "复制到右侧"
+        } else {
+            "复制到左侧"
+        };
         let to_archive = archive_ops::is_archive(&to);
         if to_archive || archive_ops::is_archive(&from) {
             match archive_ops::read_any_entry(&from, &rel) {
@@ -3219,7 +3291,7 @@ impl Fcmp {
         }
     }
 
-    /// 文件视图的工具栏，对应 Tauri 版：行过滤、行号、着色、跳差异、整文件复制、刷新。
+    /// 文件视图的工具栏：行过滤、行号、着色、跳差异、整文件复制、刷新。
     /// 十六进制视图换一段行（翻页 / 跳到下一处差异）。
     fn seek_hex(&mut self, start: usize, cx: &mut Context<Self>) {
         let Some(FileView::Hex(hex)) = self.file.as_ref() else {
@@ -3230,9 +3302,9 @@ impl Fcmp {
         self.hex_start = start;
 
         let token = self.token;
-        let task = cx.background_executor().spawn(async move {
-            (source.rows(start, fileview::HEX_PAGE), source.summary())
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { (source.rows(start, fileview::HEX_PAGE), source.summary()) });
 
         cx.spawn(async move |this, cx| {
             let (rows, summary) = task.await;
@@ -3295,7 +3367,10 @@ impl Fcmp {
             Side::Left => Side::Right,
             Side::Right => Side::Left,
         };
-        let has = |side: Side| self.base(side).is_some_and(|base| self.side_has(&base, rel));
+        let has = |side: Side| {
+            self.base(side)
+                .is_some_and(|base| self.side_has(&base, rel))
+        };
         if has(preferred) {
             Some(preferred)
         } else if has(other) {
@@ -3360,10 +3435,16 @@ impl Fcmp {
         let mut jobs = Vec::new();
         for rel in rels {
             let mut targets = Vec::new();
-            if self.base(Side::Left).is_some_and(|base| self.side_has(&base, rel)) {
+            if self
+                .base(Side::Left)
+                .is_some_and(|base| self.side_has(&base, rel))
+            {
                 targets.push(Side::Left);
             }
-            if self.base(Side::Right).is_some_and(|base| self.side_has(&base, rel)) {
+            if self
+                .base(Side::Right)
+                .is_some_and(|base| self.side_has(&base, rel))
+            {
                 targets.push(Side::Right);
             }
             if targets.is_empty() {
@@ -3371,7 +3452,9 @@ impl Fcmp {
                 continue;
             }
             for side in targets {
-                let Some(base) = self.base(side) else { continue };
+                let Some(base) = self.base(side) else {
+                    continue;
+                };
                 if archive_ops::is_archive(&base) {
                     jobs.push(Job::Remove {
                         target: base,
@@ -3443,17 +3526,14 @@ impl Fcmp {
                             Ok((format!("正在新建 {new_rel} …"), Some(new_rel)))
                         })
                     }
-                    Some(base) => self
-                        .ops
-                        .create_dir(&base, &parent, &text)
-                        .map(|message| {
-                            let rel = if parent.is_empty() {
-                                text.clone()
-                            } else {
-                                format!("{parent}\\{text}")
-                            };
-                            (message, Some(rel))
-                        }),
+                    Some(base) => self.ops.create_dir(&base, &parent, &text).map(|message| {
+                        let rel = if parent.is_empty() {
+                            text.clone()
+                        } else {
+                            format!("{parent}\\{text}")
+                        };
+                        (message, Some(rel))
+                    }),
                     None => Err("还没有比较目录".to_string()),
                 }
             }
@@ -3559,9 +3639,13 @@ impl Fcmp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().flex_1().text_xs().text_color(rgb(DIM)).child(
-                                "回车确定 · Esc 取消 · 名称不能带 \\ / : * ? \" < > |",
-                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .child("回车确定 · Esc 取消 · 名称不能带 \\ / : * ? \" < > |"),
+                            )
                             .child(
                                 div()
                                     .id("prompt-cancel")
@@ -3616,8 +3700,7 @@ impl Fcmp {
                 .iter()
                 .filter(|rel| {
                     !self.multi.iter().any(|other| {
-                        other.as_str() != rel.as_str()
-                            && rel.starts_with(&format!("{other}\\"))
+                        other.as_str() != rel.as_str() && rel.starts_with(&format!("{other}\\"))
                     })
                 })
                 .cloned()
@@ -3691,19 +3774,19 @@ impl Fcmp {
         self.multi.clear();
         self.multi_anchor = None;
         if !jobs.is_empty() {
-            self.start_jobs(
-                jobs,
-                format!("批量{name} {} 项", rels.len()),
-                keep,
-                cx,
-            );
+            self.start_jobs(jobs, format!("批量{name} {} 项", rels.len()), keep, cx);
             return;
         }
         self.preselect = keep;
         self.status = if errors.is_empty() {
             format!("批量{name}完成 {done} 项（Ctrl+Z 逐条撤销）").into()
         } else {
-            format!("批量{name}完成 {done} 项，失败 {} 项：{}", errors.len(), errors.join("；")).into()
+            format!(
+                "批量{name}完成 {done} 项，失败 {} 项：{}",
+                errors.len(),
+                errors.join("；")
+            )
+            .into()
         };
         self.start_scan(cx);
     }
@@ -3784,7 +3867,10 @@ impl Fcmp {
                 // 两侧都有就两边都删：归档那边进作业，目录那边直接进撤销栈。
                 let mut jobs = Vec::new();
                 let mut messages = Vec::new();
-                for (base, side) in [(left_base.clone(), Side::Left), (right_base.clone(), Side::Right)] {
+                for (base, side) in [
+                    (left_base.clone(), Side::Left),
+                    (right_base.clone(), Side::Right),
+                ] {
                     if !self.side_has(&base, &rel) {
                         continue;
                     }
@@ -3798,8 +3884,10 @@ impl Fcmp {
                         messages.push(self.ops.delete(&base, &rel));
                     }
                 }
-                let errors: Vec<String> =
-                    messages.iter().filter_map(|m| m.as_ref().err().cloned()).collect();
+                let errors: Vec<String> = messages
+                    .iter()
+                    .filter_map(|m| m.as_ref().err().cloned())
+                    .collect();
                 if !errors.is_empty() {
                     Err(errors.join("；"))
                 } else if !jobs.is_empty() {
@@ -3967,17 +4055,15 @@ impl Fcmp {
             }
             MenuAction::Rename => return self.open_rename(cx),
             MenuAction::NewFolder => return self.open_new_folder(cx),
-            MenuAction::CopyPath => {
-                match self.abs_path(&rel) {
-                    Some(path) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            path.to_string_lossy().to_string(),
-                        ));
-                        self.status = format!("已复制路径 {}", path.display()).into();
-                    }
-                    None => self.status = "找不到这一行的路径".into(),
+            MenuAction::CopyPath => match self.abs_path(&rel) {
+                Some(path) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        path.to_string_lossy().to_string(),
+                    ));
+                    self.status = format!("已复制路径 {}", path.display()).into();
                 }
-            }
+                None => self.status = "找不到这一行的路径".into(),
+            },
             MenuAction::Reveal => match self.abs_path(&rel) {
                 Some(path) => {
                     cx.reveal_path(&path);
@@ -4054,7 +4140,8 @@ impl Fcmp {
                 return;
             }
             None => {
-                self.status = format!("已选为左侧：{text} · 再按空格选右侧，或右键「与此比较」").into();
+                self.status =
+                    format!("已选为左侧：{text} · 再按空格选右侧，或右键「与此比较」").into();
                 self.pending_left = Some(text);
             }
         }
@@ -4079,17 +4166,20 @@ impl Fcmp {
             cx.notify();
             return;
         }
-        let id = self
-            .saved
-            .find_pair(&left, &right)
+        // 同一对路径已经存过：复用 id，星标状态也保留。
+        let existing = self.saved.find_pair(&left, &right).cloned();
+        let id = existing
+            .as_ref()
             .map(|item| item.id.clone())
             .unwrap_or_else(store::new_id);
+        let pinned = existing.map(|item| item.pinned).unwrap_or(false);
         let session = store::Session {
             id,
             name: name.trim().to_string(),
             left,
             right,
             updated: store::now_secs(),
+            pinned,
         };
         let title = session.title();
         self.saved.upsert_session(session);
@@ -4097,6 +4187,26 @@ impl Fcmp {
         self.naming = false;
         self.name_text.clear();
         self.status = format!("已保存会话「{title}」").into();
+        cx.notify();
+    }
+
+    /// 提交会话改名：回车和「改名」按钮都走这里，留空回到按路径自动取名。
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.renaming.take() else {
+            return;
+        };
+        let name = self.name_text.clone();
+        self.name_text.clear();
+        self.saved.rename_session(&id, &name);
+        self.persist();
+        let title = self
+            .saved
+            .sessions
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.title())
+            .unwrap_or_default();
+        self.status = format!("会话改名为「{title}」").into();
         cx.notify();
     }
 
@@ -4158,7 +4268,8 @@ impl Fcmp {
             Some(ix) => (ix as isize + step).clamp(0, last) as usize,
             None => 0,
         };
-        self.tree_scroll.scroll_to_item(next, ScrollStrategy::Center);
+        self.tree_scroll
+            .scroll_to_item(next, ScrollStrategy::Center);
         self.selected = Some(self.rows[next].rel.clone());
         if self.rows[next].is_dir {
             self.file = None;
@@ -4197,7 +4308,14 @@ impl Fcmp {
     }
 
     /// 文件视图右键：记下位置与那一行。
-    fn open_line_menu(&mut self, diff_ix: usize, side: Side, x: f32, y: f32, cx: &mut Context<Self>) {
+    fn open_line_menu(
+        &mut self,
+        diff_ix: usize,
+        side: Side,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
         self.line_menu = Some(LineMenu {
             x,
             y,
@@ -4403,12 +4521,7 @@ impl Fcmp {
                 format!("在{label}侧第 {no} 行下方插了一行"),
             )
         } else {
-            (
-                no - 1,
-                no,
-                Vec::new(),
-                format!("删掉了{label}侧第 {no} 行"),
-            )
+            (no - 1, no, Vec::new(), format!("删掉了{label}侧第 {no} 行"))
         };
         // 未保存的其它改动跟着挪位，免得写到错行上。
         let moved: Vec<(usize, String)> = self
@@ -4456,7 +4569,11 @@ impl Fcmp {
         // 归档成员也能整段写回与逐行编辑：写回时整份换成员。
         let can_write = self.hunk_of(menu.diff_ix).is_some();
         let can_edit = true;
-        let side_label = if menu.side == Side::Left { "左侧" } else { "右侧" };
+        let side_label = if menu.side == Side::Left {
+            "左侧"
+        } else {
+            "右侧"
+        };
         let insert_label = format!("在{side_label}这一行下方插一行");
         let delete_label = format!("删掉{side_label}这一行");
         let item = |label: &str, action: &'static str, enabled: bool| -> AnyElement {
@@ -4660,7 +4777,9 @@ impl Fcmp {
             "end" => edit.caret = edit.text.chars().count(),
             _ => {
                 if let Some(text) = keystroke.key_char.clone() {
-                    if !text.is_empty() && !keystroke.modifiers.control && !keystroke.modifiers.platform
+                    if !text.is_empty()
+                        && !keystroke.modifiers.control
+                        && !keystroke.modifiers.platform
                     {
                         let mut chars: Vec<char> = edit.text.chars().collect();
                         for ch in text.chars() {
@@ -4841,6 +4960,38 @@ impl Fcmp {
                 cx.notify();
             }
             return;
+        }
+
+        // 会话改名：和「保存当前比较」共用 `name_text` 当输入框。
+        if self.renaming.is_some() {
+            match keystroke.key.as_str() {
+                "enter" => {
+                    return self.commit_rename(cx);
+                }
+                "escape" => {
+                    self.renaming = None;
+                    self.name_text.clear();
+                    cx.notify();
+                    return;
+                }
+                "backspace" => {
+                    self.name_text.pop();
+                    cx.notify();
+                    return;
+                }
+                _ => {
+                    if let Some(text) = keystroke.key_char.clone() {
+                        if !text.is_empty()
+                            && !keystroke.modifiers.control
+                            && !keystroke.modifiers.platform
+                        {
+                            self.name_text.push_str(&text);
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+            }
         }
 
         // 会话面板：起名字的时候按键归输入框，否则只接 Esc 关闭。
@@ -5189,7 +5340,9 @@ impl Fcmp {
                 dialog
                     .add_filter(
                         "归档",
-                        &["zip", "rar", "7z", "jar", "apk", "war", "docx", "xlsx", "pptx"],
+                        &[
+                            "zip", "rar", "7z", "jar", "apk", "war", "docx", "xlsx", "pptx",
+                        ],
                     )
                     .pick_file()
             } else {
@@ -5289,7 +5442,11 @@ impl Fcmp {
                     .gap_1()
                     .child(
                         div()
-                            .id(if side == Side::Left { "left-field" } else { "right-field" })
+                            .id(if side == Side::Left {
+                                "left-field"
+                            } else {
+                                "right-field"
+                            })
                             .flex_1()
                             .min_w_0()
                             .px_2()
@@ -5315,7 +5472,11 @@ impl Fcmp {
                     )
                     .child(glyph_button(
                         "icons/up.svg",
-                        if side == Side::Left { "left-up" } else { "right-up" },
+                        if side == Side::Left {
+                            "left-up"
+                        } else {
+                            "right-up"
+                        },
                         "上一层",
                         false,
                         can_up,
@@ -5324,7 +5485,11 @@ impl Fcmp {
                     ))
                     .child(glyph_button(
                         "icons/folder.svg",
-                        if side == Side::Left { "left-pick" } else { "right-pick" },
+                        if side == Side::Left {
+                            "left-pick"
+                        } else {
+                            "right-pick"
+                        },
                         "选择文件夹",
                         false,
                         true,
@@ -5333,7 +5498,11 @@ impl Fcmp {
                     ))
                     .child(glyph_button(
                         "icons/archive.svg",
-                        if side == Side::Left { "left-archive" } else { "right-archive" },
+                        if side == Side::Left {
+                            "left-archive"
+                        } else {
+                            "right-archive"
+                        },
                         "比较归档（zip / rar / 7z）",
                         false,
                         true,
@@ -5377,9 +5546,12 @@ impl Fcmp {
                             .cursor_pointer()
                             .hover(|style| style.opacity(0.9))
                             .child(if self.busy { "扫描中…" } else { "比较" })
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
-                                this.start_scan(cx);
-                            })),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, _window, cx| {
+                                    this.start_scan(cx);
+                                }),
+                            ),
                     )
                     .child(glyph_button(
                         "icons/swap.svg",
@@ -5487,8 +5659,12 @@ impl Fcmp {
         let expandable = self.rows.iter().any(|row| row.is_dir);
         // 复制 / 移动只朝一个方向：点的是左栏就向右送，点的是右栏就向左送。
         let row = self.selected_row();
-        let in_left = row.as_ref().is_some_and(|row| row.verdict != Verdict::RightOnly);
-        let in_right = row.as_ref().is_some_and(|row| row.verdict != Verdict::LeftOnly);
+        let in_left = row
+            .as_ref()
+            .is_some_and(|row| row.verdict != Verdict::RightOnly);
+        let in_right = row
+            .as_ref()
+            .is_some_and(|row| row.verdict != Verdict::LeftOnly);
         let toward_right = match self.selected_side {
             Some(Side::Right) => false,
             Some(Side::Left) => true,
@@ -5508,7 +5684,11 @@ impl Fcmp {
                 .h(px(26.0))
                 .rounded_md()
                 .border_1()
-                .border_color(rgb(if self.filter_menu.is_some() { ACCENT } else { BORDER }))
+                .border_color(rgb(if self.filter_menu.is_some() {
+                    ACCENT
+                } else {
+                    BORDER
+                }))
                 .bg(rgb(FIELD))
                 .text_xs()
                 .text_color(rgb(FG))
@@ -5695,7 +5875,12 @@ impl Fcmp {
             .as_ref()
             .map(|view| view.kind_label())
             .unwrap_or("文件");
-        let mut bar = div().flex().items_center().gap_1().min_w_0().flex_shrink_0();
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .flex_shrink_0();
         bar = bar
             .child(
                 div()
@@ -5822,7 +6007,11 @@ impl Fcmp {
                     .flex_shrink_0()
                     .rounded_md()
                     .border_1()
-                    .border_color(rgb(if self.lang_menu.is_some() { ACCENT } else { BORDER }))
+                    .border_color(rgb(if self.lang_menu.is_some() {
+                        ACCENT
+                    } else {
+                        BORDER
+                    }))
                     .bg(rgb(FIELD))
                     .text_xs()
                     .text_color(rgb(if auto && self.syntax { DIM } else { FG }))
@@ -5868,8 +6057,12 @@ impl Fcmp {
         // 整份复制：按选中的那半栏决定方向，只给一个按钮。
         if self.selected.is_some() {
             let row = self.selected_row();
-            let in_left = row.as_ref().is_some_and(|row| row.verdict != Verdict::RightOnly);
-            let in_right = row.as_ref().is_some_and(|row| row.verdict != Verdict::LeftOnly);
+            let in_left = row
+                .as_ref()
+                .is_some_and(|row| row.verdict != Verdict::RightOnly);
+            let in_right = row
+                .as_ref()
+                .is_some_and(|row| row.verdict != Verdict::LeftOnly);
             let toward_right = match self.selected_side {
                 Some(Side::Right) => false,
                 Some(Side::Left) => true,
@@ -5980,7 +6173,6 @@ impl Fcmp {
             .into_any_element()
     }
 
-
     /// 当前选中文件的语言，工具栏和行内渲染共用。手动指定优先于扩展名判定。
     fn current_lang(&self) -> Lang {
         if let Some(lang) = self.lang_override {
@@ -6001,7 +6193,8 @@ impl Fcmp {
                     title: &'static str,
                     hint: &'static str,
                     act: fn(&mut Self, &mut Context<Self>),
-                    cx: &mut Context<Self>| -> AnyElement {
+                    cx: &mut Context<Self>|
+         -> AnyElement {
             div()
                 .id(id)
                 .flex()
@@ -6105,6 +6298,29 @@ impl Fcmp {
                     )
                     .child(
                         div()
+                            .id(SharedString::from(format!("home-session-pin-{id}")))
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded_sm()
+                            .text_color(rgb(if session.pinned { ACCENT } else { DIM }))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                            .child(if session.pinned { "★" } else { "☆" })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener({
+                                    let id = id.clone();
+                                    move |this, _event, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.saved.toggle_pin(&id);
+                                        this.persist();
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
                             .id(SharedString::from(format!("home-session-del-{id}")))
                             .flex_shrink_0()
                             .px_1()
@@ -6117,7 +6333,35 @@ impl Fcmp {
                                 MouseButton::Left,
                                 cx.listener({
                                     let id = id.clone();
-                                    move |this, _event, _window, cx| this.delete_session(&id, cx)
+                                    move |this, _event, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_session(&id, cx)
+                                    }
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("home-session-rename-{id}")))
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded_sm()
+                            .text_color(rgb(DIM))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                            .child("✎")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener({
+                                    let id = id.clone();
+                                    let name = session.name.clone();
+                                    move |this, _event, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.renaming = Some(id.clone());
+                                        this.naming = false;
+                                        this.name_text = name.clone();
+                                        cx.notify();
+                                    }
                                 }),
                             ),
                     )
@@ -6265,6 +6509,83 @@ impl Fcmp {
                     .bg(rgb(PANEL))
                     .overflow_hidden()
                     .child(session_head)
+                    .when(self.renaming.is_some(), |panel| {
+                        panel.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .bg(rgb(0x181c22))
+                                .border_b_1()
+                                .border_color(rgb(BORDER))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(rgb(ACCENT))
+                                        .bg(rgb(FIELD_ACTIVE))
+                                        .text_xs()
+                                        .text_color(rgb(if self.name_text.is_empty() {
+                                            DIM
+                                        } else {
+                                            FG
+                                        }))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(SharedString::from(if self.name_text.is_empty() {
+                                            "输入会话名，回车确认；留空回到自动命名".to_string()
+                                        } else {
+                                            format!("{}▏", self.name_text)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("home-rename-ok")
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(rgb(ACCENT))
+                                        .text_xs()
+                                        .text_color(rgb(FG))
+                                        .cursor_pointer()
+                                        .child("改名")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _event, _window, cx| {
+                                                this.commit_rename(cx)
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("home-rename-cancel")
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .text_xs()
+                                        .text_color(rgb(DIM))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                                        .child("取消")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _event, _window, cx| {
+                                                this.renaming = None;
+                                                this.name_text.clear();
+                                                cx.notify();
+                                            }),
+                                        ),
+                                ),
+                        )
+                    })
                     .child(if sessions.is_empty() {
                         div()
                             .px_3()
@@ -6360,7 +6681,11 @@ impl Fcmp {
                 .py_1()
                 .rounded_t_md()
                 .border_1()
-                .border_color(if active { rgb(BORDER) } else { gpui::rgba(0x00000000) })
+                .border_color(if active {
+                    rgb(BORDER)
+                } else {
+                    gpui::rgba(0x00000000)
+                })
                 .bg(if active { rgb(PANEL) } else { rgb(0x14171c) })
                 .text_color(rgb(if active { FG } else { DIM }))
                 .cursor_pointer()
@@ -6499,10 +6824,7 @@ impl Fcmp {
                 .pr_1()
                 .text_xs()
                 .text_color(rgb(DIM))
-                .child(SharedString::from(format!(
-                    "{} 个比较",
-                    self.tabs.len()
-                ))),
+                .child(SharedString::from(format!("{} 个比较", self.tabs.len()))),
         )
         .into_any_element()
     }
@@ -6532,7 +6854,9 @@ impl Fcmp {
                 .cursor_pointer()
                 .hover(move |style| {
                     if close {
-                        style.bg(gpui::rgb(0xe81123)).text_color(gpui::rgb(0xffffff))
+                        style
+                            .bg(gpui::rgb(0xe81123))
+                            .text_color(gpui::rgb(0xffffff))
                     } else {
                         style.bg(rgb(0x1f232b)).text_color(rgb(FG))
                     }
@@ -6614,10 +6938,7 @@ impl Fcmp {
         for session in self.saved.sessions.iter().take(14) {
             let id = session.id.clone();
             let title = SharedString::from(session.title());
-            let paths = SharedString::from(format!(
-                "{}  →  {}",
-                session.left, session.right
-            ));
+            let paths = SharedString::from(format!("{}  →  {}", session.left, session.right));
             let when = SharedString::from(if session.updated > 0 {
                 fc_core::fsutil::fmt_mtime(session.updated * 1000)
             } else {
@@ -6771,7 +7092,11 @@ impl Fcmp {
                     .border_color(rgb(ACCENT))
                     .bg(rgb(FIELD_ACTIVE))
                     .text_xs()
-                    .text_color(if self.name_text.is_empty() { rgb(DIM) } else { rgb(FG) })
+                    .text_color(if self.name_text.is_empty() {
+                        rgb(DIM)
+                    } else {
+                        rgb(FG)
+                    })
                     .child(SharedString::from(if self.name_text.is_empty() {
                         "给这次比较起个名字，回车保存".to_string()
                     } else {
@@ -6789,10 +7114,13 @@ impl Fcmp {
                     .text_color(rgb(FG))
                     .cursor_pointer()
                     .child("保存")
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
-                        let name = this.name_text.clone();
-                        this.save_current_session(name, cx);
-                    })),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            let name = this.name_text.clone();
+                            this.save_current_session(name, cx);
+                        }),
+                    ),
             );
 
         div()
@@ -6831,14 +7159,9 @@ impl Fcmp {
                     } else {
                         div().flex().flex_col().children(rows).into_any_element()
                     })
-                    .child(
-                        div()
-                            .px_3()
-                            .py_1p5()
-                            .text_xs()
-                            .text_color(rgb(DIM))
-                            .child("点任意会话在新标签里重开；× 删除。数据在 %APPDATA%\\fcmp\\session.json"),
-                    ),
+                    .child(div().px_3().py_1p5().text_xs().text_color(rgb(DIM)).child(
+                        "点任意会话在新标签里重开；× 删除。数据在 %APPDATA%\\fcmp\\session.json",
+                    )),
             )
             .into_any_element()
     }
@@ -6874,7 +7197,11 @@ impl Fcmp {
                 .into_any_element()
         };
 
-        let open_label = if menu.is_dir { "展开 / 收起" } else { "打开比较" };
+        let open_label = if menu.is_dir {
+            "展开 / 收起"
+        } else {
+            "打开比较"
+        };
         let mut items: Vec<AnyElement> = vec![item(open_label, MenuAction::Open)];
         if !menu.is_dir {
             items.push(item("预览内容", MenuAction::Preview));
@@ -6898,7 +7225,9 @@ impl Fcmp {
         items.push(item("复制路径", MenuAction::CopyPath));
         items.push(item("在资源管理器中显示", MenuAction::Reveal));
         items.push(sep());
-        let this_abs = self.abs_path(&menu.rel).map(|p| p.to_string_lossy().to_string());
+        let this_abs = self
+            .abs_path(&menu.rel)
+            .map(|p| p.to_string_lossy().to_string());
         let can_pick = self.pending_left.as_deref() != this_abs.as_deref();
         if can_pick {
             items.push(item("选为左侧比较", MenuAction::PickLeft));
@@ -7093,8 +7422,8 @@ impl Fcmp {
             .into_any_element()
     }
 
-    /// 顶部标签栏：目录 / 文件，和 Tauri 版一样用标签切换主区域。
-    /// 目录视图：左右两栏对齐的表格，和 Tauri 版一致（名称 / 大小 / 修改时间 ×2）。
+    /// 顶部标签栏：目录 / 文件，用标签切换主区域。
+    /// 目录视图：左右两栏对齐的表格（名称 / 大小 / 修改时间 ×2）。
     fn dir_table(&self, cx: &mut Context<Self>) -> AnyElement {
         let header_half = |title: &str| -> AnyElement {
             div()
@@ -7151,8 +7480,8 @@ impl Fcmp {
                             continue;
                         };
                         let selected = this.selected.as_deref() == Some(row.rel.as_str());
-                        let marked = this.multi.len() > 1
-                            && this.multi.iter().any(|one| one == &row.rel);
+                        let marked =
+                            this.multi.len() > 1 && this.multi.iter().any(|one| one == &row.rel);
                         items.push(tree_row(ix, &row, selected, marked, cx));
                     }
                     items
@@ -7217,8 +7546,10 @@ impl Fcmp {
                         )))
                         .into_any_element()
                 } else {
-                    uniform_list("lines", rows.len(), cx.processor(
-                        move |this, range: Range<usize>, _window, cx| {
+                    uniform_list(
+                        "lines",
+                        rows.len(),
+                        cx.processor(move |this, range: Range<usize>, _window, cx| {
                             let mut items = Vec::with_capacity(range.len());
                             let rows = this.visible_rows();
                             let Some(FileView::Lines { .. }) = this.file.as_ref() else {
@@ -7227,10 +7558,12 @@ impl Fcmp {
                             for pos in range {
                                 match rows.get(pos).copied() {
                                     Some(SectionRow::Line(ix)) => {
-                                        if let Some(line) = this.file.as_ref().and_then(|view| match view {
-                                            FileView::Lines { diff, .. } => diff.lines.get(ix),
-                                            _ => None,
-                                        }) {
+                                        if let Some(line) =
+                                            this.file.as_ref().and_then(|view| match view {
+                                                FileView::Lines { diff, .. } => diff.lines.get(ix),
+                                                _ => None,
+                                            })
+                                        {
                                             let row = this.diff_row(ix, pos, line, cx);
                                             items.push(row);
                                         }
@@ -7242,8 +7575,8 @@ impl Fcmp {
                                 }
                             }
                             items
-                        },
-                    ))
+                        }),
+                    )
                     .track_scroll(self.line_scroll.clone())
                     .h_full()
                     .into_any_element()
@@ -7341,36 +7674,28 @@ fn hex_header(hex: &fileview::HexData, cx: &mut Context<Fcmp>) -> AnyElement {
         .border_b_1()
         .border_color(rgb(BORDER))
         .bg(rgb(PANEL))
-        .child(
-            button("⇤ 首段", "hex-first").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| this.seek_hex(0, cx)),
-            ),
-        )
-        .child(
-            button("⟨ 上段", "hex-prev").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
-                    let back = this.hex_start.saturating_sub(fileview::HEX_PAGE);
-                    this.seek_hex(back, cx);
-                }),
-            ),
-        )
-        .child(
-            button("下段 ⟩", "hex-next").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
-                    let forward = this.hex_start + fileview::HEX_PAGE;
-                    this.seek_hex(forward, cx);
-                }),
-            ),
-        )
-        .child(
-            button("跳到下一处差异", "hex-jump").on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| this.jump_next_diff(cx)),
-            ),
-        )
+        .child(button("⇤ 首段", "hex-first").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _event, _window, cx| this.seek_hex(0, cx)),
+        ))
+        .child(button("⟨ 上段", "hex-prev").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _event, _window, cx| {
+                let back = this.hex_start.saturating_sub(fileview::HEX_PAGE);
+                this.seek_hex(back, cx);
+            }),
+        ))
+        .child(button("下段 ⟩", "hex-next").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _event, _window, cx| {
+                let forward = this.hex_start + fileview::HEX_PAGE;
+                this.seek_hex(forward, cx);
+            }),
+        ))
+        .child(button("跳到下一处差异", "hex-jump").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _event, _window, cx| this.jump_next_diff(cx)),
+        ))
         .child(div().flex_1())
         .child(
             div()
@@ -7461,187 +7786,187 @@ fn image_pane(label: &'static str, side: &fileview::ImageSide) -> AnyElement {
         .into_any_element()
 }
 
-    /// 图片视图：并排 / 叠加（左侧半透明压在右侧上）/ 热力图（蓝 → 黄 → 红）。
+/// 图片视图：并排 / 叠加（左侧半透明压在右侧上）/ 热力图（蓝 → 黄 → 红）。
 fn image_view(
     this: &Fcmp,
     left: &fileview::ImageSide,
     right: &fileview::ImageSide,
     cx: &mut Context<Fcmp>,
 ) -> AnyElement {
-        let chip = |mode: ImageMode| -> AnyElement {
-            let active = this.image_mode == mode;
-            div()
-                .id(SharedString::from(format!("img-mode-{}", mode.label())))
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(if active { ACCENT } else { BORDER }))
-                .text_xs()
-                .text_color(rgb(if active { ACCENT } else { DIM }))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                .child(mode.label())
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, _window, cx| set_image_mode(this, mode, cx)),
-                )
-                .into_any_element()
-        };
+    let chip = |mode: ImageMode| -> AnyElement {
+        let active = this.image_mode == mode;
+        div()
+            .id(SharedString::from(format!("img-mode-{}", mode.label())))
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(if active { ACCENT } else { BORDER }))
+            .text_xs()
+            .text_color(rgb(if active { ACCENT } else { DIM }))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+            .child(mode.label())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, _window, cx| set_image_mode(this, mode, cx)),
+            )
+            .into_any_element()
+    };
 
-        let note = match this.image_mode {
-            ImageMode::Side => "两张图并排，各自标尺寸与体积".to_string(),
-            ImageMode::Overlay => "左侧半透明压在右侧上，对齐看形状".to_string(),
-            ImageMode::Heat => match this.heat.as_ref() {
-                Some(heat) => heat.summary.clone(),
-                None => "正在算热力图…".to_string(),
-            },
-        };
+    let note = match this.image_mode {
+        ImageMode::Side => "两张图并排，各自标尺寸与体积".to_string(),
+        ImageMode::Overlay => "左侧半透明压在右侧上，对齐看形状".to_string(),
+        ImageMode::Heat => match this.heat.as_ref() {
+            Some(heat) => heat.summary.clone(),
+            None => "正在算热力图…".to_string(),
+        },
+    };
 
-        let body = match this.image_mode {
-            ImageMode::Side => div()
-                .flex()
-                .gap_2()
-                .p_2()
-                .size_full()
-                .child(image_pane("左侧", left))
-                .child(image_pane("右侧", right))
-                .into_any_element(),
-            ImageMode::Overlay => {
-                if left.missing || right.missing {
-                    div()
-                        .p_4()
-                        .text_sm()
-                        .text_color(rgb(DIM))
-                        .child("两侧都要有图片才能叠加")
-                        .into_any_element()
-                } else {
-                    div()
-                        .p_2()
-                        .size_full()
-                        .child(
-                            div()
-                                .relative()
-                                .size_full()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .bg(rgb(PANEL))
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            img(right.path.clone())
-                                                .object_fit(gpui::ObjectFit::Contain)
-                                                .max_w_full()
-                                                .max_h_full(),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            img(left.path.clone())
-                                                .object_fit(gpui::ObjectFit::Contain)
-                                                .max_w_full()
-                                                .max_h_full()
-                                                .opacity(0.5),
-                                        ),
-                                ),
-                        )
-                        .into_any_element()
-                }
-            }
-            ImageMode::Heat => match this.heat.as_ref() {
-                Some(heat) => div()
+    let body = match this.image_mode {
+        ImageMode::Side => div()
+            .flex()
+            .gap_2()
+            .p_2()
+            .size_full()
+            .child(image_pane("左侧", left))
+            .child(image_pane("右侧", right))
+            .into_any_element(),
+        ImageMode::Overlay => {
+            if left.missing || right.missing {
+                div()
+                    .p_4()
+                    .text_sm()
+                    .text_color(rgb(DIM))
+                    .child("两侧都要有图片才能叠加")
+                    .into_any_element()
+            } else {
+                div()
                     .p_2()
                     .size_full()
                     .child(
                         div()
-                            .flex()
+                            .relative()
                             .size_full()
-                            .items_center()
-                            .justify_center()
                             .rounded_md()
                             .border_1()
                             .border_color(rgb(BORDER))
                             .bg(rgb(PANEL))
                             .overflow_hidden()
                             .child(
-                                img(heat.path.clone())
-                                    .object_fit(gpui::ObjectFit::Contain)
-                                    .max_w_full()
-                                    .max_h_full(),
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(right.path.clone())
+                                            .object_fit(gpui::ObjectFit::Contain)
+                                            .max_w_full()
+                                            .max_h_full(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(left.path.clone())
+                                            .object_fit(gpui::ObjectFit::Contain)
+                                            .max_w_full()
+                                            .max_h_full()
+                                            .opacity(0.5),
+                                    ),
                             ),
                     )
-                    .into_any_element(),
-                None => div()
-                    .p_4()
-                    .text_sm()
-                    .text_color(rgb(DIM))
-                    .child("正在算热力图…")
-                    .into_any_element(),
-            },
-        };
+                    .into_any_element()
+            }
+        }
+        ImageMode::Heat => match this.heat.as_ref() {
+            Some(heat) => div()
+                .p_2()
+                .size_full()
+                .child(
+                    div()
+                        .flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .bg(rgb(PANEL))
+                        .overflow_hidden()
+                        .child(
+                            img(heat.path.clone())
+                                .object_fit(gpui::ObjectFit::Contain)
+                                .max_w_full()
+                                .max_h_full(),
+                        ),
+                )
+                .into_any_element(),
+            None => div()
+                .p_4()
+                .text_sm()
+                .text_color(rgb(DIM))
+                .child("正在算热力图…")
+                .into_any_element(),
+        },
+    };
 
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(chip(ImageMode::Side))
-                    .child(chip(ImageMode::Overlay))
-                    .child(chip(ImageMode::Heat))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(DIM))
-                            .child(SharedString::from(note)),
-                    ),
-            )
-            .child(div().flex_1().min_h_0().child(body))
-            .into_any_element()
-    }
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .child(chip(ImageMode::Side))
+                .child(chip(ImageMode::Overlay))
+                .child(chip(ImageMode::Heat))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(SharedString::from(note)),
+                ),
+        )
+        .child(div().flex_1().min_h_0().child(body))
+        .into_any_element()
+}
 
-    /// 切图片看法；第一次要看热力图时去后台算。
+/// 切图片看法；第一次要看热力图时去后台算。
 fn set_image_mode(this: &mut Fcmp, mode: ImageMode, cx: &mut Context<Fcmp>) {
     this.image_mode = mode;
     if mode != ImageMode::Heat || this.heat.is_some() {
-            cx.notify();
-            return;
-        }
+        cx.notify();
+        return;
+    }
     let Some(FileView::Image { left, right }) = this.file.as_ref() else {
         cx.notify();
         return;
     };
     if left.missing || right.missing {
         this.status = "两侧都要有图片才能算热力图".into();
-            cx.notify();
-            return;
-        }
-        let (left_path, right_path) = (left.path.clone(), right.path.clone());
-        let out_dir = std::env::temp_dir().join("fcmp-heat");
-        let task = cx
-            .background_executor()
-            .spawn(async move { fc_core::image_diff::heatmap(&left_path, &right_path, &out_dir) });
+        cx.notify();
+        return;
+    }
+    let (left_path, right_path) = (left.path.clone(), right.path.clone());
+    let out_dir = std::env::temp_dir().join("fcmp-heat");
+    let task = cx
+        .background_executor()
+        .spawn(async move { fc_core::image_diff::heatmap(&left_path, &right_path, &out_dir) });
     let token = this.token;
     cx.spawn(async move |this, cx| {
         let result = task.await;
@@ -7651,31 +7976,31 @@ fn set_image_mode(this: &mut Fcmp, mode: ImageMode, cx: &mut Context<Fcmp>) {
             }
             match result {
                 Ok(fc_core::image_diff::HeatResult::Ok(map)) => {
-                        this.status = format!("热力图已生成：{} 个像素不同", map.differing).into();
-                        this.heat = Some(HeatState {
-                            path: map.path.clone(),
-                            summary: format!(
-                                "{}×{} · {} 个像素不同（蓝少 → 红多）",
-                                map.width, map.height, map.differing
-                            ),
-                        });
-                    }
-                    Ok(fc_core::image_diff::HeatResult::SizeMismatch { left, right }) => {
-                        this.status = format!(
-                            "两张图尺寸不同（{}×{} vs {}×{}），没法逐像素比",
-                            left.0, left.1, right.0, right.1
-                        )
-                        .into();
-                    }
-                    Err(err) => this.status = format!("热力图失败：{err}").into(),
+                    this.status = format!("热力图已生成：{} 个像素不同", map.differing).into();
+                    this.heat = Some(HeatState {
+                        path: map.path.clone(),
+                        summary: format!(
+                            "{}×{} · {} 个像素不同（蓝少 → 红多）",
+                            map.width, map.height, map.differing
+                        ),
+                    });
                 }
-                cx.notify();
-            })
-            .ok();
+                Ok(fc_core::image_diff::HeatResult::SizeMismatch { left, right }) => {
+                    this.status = format!(
+                        "两张图尺寸不同（{}×{} vs {}×{}），没法逐像素比",
+                        left.0, left.1, right.0, right.1
+                    )
+                    .into();
+                }
+                Err(err) => this.status = format!("热力图失败：{err}").into(),
+            }
+            cx.notify();
         })
-        .detach();
-        cx.notify();
-    }
+        .ok();
+    })
+    .detach();
+    cx.notify();
+}
 
 /// 目录路径的上一层；盘根、UNC 共享根、相对路径都返回 `None`。
 fn parent_of_dir(value: &str) -> Option<String> {
@@ -7693,9 +8018,33 @@ fn parent_of_dir(value: &str) -> Option<String> {
 /// 临时诊断页（`FCMP_ICONS=1` 启动）：把全部图标按 56px 铺开，确认 gpui 能画出这些 SVG。
 fn icon_grid() -> AnyElement {
     const NAMES: [&str; 27] = [
-        "folder", "file", "merge", "refresh", "swap", "expand", "collapse", "copy-right",
-        "copy-left", "move-right", "move-left", "plus", "pencil", "trash", "eye", "undo", "redo",
-        "prev", "next", "sections", "numbers", "syntax", "filter", "save", "close", "up", "archive",
+        "folder",
+        "file",
+        "merge",
+        "refresh",
+        "swap",
+        "expand",
+        "collapse",
+        "copy-right",
+        "copy-left",
+        "move-right",
+        "move-left",
+        "plus",
+        "pencil",
+        "trash",
+        "eye",
+        "undo",
+        "redo",
+        "prev",
+        "next",
+        "sections",
+        "numbers",
+        "syntax",
+        "filter",
+        "save",
+        "close",
+        "up",
+        "archive",
     ];
     let mut grid = div().flex().flex_wrap().gap_3().p_4();
     for name in NAMES {
@@ -7740,7 +8089,13 @@ fn icon_grid() -> AnyElement {
                 .border_1()
                 .border_color(rgb(BORDER))
                 .text_color(rgb(FG))
-                .child(gpui::svg().path(path).w(px(56.0)).h(px(56.0)).text_color(rgb(FG)))
+                .child(
+                    gpui::svg()
+                        .path(path)
+                        .w(px(56.0))
+                        .h(px(56.0))
+                        .text_color(rgb(FG)),
+                )
                 .child(div().text_xs().text_color(rgb(DIM)).child(name)),
         );
     }
@@ -7812,10 +8167,20 @@ fn glyph_button(
         .items_center()
         .justify_center()
         .rounded_md()
-        .bg(if active { rgb(FIELD) } else { gpui::rgba(0x00000000) })
+        .bg(if active {
+            rgb(FIELD)
+        } else {
+            gpui::rgba(0x00000000)
+        })
         .text_color(rgb(color))
         .tooltip(move |_window, cx| cx.new(|_| Hint { text: tip.into() }).into())
-        .child(gpui::svg().path(icon).w(px(16.0)).h(px(16.0)).text_color(rgb(color)));
+        .child(
+            gpui::svg()
+                .path(icon)
+                .w(px(16.0))
+                .h(px(16.0))
+                .text_color(rgb(color)),
+        );
     if enabled {
         item = item
             .cursor_pointer()
@@ -7844,7 +8209,11 @@ fn seg_text(
         .items_center()
         .flex_shrink_0()
         .rounded_md()
-        .bg(if active { rgb(ACCENT) } else { gpui::rgba(0x00000000) })
+        .bg(if active {
+            rgb(ACCENT)
+        } else {
+            gpui::rgba(0x00000000)
+        })
         .text_xs()
         .text_color(rgb(if active { FG } else { DIM }))
         .cursor_pointer()
@@ -8052,7 +8421,11 @@ fn debug_event(line: &str) {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
     let path = std::env::temp_dir().join("fcmp-gpui-events.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = writeln!(file, "[{:>6} ms] {line}", start.elapsed().as_millis());
     }
 }
@@ -8115,7 +8488,11 @@ fn tree_row(
         }
     };
     let color = verdict_color(row.verdict);
-    let mark_color = if row.verdict == Verdict::Same { DIM } else { color };
+    let mark_color = if row.verdict == Verdict::Same {
+        DIM
+    } else {
+        color
+    };
     let indent = px(6.0 + row.depth as f32 * 14.0);
     let name = SharedString::from(if row.is_dir && !row.open && row.children > 0 {
         format!("{} （{} 项）", row.name, row.children)
@@ -8124,8 +8501,16 @@ fn tree_row(
     });
     let left_size = SharedString::from(human_size(row.left_size));
     let right_size = SharedString::from(human_size(row.right_size));
-    let left_time = SharedString::from(row.left_mtime.map(fc_core::fsutil::fmt_mtime).unwrap_or_default());
-    let right_time = SharedString::from(row.right_mtime.map(fc_core::fsutil::fmt_mtime).unwrap_or_default());
+    let left_time = SharedString::from(
+        row.left_mtime
+            .map(fc_core::fsutil::fmt_mtime)
+            .unwrap_or_default(),
+    );
+    let right_time = SharedString::from(
+        row.right_mtime
+            .map(fc_core::fsutil::fmt_mtime)
+            .unwrap_or_default(),
+    );
 
     let cell = |present: bool, size: &SharedString, mtime: &SharedString| -> AnyElement {
         if !present {
@@ -8178,16 +8563,21 @@ fn tree_row(
         .when(selected, |style| style.bg(rgb(0x25314a)))
         .when(marked && !selected, |style| style.bg(rgb(0x1e2a3d)))
         .hover(|style| style.bg(rgb(0x1f242d)))
-        .child(cell(row.verdict != Verdict::RightOnly, &left_size, &left_time))
+        .child(cell(
+            row.verdict != Verdict::RightOnly,
+            &left_size,
+            &left_time,
+        ))
         .child(div().w(px(1.0)).h(px(22.0)).bg(rgb(BORDER)))
-        .child(cell(row.verdict != Verdict::LeftOnly, &right_size, &right_time))
+        .child(cell(
+            row.verdict != Verdict::LeftOnly,
+            &right_size,
+            &right_time,
+        ))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                let (x, y) = (
-                    f32::from(event.position.x),
-                    f32::from(event.position.y),
-                );
+                let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
                 // 点的是左半栏还是右半栏，决定复制/移动只朝哪个方向。
                 let half = f32::from(window.viewport_size().width) / 2.0;
                 let side = if x < half { Side::Left } else { Side::Right };
@@ -8199,17 +8589,14 @@ fn tree_row(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
-                let (x, y) = (
-                    f32::from(event.position.x),
-                    f32::from(event.position.y),
-                );
+                let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
                 debug_event(&format!("row {index} right down at {x},{y}"));
                 this.open_menu(index, x, y, cx);
             }),
         )
         .into_any_element()
 }
-/// 文件视图的一行：左栏一行、右栏一行，行号各自独立，样式对齐 Tauri 版。
+/// 文件视图的一行：左栏一行、右栏一行，行号各自独立。
 impl Fcmp {
     /// 画一行，并接上「单击定位 / 双击就地编辑」。
     fn diff_row(
@@ -8252,9 +8639,8 @@ impl Fcmp {
                 _ => None,
             }
         };
-        let override_for = |side: Side, no: usize| -> Option<String> {
-            self.overrides.of(side).get(&no).cloned()
-        };
+        let override_for =
+            |side: Side, no: usize| -> Option<String> { self.overrides.of(side).get(&no).cloned() };
 
         let cell = |side: Side, no: Option<usize>, bg: Option<u32>, fallback: &str| -> AnyElement {
             let Some(no) = no else {
@@ -8305,7 +8691,8 @@ impl Fcmp {
                         if piece.changed {
                             span = span.bg(rgb(changed_bg));
                         }
-                        span.child(SharedString::from(piece.text)).into_any_element()
+                        span.child(SharedString::from(piece.text))
+                            .into_any_element()
                     })
                     .collect();
                 div()
@@ -8338,7 +8725,11 @@ impl Fcmp {
                         .flex_shrink_0()
                         .text_right()
                         .text_xs()
-                        .text_color(rgb(if override_for(side, no).is_some() { 0xe0b050 } else { DIM }))
+                        .text_color(rgb(if override_for(side, no).is_some() {
+                            0xe0b050
+                        } else {
+                            DIM
+                        }))
                         .child(SharedString::from(no.to_string())),
                 );
             }
@@ -8518,7 +8909,10 @@ fn main() {
     // Must happen before any window exists, or the layout is drawn at monitor
     // scale inside a window that was sized for unaware pixels.
     dpi::enable_per_monitor();
-    debug_event(&format!("--- start {:?}", std::env::args().skip(1).collect::<Vec<_>>()));
+    debug_event(&format!(
+        "--- start {:?}",
+        std::env::args().skip(1).collect::<Vec<_>>()
+    ));
 
     // 单实例：已经有窗口在跑就把路径交给它，自己不开窗直接退出。
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -8528,66 +8922,36 @@ fn main() {
         return;
     }
 
-    Application::new().with_assets(icons::Icons).run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+    Application::new()
+        .with_assets(icons::Icons)
+        .run(|cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
 
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("fcmp · 文件与目录比较")),
-                    // 系统标题栏关掉，改由 `Fcmp::title_bar` 自己画：明色主题下
-                    // 才不会出现一条深色的系统标题栏。
-                    appears_transparent: true,
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(SharedString::from("fcmp · 文件与目录比较")),
+                        // 系统标题栏关掉，改由 `Fcmp::title_bar` 自己画：明色主题下
+                        // 才不会出现一条深色的系统标题栏。
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
-            |window, cx| {
-                let app = cx.new(Fcmp::new);
-                window.focus(&app.read(cx).focus);
-                app
-            },
-        )
-        .expect("open the fcmp window");
-        cx.activate(true);
-    });
+                },
+                |window, cx| {
+                    let app = cx.new(Fcmp::new);
+                    window.focus(&app.read(cx).focus);
+                    app
+                },
+            )
+            .expect("open the fcmp window");
+            cx.activate(true);
+        });
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

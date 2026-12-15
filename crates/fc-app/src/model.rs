@@ -2,15 +2,15 @@
 //!
 //! The GUI shell is thin on purpose: rows and diff lines are built here from
 //! `fc-core` results, so the same state can be tested without opening a window
-//! and a second renderer (the Tauri build) can reuse the same shapes.
+//! so any renderer (tests, the CLI report) can reuse the same shapes.
 
 use std::collections::HashSet;
 use std::path::Path;
 
+use fc_core::TextFile;
 use fc_core::dircmp::DirSession;
 use fc_core::dirdiff::Status;
-use fc_core::inline::{inline_segments, Segment};
-use fc_core::TextFile;
+use fc_core::inline::{Segment, inline_segments};
 
 /// Rows requested per folder when the tree is flattened. A folder bigger than
 /// this is shown truncated rather than flooding the window.
@@ -81,12 +81,7 @@ pub fn build_rows(session: &mut DirSession, expanded: &HashSet<String>, out: &mu
     walk(session, expanded, "", out);
 }
 
-fn walk(
-    session: &mut DirSession,
-    expanded: &HashSet<String>,
-    rel: &str,
-    out: &mut Vec<TreeRow>,
-) {
+fn walk(session: &mut DirSession, expanded: &HashSet<String>, rel: &str, out: &mut Vec<TreeRow>) {
     if out.len() >= MAX_ROWS {
         return;
     }
@@ -267,7 +262,11 @@ pub fn build_diff(left: &Path, right: &Path) -> FileDiff {
 }
 
 /// 把两段文本按行对齐成 `FileDiff`；Word 段落、docx 正文等非纯文本来源也走这里。
-pub fn diff_from_lines(left_lines: Vec<String>, right_lines: Vec<String>, truncated: bool) -> FileDiff {
+pub fn diff_from_lines(
+    left_lines: Vec<String>,
+    right_lines: Vec<String>,
+    truncated: bool,
+) -> FileDiff {
     let (left_lines, right_lines) = (trim_tail(left_lines), trim_tail(right_lines));
     let left_slice = &left_lines[..left_lines.len().min(ALIGN_LIMIT)];
     let right_slice = &right_lines[..right_lines.len().min(ALIGN_LIMIT)];
@@ -406,8 +405,7 @@ pub fn pair_inline(lines: &mut [DiffLine]) {
             .min(PAIR_LIMIT);
         for k in 0..pairs {
             let (l, r) = (removed_start + k, added_start + k);
-            let (left_segments, right_segments) =
-                inline_segments(&lines[l].text, &lines[r].text);
+            let (left_segments, right_segments) = inline_segments(&lines[l].text, &lines[r].text);
             lines[l].segments = Some(left_segments);
             lines[r].segments = Some(right_segments);
         }
@@ -485,7 +483,9 @@ mod tests {
 
     #[test]
     fn long_same_runs_collapse_into_gaps() {
-        let mut lines: Vec<DiffLine> = (0..10).map(|ix| line(LineKind::Same, &format!("s{ix}"))).collect();
+        let mut lines: Vec<DiffLine> = (0..10)
+            .map(|ix| line(LineKind::Same, &format!("s{ix}")))
+            .collect();
         lines.push(line(LineKind::Removed, "old"));
         lines.push(line(LineKind::Added, "new"));
         lines.extend((0..10).map(|ix| line(LineKind::Same, &format!("t{ix}"))));
@@ -507,7 +507,9 @@ mod tests {
 
     #[test]
     fn expanded_gap_shows_its_lines() {
-        let mut lines: Vec<DiffLine> = (0..6).map(|ix| line(LineKind::Same, &format!("s{ix}"))).collect();
+        let mut lines: Vec<DiffLine> = (0..6)
+            .map(|ix| line(LineKind::Same, &format!("s{ix}")))
+            .collect();
         lines.push(line(LineKind::Added, "new"));
         let mut expanded = HashSet::new();
         expanded.insert(0);
@@ -518,13 +520,11 @@ mod tests {
 
     #[test]
     fn identical_files_stay_flat() {
-        let lines: Vec<DiffLine> = (0..20).map(|ix| line(LineKind::Same, &format!("s{ix}"))).collect();
+        let lines: Vec<DiffLine> = (0..20)
+            .map(|ix| line(LineKind::Same, &format!("s{ix}")))
+            .collect();
         let rows = sections(&lines, 3, &HashSet::new());
         assert_eq!(rows.len(), 20);
         assert!(rows.iter().all(|row| matches!(row, SectionRow::Line(_))));
     }
 }
-
-
-
-

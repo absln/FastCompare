@@ -11,7 +11,11 @@ fn report(left: &std::path::Path, right: &std::path::Path) -> DirReport {
 }
 
 fn status_of(report: &DirReport, rel: &str) -> Option<Status> {
-    report.entries.iter().find(|e| e.rel == rel).map(|e| e.status)
+    report
+        .entries
+        .iter()
+        .find(|e| e.rel == rel)
+        .map(|e| e.status)
 }
 
 fn entry<'a>(report: &'a DirReport, rel: &str) -> &'a fc_core::DirEntry {

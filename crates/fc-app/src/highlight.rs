@@ -23,7 +23,7 @@ pub enum Tone {
 }
 
 impl Tone {
-    /// 深色底上的配色，和 Tauri 版的高亮主题接近。
+    /// 深色底上的配色，接近常见编辑器的深色高亮主题。
     pub fn color(self) -> u32 {
         match self {
             Tone::Plain => 0xd7dae0,
@@ -134,22 +134,135 @@ const RUST_KEYWORDS: &[&str] = &[
 ];
 
 const C_KEYWORDS: &[&str] = &[
-    "auto", "bool", "break", "case", "catch", "char", "class", "const", "constexpr", "continue",
-    "default", "delete", "do", "double", "else", "enum", "explicit", "extern", "false", "final",
-    "float", "for", "friend", "goto", "if", "inline", "int", "interface", "long", "namespace",
-    "new", "nullptr", "operator", "override", "package", "private", "protected", "public",
-    "register", "return", "short", "signed", "sizeof", "static", "struct", "super", "switch",
-    "template", "this", "throw", "true", "try", "typedef", "typename", "union", "unsigned",
-    "using", "virtual", "void", "volatile", "while", "func", "var", "go", "defer", "chan", "map",
-    "range", "import", "extends", "implements", "throws", "val", "fun", "when", "object", "data",
+    "auto",
+    "bool",
+    "break",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "constexpr",
+    "continue",
+    "default",
+    "delete",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "explicit",
+    "extern",
+    "false",
+    "final",
+    "float",
+    "for",
+    "friend",
+    "goto",
+    "if",
+    "inline",
+    "int",
+    "interface",
+    "long",
+    "namespace",
+    "new",
+    "nullptr",
+    "operator",
+    "override",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "register",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "struct",
+    "super",
+    "switch",
+    "template",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typedef",
+    "typename",
+    "union",
+    "unsigned",
+    "using",
+    "virtual",
+    "void",
+    "volatile",
+    "while",
+    "func",
+    "var",
+    "go",
+    "defer",
+    "chan",
+    "map",
+    "range",
+    "import",
+    "extends",
+    "implements",
+    "throws",
+    "val",
+    "fun",
+    "when",
+    "object",
+    "data",
 ];
 
 const JS_KEYWORDS: &[&str] = &[
-    "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger",
-    "default", "delete", "do", "else", "export", "extends", "false", "finally", "for", "from",
-    "function", "if", "import", "in", "instanceof", "interface", "let", "new", "null", "of",
-    "return", "static", "super", "switch", "this", "throw", "true", "try", "type", "typeof",
-    "undefined", "var", "void", "while", "yield", "enum", "declare", "readonly", "as", "satisfies",
+    "async",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "from",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "of",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "type",
+    "typeof",
+    "undefined",
+    "var",
+    "void",
+    "while",
+    "yield",
+    "enum",
+    "declare",
+    "readonly",
+    "as",
+    "satisfies",
 ];
 
 const PY_KEYWORDS: &[&str] = &[
@@ -363,7 +476,8 @@ fn generic(lang: Lang, line: &str) -> Vec<Tok> {
                 && (chars[end].is_ascii_alphanumeric()
                     || chars[end] == '.'
                     || chars[end] == '_'
-                    || ((chars[end] == '+' || chars[end] == '-') && matches!(chars[end - 1], 'e' | 'E')))
+                    || ((chars[end] == '+' || chars[end] == '-')
+                        && matches!(chars[end - 1], 'e' | 'E')))
             {
                 end += 1;
             }
@@ -400,7 +514,11 @@ fn generic(lang: Lang, line: &str) -> Vec<Tok> {
 
         // 其它可见字符按标点处理，连续的标点合成一段。
         let mut end = i + 1;
-        while end < n && !chars[end].is_whitespace() && !is_ident(chars[end]) && !rules.quotes.contains(&chars[end]) {
+        while end < n
+            && !chars[end].is_whitespace()
+            && !is_ident(chars[end])
+            && !rules.quotes.contains(&chars[end])
+        {
             end += 1;
         }
         push(&mut out, i, end.min(n), Tone::Punct);
@@ -591,7 +709,11 @@ pub fn pieces(text: &str, toks: &[Tok], mask: Option<&[bool]>, plain: u32) -> Ve
     }
     let mut colors = vec![plain; chars.len()];
     for tok in toks {
-        for slot in colors.iter_mut().take(tok.end.min(chars.len())).skip(tok.start) {
+        for slot in colors
+            .iter_mut()
+            .take(tok.end.min(chars.len()))
+            .skip(tok.start)
+        {
             *slot = tok.tone.color();
         }
     }
@@ -693,7 +815,10 @@ mod tests {
     #[test]
     fn markdown_heading_and_code() {
         assert_eq!(tone_at("## 标题", Lang::Markdown, "## 标题"), Tone::Keyword);
-        assert_eq!(tone_at("看 `code` 就行", Lang::Markdown, "`code`"), Tone::Str);
+        assert_eq!(
+            tone_at("看 `code` 就行", Lang::Markdown, "`code`"),
+            Tone::Str
+        );
     }
 
     #[test]
@@ -705,7 +830,10 @@ mod tests {
         let rebuilt: String = pieces.iter().map(|piece| piece.text.clone()).collect();
         assert_eq!(rebuilt, text, "片段必须能拼回原文");
         assert!(pieces.iter().any(|piece| piece.changed));
-        assert_eq!(pieces.first().map(|piece| piece.color), Some(Tone::Keyword.color()));
+        assert_eq!(
+            pieces.first().map(|piece| piece.color),
+            Some(Tone::Keyword.color())
+        );
     }
 
     #[test]
