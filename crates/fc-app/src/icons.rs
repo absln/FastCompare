@@ -37,6 +37,7 @@ impl AssetSource for Icons {
             "icons/numbers.svg" => include_bytes!("../assets/icons/numbers.svg"),
             "icons/syntax.svg" => include_bytes!("../assets/icons/syntax.svg"),
             "icons/filter.svg" => include_bytes!("../assets/icons/filter.svg"),
+            "icons/deep.svg" => include_bytes!("../assets/icons/deep.svg"),
             "icons/save.svg" => include_bytes!("../assets/icons/save.svg"),
             "icons/close.svg" => include_bytes!("../assets/icons/close.svg"),
             "icons/up.svg" => include_bytes!("../assets/icons/up.svg"),

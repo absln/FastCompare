@@ -493,6 +493,14 @@ struct Fcmp {
     selected_side: Option<Side>,
     /// 选中文件的内容视图：文本 / 表格 / 图片 / 二进制，由 `fileview` 决定。
     file: Option<FileView>,
+    /// 目录比较是否逐字节校验内容。默认只比大小与修改时间（快、不读盘）；
+    /// 打开后后台线程把「大小相同」的文件再读一遍，界面在此期间照常可用。
+    deep: bool,
+    /// 后台扫描已经数到多少项（扫描 / 校验进度，状态行用它显示「还活着」）。
+    scan_progress: Arc<std::sync::atomic::AtomicUsize>,
+    /// 正在跑的那次比较的中止开关；「停止」按钮把它置位，扫描线程在每个目录、
+    /// 每个待校验文件上检查它。
+    cancel_scan: Option<Arc<AtomicBool>>,
     /// 当前标签是「两个文件直接比」，没有目录会话，两侧就是路径框里的那两个文件。
     pair: bool,
     status: SharedString,
@@ -621,6 +629,10 @@ impl Fcmp {
             selected_side: None,
             file: None,
             pair: false,
+            // 默认快速比较；`FCMP_DIR_DEEP=1` 用来验收逐字节那一档。
+            deep: std::env::var("FCMP_DIR_DEEP").is_ok(),
+            scan_progress: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            cancel_scan: None,
             status: "填写左右路径后按回车或点「比较」".into(),
             busy: false,
             picking: false,
@@ -1347,32 +1359,118 @@ impl Fcmp {
         self.expanded.clear();
         self.status = "正在读取首层…".into();
         self.editing = None;
+        self.scan_progress
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let counted = self.scan_progress.clone();
+        // 一次比较一个中止开关：工具栏「停止」置位，两侧扫描各自在循环里检查。
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_scan = Some(cancel.clone());
+        let cancel_left = cancel.clone();
+        let cancel_right = cancel.clone();
 
         let shallow_left = left.clone();
         let shallow_right = right.clone();
         let shallow = cx.background_executor().spawn(async move {
+            // 首层只要名字，永远不读文件内容。
             dircmp::open_shallow(
                 &shallow_left,
                 &shallow_right,
-                DirOptions::plain(),
+                DirOptions {
+                    ignore_git: true,
+                    content_check: false,
+                },
                 SCAN_LIMIT,
-                Arc::new(AtomicBool::new(false)),
+                cancel_left,
                 &mut |_| {},
             )
             .map_err(|err| err.to_string())
         });
 
+        // 第二遍：完整清单（只有元数据）。逐字节校验也在这里跑——它本来就在
+        // 后台线程上，界面拿首层先展示，扫描期间照样能点、能展开。
+        let deep = self.deep;
+        let progress = counted.clone();
         let full = cx.background_executor().spawn(async move {
             dircmp::open(
                 &left,
                 &right,
-                DirOptions::plain(),
+                DirOptions {
+                    ignore_git: true,
+                    content_check: deep,
+                },
                 SCAN_LIMIT,
-                Arc::new(AtomicBool::new(false)),
-                &mut |_| {},
+                cancel_right,
+                &mut |step| {
+                    progress.store(step.scanned, std::sync::atomic::Ordering::Relaxed);
+                },
             )
             .map_err(|err| err.to_string())
         });
+
+        // 扫描期间每 400ms 把「已扫多少项」写到状态行：既是进度，也让人一眼看出
+        // 界面没死（后台线程在跑，按钮照样能点）。
+        let ticker = self.scan_progress.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(400))
+                    .await;
+                let stop = this
+                    .update(cx, |this, cx| {
+                        if !this.busy || this.token != token {
+                            return true;
+                        }
+                        let n = ticker.load(Ordering::Relaxed);
+                        let stopping = this
+                            .cancel_scan
+                            .as_ref()
+                            .is_some_and(|cancel| cancel.load(Ordering::Relaxed));
+                        if stopping {
+                            this.status = "正在中止比较…".into();
+                            cx.notify();
+                            return false;
+                        }
+                        if n > 0 {
+                            this.status = if this.deep {
+                                format!("后台扫描 / 逐字节校验：{n} 项…").into()
+                            } else {
+                                format!("后台扫描：{n} 项…").into()
+                            };
+                            cx.notify();
+                        }
+                        false
+                    })
+                    .unwrap_or(true);
+                if stop {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // 截图 / 验收用：`FCMP_DEBUG_STOP=2000` 在开始比较 2 秒后自动点一次「停止」。
+        let stop_after = std::env::var("FCMP_DEBUG_STOP")
+            .ok()
+            .and_then(|ms| ms.parse::<u64>().ok());
+        if let Some(ms) = stop_after {
+            static STOPPED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !STOPPED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(ms))
+                        .await;
+                    this.update(cx, |this, cx| {
+                        if this.busy {
+                            this.stop_scan(cx);
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
+        debug_event("spawned: 两遍扫描都发出去了");
 
         cx.spawn(async move |this, cx| {
             let first = shallow.await;
@@ -1382,6 +1480,7 @@ impl Fcmp {
                 }
                 match first {
                     Ok(session) => {
+                        debug_event("shallow-ok: 首层已挂上");
                         this.status = format!("首层 {} 项，后台继续扫描…", session.left_total)
                             .replace("{} 项", "")
                             .into();
@@ -1395,8 +1494,23 @@ impl Fcmp {
                         this.rebuild_rows();
                     }
                     Err(err) => {
-                        this.status = format!("无法读取：{err}").into();
                         this.busy = false;
+                        let cancelled = err.contains("取消");
+                        debug_event(if cancelled {
+                            "shallow-cancelled: 首层被中止"
+                        } else {
+                            "shallow-err: 首层读不出来"
+                        });
+                        this.status = if cancelled {
+                            "已中止比较（已经扫出来的行还留着）".into()
+                        } else {
+                            format!("无法读取：{err}").into()
+                        };
+                        if cancelled {
+                            // 中止后把指纹对齐到当下，否则「自动重新比较」会把这
+                            // 次中止当成外部改动，2 秒后又把扫描拉起来。
+                            this.stamp = this.stamp_now();
+                        }
                     }
                 }
                 cx.notify();
@@ -1410,16 +1524,23 @@ impl Fcmp {
                 }
                 match second {
                     Ok(session) => {
+                        debug_event("full-ok: 全量扫描完成");
                         let stats = session.stats();
+                        let mode = if session.content_check() {
+                            format!(" · 逐字节已校验 {} 个文件", session.content_read())
+                        } else {
+                            " · 快速比较（大小 + 修改时间）".to_string()
+                        };
                         this.status = format!(
-                            "左 {} 项 / 右 {} 项，{} 毫秒 · 相同 {}，不同 {}，仅左 {}，仅右 {}",
+                            "左 {} 项 / 右 {} 项，{} 毫秒 · 相同 {}，不同 {}，仅左 {}，仅右 {}{}",
                             session.left_total,
                             session.right_total,
                             session.elapsed_ms,
                             stats.same,
                             stats.different,
                             stats.left_only,
-                            stats.right_only
+                            stats.right_only,
+                            mode
                         )
                         .into();
                         this.session = Some(session);
@@ -1505,14 +1626,41 @@ impl Fcmp {
                             }
                         }
                     }
-                    Err(err) => this.status = format!("扫描失败：{err}").into(),
+                    Err(err) => {
+                        let cancelled = err.contains("取消");
+                        debug_event(if cancelled {
+                            "full-cancelled: 全量扫描被中止"
+                        } else {
+                            "full-err: 全量扫描失败"
+                        });
+                        this.status = if cancelled {
+                            "已中止比较（已经扫出来的行还留着）".into()
+                        } else {
+                            format!("扫描失败：{err}").into()
+                        };
+                        if cancelled {
+                            // 同首层：让自动重新比较从「现在」重新算指纹。
+                            this.stamp = this.stamp_now();
+                        }
+                    }
                 }
                 this.busy = false;
+                this.cancel_scan = None;
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// 工具栏「停止」：置位中止开关，扫描线程在下一个目录 / 下一个待校验文件上退出。
+    fn stop_scan(&mut self, cx: &mut Context<Self>) {
+        let Some(cancel) = &self.cancel_scan else {
+            return;
+        };
+        cancel.store(true, Ordering::Relaxed);
+        self.status = "正在中止比较…".into();
+        cx.notify();
     }
 
     /// 扫描完成后把「切标签页 / 重启时记下的」展开目录套回去。
@@ -5828,6 +5976,31 @@ impl Fcmp {
         bar = bar
             .child(self.filter_box(cx))
             .child(sep())
+            // 逐字节校验：默认关闭（只比大小 + 修改时间，不读盘）。
+            .child(glyph_button(
+                "icons/deep.svg",
+                "dir-deep",
+                "逐字节校验内容（默认只比大小与修改时间；打开后后台读一遍，界面不卡）",
+                self.deep,
+                true,
+                |this, cx| {
+                    this.deep = !this.deep;
+                    this.start_scan(cx);
+                },
+                cx,
+            ))
+            // 扫描 / 校验在后台跑，「停止」随时中止；已经扫出来的行留着继续看。
+            .when(self.busy, |bar| {
+                bar.child(glyph_button(
+                    "icons/close.svg",
+                    "dir-stop",
+                    "中止比较",
+                    false,
+                    true,
+                    |this, cx| this.stop_scan(cx),
+                    cx,
+                ))
+            })
             .child(glyph_button(
                 "icons/expand.svg",
                 "dir-expand-all",

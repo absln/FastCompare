@@ -6,9 +6,10 @@
 //!
 //! 1. **scan** – walk both sides once, keep only name / kind / size / mtime per
 //!    entry, and report progress. No file is read, no content is compared.
-//! 2. **children** – compare one directory at a time, only the slice the caller
-//!    asks for. Content is read only for files on that slice, and only when the
-//!    caller left `content_check` on.
+//! 2. **verify**（可选）– 只在 `content_check` 打开时跑一遍：把「大小相同」的文件
+//!    逐个读一遍，结论缓存进 session。跑在后台线程上，界面同时已经能用首层。
+//! 3. **children** – compare one directory at a time, only the slice the caller
+//!    asks for. 只查缓存，**不读盘**——界面每次重绘都会调它。
 //!
 //! The window therefore holds one screen of rows, not one tree.
 
@@ -27,9 +28,6 @@ use crate::fsutil::{read_sorted, MAX_DEPTH};
 
 const CHUNK: usize = 64 * 1024;
 const MINOR_TOLERANCE_MS: i64 = 2_000;
-/// Content is read for at most this many files per page request. The rest keep
-/// their size/mtime verdict and are reported as deferred.
-const CONTENT_LIMIT_PER_PAGE: usize = 1_000;
 /// Progress is reported at most every this many entries.
 const PROGRESS_STEP: usize = 1_024;
 
@@ -106,6 +104,9 @@ pub struct DirSession {
     right_subtree: HashMap<String, usize>,
     left_dirs: HashSet<String>,
     right_dirs: HashSet<String>,
+    /// 逐字节校验过的文件：`true` 表示两侧内容相同。只有 `content_check` 打开时才会填；
+    /// 没填的文件按「大小相同就算相同」处理——界面读 `children` 时**不做任何磁盘 I/O**。
+    content: HashMap<String, bool>,
     /// Size/mtime verdict for every directory, computed bottom-up at scan time.
     dir_status: HashMap<String, Status>,
     stats: DirStats,
@@ -470,17 +471,94 @@ fn open_with_depth(
         right_subtree: right_scan.subtree,
         left_dirs: left_scan.dirs,
         right_dirs: right_scan.dirs,
+        content: HashMap::new(),
         dir_status: HashMap::new(),
         stats: DirStats::default(),
         content_read: 0,
     };
     session.index_directories();
+    if opts.content_check && !session.shallow {
+        // 逐字节校验只跑这一遍，结果缓存在 session 里；界面展开目录时不再读盘。
+        // 大小不同的文件在索引阶段就已经判为不同，不会进这个循环。
+        let cancel = session.cancel.clone();
+        session.verify_contents(&cancel, progress);
+        session.index_directories();
+    }
     Ok(session)
 }
 
 impl DirSession {
+    /// 把所有「大小相同、还没校验过」的文件两两读一遍，结果记进 `content`。
+    ///
+    /// 这是唯一会读文件内容的入口，调用方要保证它在后台线程上跑（界面在
+    /// `background_executor` 里调 `open`，所以天然满足）。`progress` 报的是
+    /// 「已校验个数」，`side` 固定 Left，纯粹为了复用同一个回调类型。
+    pub fn verify_contents(
+        &mut self,
+        cancel: &Arc<AtomicBool>,
+        progress: &mut dyn FnMut(DirProgress),
+    ) {
+        if !self.left_root.is_dir() || !self.right_root.is_dir() {
+            // 归档没有可直接重开的路径，只能留着大小 + 时间的快速结论。
+            return;
+        }
+        let mut todo: Vec<String> = Vec::new();
+        for (rel, left) in &self.left {
+            let Some(right) = self.right.get(rel) else {
+                continue;
+            };
+            let by_name: HashMap<&str, &Child> =
+                right.iter().map(|c| (c.name.as_str(), c)).collect();
+            for a in left {
+                if a.is_dir {
+                    continue;
+                }
+                let Some(b) = by_name.get(a.name.as_str()) else {
+                    continue;
+                };
+                if b.is_dir || a.size != b.size {
+                    continue;
+                }
+                let child_rel = join_rel(rel, &a.name);
+                if self.content.contains_key(&child_rel) {
+                    continue;
+                }
+                todo.push(child_rel);
+            }
+        }
+        todo.sort();
+
+        let mut done = 0usize;
+        for rel in todo {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let same = same_bytes(
+                &self.left_root.join(&rel),
+                &self.right_root.join(&rel),
+                cancel,
+            )
+            .unwrap_or(false);
+            self.content.insert(rel, same);
+            done += 1;
+            if done.is_multiple_of(PROGRESS_STEP / 4) {
+                progress(DirProgress {
+                    side: Side::Left,
+                    scanned: done,
+                });
+            }
+        }
+        progress(DirProgress {
+            side: Side::Left,
+            scanned: done,
+        });
+        self.content_read = self.content.len();
+    }
+
     /// Walk the union tree bottom-up and give every folder a size/mtime verdict.
+    /// 统计与目录结论全部基于元数据 + 已缓存的逐字节结论，不读文件内容。
     fn index_directories(&mut self) {
+        self.stats = DirStats::default();
         // Empty folders have no children map entry, so the dir set is the
         // authority on which folders exist at all.
         let mut dirs: Vec<String> = self.left_dirs.iter().cloned().collect();
@@ -519,8 +597,9 @@ impl DirSession {
                             count_stat(&mut delta, status);
                         }
                         (Some(a), Some(b)) if !a.is_dir && !b.is_dir => {
-                            // Content is unknown here: equal size is provisionally same.
-                            let same = a.size == b.size;
+                            // 内容相同的结论来自逐字节校验的缓存；没校验过的按大小算。
+                            let same =
+                                a.size == b.size && self.content.get(&child_rel) != Some(&false);
                             if same {
                                 count_stat(&mut delta, Status::Same);
                                 if let (Some(x), Some(y)) = (a.mtime, b.mtime) {
@@ -574,6 +653,11 @@ impl DirSession {
         self.content_read
     }
 
+    /// 这个会话是否做了逐字节校验（构建它的 `DirOptions::content_check`）。
+    pub fn content_check(&self) -> bool {
+        self.opts.content_check
+    }
+
     /// Compare one directory, returning `offset..offset+limit` rows of it.
     pub fn children(&mut self, rel: &str, offset: usize, limit: usize) -> Result<DirPage, String> {
         if !rel.is_empty()
@@ -588,10 +672,7 @@ impl DirSession {
 
         let total = union_count(&self.left.get(rel), &self.right.get(rel));
         let mut entries = Vec::new();
-        let mut deferred = 0usize;
-        let mut content_read = 0usize;
-        let mut flips = 0usize;
-        let mut budget = CONTENT_LIMIT_PER_PAGE;
+        let deferred = 0usize;
 
         {
             let l = self.left.get(rel);
@@ -643,39 +724,19 @@ impl DirSession {
                         };
                     }
                     (Some(a), Some(b)) if !a.is_dir && !b.is_dir => {
-                        let same_size = a.size == b.size;
-                        status = if same_size {
+                        // 只查缓存：大小不同直接不同；大小相同看逐字节校验的结论，
+                        // 没校验过（快速模式）就按相同算。这里**不读盘**，界面每次重绘
+                        // 都会调进来，读盘会把 UI 线程卡死。
+                        let same = a.size == b.size && self.content.get(&child_rel) != Some(&false);
+                        status = if same {
                             Status::Same
                         } else {
                             Status::Different
                         };
-                        // Archives have no path on disk to reopen, so they keep
-                        // the quick verdict (size, then mtime) only.
-                        if same_size
-                            && self.opts.content_check
-                            && self.left_root.is_dir()
-                            && self.right_root.is_dir()
-                        {
-                            if budget == 0 {
-                                deferred += 1;
-                            } else {
-                                budget -= 1;
-                                content_read += 1;
-                                let same = same_bytes(
-                                    &self.left_root.join(&child_rel),
-                                    &self.right_root.join(&child_rel),
-                                    &self.cancel,
-                                )
-                                .unwrap_or(false);
-                                if same {
-                                    if let (Some(x), Some(y)) = (a.mtime, b.mtime) {
-                                        if (x - y).abs() > MINOR_TOLERANCE_MS {
-                                            minor = true;
-                                        }
-                                    }
-                                } else {
-                                    status = Status::Different;
-                                    flips += 1;
+                        if same {
+                            if let (Some(x), Some(y)) = (a.mtime, b.mtime) {
+                                if (x - y).abs() > MINOR_TOLERANCE_MS {
+                                    minor = true;
                                 }
                             }
                         }
@@ -713,15 +774,6 @@ impl DirSession {
                     provisional: is_dir,
                 });
             }
-        }
-
-        self.content_read += content_read;
-        if flips > 0 {
-            self.stats.same = self.stats.same.saturating_sub(flips);
-            self.stats.different += flips;
-            // The folder row in the parent page was rendered from size alone;
-            // now that a child is known different, correct it for the next read.
-            self.dir_status.insert(rel.to_string(), Status::Different);
         }
 
         Ok(DirPage {

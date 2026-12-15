@@ -111,6 +111,55 @@ fn same_size_but_different_bytes_is_only_caught_with_content_check() {
 }
 
 #[test]
+fn deep_check_reads_each_file_once_and_caches_the_verdict() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let left = temp.path().join("l");
+    let right = temp.path().join("r");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    fs::write(left.join("a.bin"), b"abcd").unwrap();
+    fs::write(right.join("a.bin"), b"abce").unwrap(); // 同大小、内容不同
+    fs::write(left.join("b.bin"), b"same").unwrap();
+    fs::write(right.join("b.bin"), b"same").unwrap(); // 同大小、内容相同
+    fs::write(left.join("c.bin"), b"long").unwrap();
+    fs::write(right.join("c.bin"), b"x").unwrap(); // 大小不同，不该被读
+
+    let mut s = open(&left, &right, DirOptions::plain());
+    assert!(s.content_check());
+    // 只有 a / b 需要逐字节读；c 一眼就能凭大小判掉。
+    assert_eq!(s.content_read(), 2);
+
+    let page = root(&mut s);
+    assert_eq!(by_name(&page, "a.bin").status, Status::Different);
+    assert_eq!(by_name(&page, "b.bin").status, Status::Same);
+    assert_eq!(by_name(&page, "c.bin").status, Status::Different);
+
+    // 再读几遍同一层：结论不变，也不会重新读盘（计数停在 2）。
+    for _ in 0..3 {
+        let page = root(&mut s);
+        assert_eq!(by_name(&page, "a.bin").status, Status::Different);
+        assert_eq!(s.content_read(), 2);
+    }
+
+    let stats = s.stats();
+    assert_eq!(stats.same, 1, "b.bin");
+    assert_eq!(stats.different, 2, "a.bin + c.bin");
+
+    let mut quick = open(
+        &left,
+        &right,
+        DirOptions {
+            ignore_git: true,
+            content_check: false,
+        },
+    );
+    assert!(!quick.content_check());
+    assert_eq!(quick.content_read(), 0);
+    let page = root(&mut quick);
+    assert_eq!(by_name(&page, "a.bin").status, Status::Same);
+}
+
+#[test]
 fn picking_offset_and_limit_pages_the_directory() {
     let temp = tempfile::TempDir::new().unwrap();
     let left = temp.path().join("l");
@@ -384,4 +433,62 @@ fn an_archive_and_a_folder_report_a_size_change() {
     let mut s = open(&archive, &folder, DirOptions::plain());
     let page = root(&mut s);
     assert_eq!(by_name(&page, "a.txt").status, Status::Different);
+}
+
+#[test]
+fn a_cancelled_scan_stops_before_it_finishes() {
+    let (_tmp, left, right) = pair();
+    // 中止开关一开始就是置位的：扫描应该在第一个目录帧上就退出，
+    // 返回 Interrupted，而不是把整棵树读完。
+    let cancel = Arc::new(AtomicBool::new(true));
+    let started = std::time::Instant::now();
+    let err = match dircmp::open(
+        &left,
+        &right,
+        DirOptions::plain(),
+        DEFAULT_LIMIT,
+        cancel,
+        &mut |_| {},
+    ) {
+        Ok(_) => panic!("a cancelled scan must not return a session"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(err.to_string(), "扫描已取消");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancelling should return at once, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_cancelled_deep_check_stops_before_it_verifies_everything() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    for ix in 0..8 {
+        let body = vec![b'a'; 1024];
+        fs::write(left.join(format!("f{ix}.bin")), &body).unwrap();
+        fs::write(right.join(format!("f{ix}.bin")), &body).unwrap();
+    }
+    // 逐字节校验那一步也要看中止开关：置位后 open 直接返回，不读任何内容。
+    let cancel = Arc::new(AtomicBool::new(true));
+    let err = match dircmp::open(
+        &left,
+        &right,
+        DirOptions {
+            ignore_git: true,
+            content_check: true,
+        },
+        DEFAULT_LIMIT,
+        cancel,
+        &mut |_| {},
+    ) {
+        Ok(_) => panic!("a cancelled deep check must not return a session"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
 }
