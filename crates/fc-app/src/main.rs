@@ -482,6 +482,11 @@ struct Fcmp {
     file: Option<FileView>,
     status: SharedString,
     busy: bool,
+    /// 正在开着「选目录 / 选归档」对话框，防止连点开出好几个。
+    picking: bool,
+    /// 从主页点「比较文件夹 / 比较归档」进来时连着开两侧对话框：
+    /// 左边选完自动接着选右边，省掉一次「选目录」。
+    chain_pick: bool,
     /// 键盘上下移动时把选中的行滚进视野。
     tree_scroll: UniformListScrollHandle,
     /// 同一次物理点击会被分发多次（GPUI 的重复投递），记下上一次按下用于去重。
@@ -526,6 +531,8 @@ struct Fcmp {
     pending_left: Option<String>,
     /// 会话列表与最近一次比较，整体对应 `%APPDATA%\fcmp\session.json`。
     saved: store::Saved,
+    /// 「主页」标签页开着：不显示任何比较，只摆新建入口和会话列表。
+    home: bool,
     /// 会话面板是否打开。
     show_sessions: bool,
     /// 会话面板里正在给当前比较起名字。
@@ -598,6 +605,8 @@ impl Fcmp {
             file: None,
             status: "填写左右路径后按回车或点「比较」".into(),
             busy: false,
+            picking: false,
+            chain_pick: false,
             tree_scroll: UniformListScrollHandle::new(),
             last_press: None,
             token: 0,
@@ -622,6 +631,7 @@ impl Fcmp {
             menu: None,
             pending_left: None,
             saved: store::Saved::default(),
+            home: false,
             show_sessions: false,
             naming: false,
             name_text: String::new(),
@@ -760,6 +770,15 @@ impl Fcmp {
         if verbs {
             app.accept_paths(verbatim, cx);
         }
+        // 手里没有任何要看的比较（没参数、也没恢复出两侧路径）时，落在「主页」上：
+        // 新建入口和会话列表都在那儿，不用再去猜右上角那个「会话」按钮。
+        app.home = app.left_path.trim().is_empty()
+            && app.right_path.trim().is_empty()
+            && app.merge.is_none()
+            && app.preview.is_none()
+            && app.saved.tabs.iter().all(|rec| {
+                rec.left.trim().is_empty() && rec.right.trim().is_empty()
+            });
         app.sync_tab();
         app.start_watch(cx);
         app
@@ -1025,7 +1044,13 @@ impl Fcmp {
     }
 
     fn switch_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index == self.active || index >= self.tabs.len() {
+        if index >= self.tabs.len() {
+            return;
+        }
+        // 从「主页」点回一个比较标签时要真的重扫一遍，所以先记下当时是不是在主页。
+        let from_home = self.home;
+        self.home = false;
+        if !from_home && index == self.active {
             return;
         }
         self.sync_tab();
@@ -1066,6 +1091,7 @@ impl Fcmp {
 
     fn new_tab(&mut self, cx: &mut Context<Self>) {
         self.sync_tab();
+        self.home = false;
         self.tabs.push(Tab {
             blank: true,
             ..Default::default()
@@ -4090,6 +4116,7 @@ impl Fcmp {
 
         self.show_sessions = false;
         self.naming = false;
+        self.home = false;
         self.sync_tab();
         self.tabs.push(Tab {
             left: session.left.clone(),
@@ -5061,27 +5088,37 @@ impl Fcmp {
         self.after_path_change(cx);
     }
 
-    /// 选目录：系统自带的文件夹对话框，和 Tauri 版同一套。
+    /// 选目录：系统自带的文件夹对话框。
+    ///
+    /// 对话框一定要丢到**自己起的线程**上去开：
+    /// - 不能在界面线程上同步开。`rfd` 会在调用它的线程上跑 `IFileDialog::Show` 的
+    ///   模态消息循环，这个时候 gpui 自己的消息泵还在跑；只要有任何排队中的任务
+    ///   （比如扫描完成回填）在这个嵌套循环里被派发，就会重入 `App` 撞上
+    ///   `RefCell already borrowed`，panic 落在不能 unwind 的地方，进程直接 abort。
+    ///   这也正是「点取消 / 打开对话框后应用退出」的真因。
+    /// - 也不能用 `cx.background_executor()`。gpui 的工作线程不是 STA 单元，rfd 的
+    ///   `init_com` 直接失败，`pick_folder()` 立刻返回 `None`，对话框根本不会出现。
     fn pick_dir(&mut self, side: Side, cx: &mut Context<Self>) {
         let current = match side {
             Side::Left => self.left_path.clone(),
             Side::Right => self.right_path.clone(),
         };
-        let mut dialog = rfd::FileDialog::new().set_title("选择目录");
         let trimmed = current.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
-            dialog = dialog.set_directory(trimmed);
-        }
-        let Some(picked) = dialog.pick_folder() else {
-            return;
+        let start = if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+            Some(PathBuf::from(trimmed))
+        } else {
+            None
         };
-        let picked = picked.to_string_lossy().to_string();
-        match side {
-            Side::Left => self.left_path = picked.clone(),
-            Side::Right => self.right_path = picked.clone(),
-        }
-        self.status = format!("选到 {picked}").into();
-        self.after_path_change(cx);
+        self.pick_offscreen(cx, "选择目录", false, start, move |this, chosen, cx| {
+            let picked = chosen.to_string_lossy().to_string();
+            match side {
+                Side::Left => this.left_path = picked.clone(),
+                Side::Right => this.right_path = picked.clone(),
+            }
+            this.status = format!("选到 {picked}").into();
+            this.after_path_change(cx);
+            this.chain_next(side, false, cx);
+        });
     }
 
     /// 选一个归档（zip / rar / 7z）当目录一侧来比。
@@ -5091,25 +5128,127 @@ impl Fcmp {
             Side::Right => self.right_path.clone(),
         };
         let trimmed = current.trim();
-        let mut dialog = rfd::FileDialog::new()
-            .set_title("选择归档（zip / rar / 7z）")
-            .add_filter("归档", &["zip", "rar", "7z", "jar", "apk", "war", "docx", "xlsx", "pptx"]);
         let start = Path::new(trimmed);
-        if start.is_dir() {
-            dialog = dialog.set_directory(start);
-        } else if let Some(parent) = start.parent().filter(|p| p.is_dir()) {
-            dialog = dialog.set_directory(parent);
-        }
-        let Some(picked) = dialog.pick_file() else {
-            return;
+        let start = if start.is_dir() {
+            Some(start.to_path_buf())
+        } else {
+            start
+                .parent()
+                .filter(|parent| parent.is_dir())
+                .map(|parent| parent.to_path_buf())
         };
-        let picked = picked.to_string_lossy().to_string();
-        match side {
-            Side::Left => self.left_path = picked.clone(),
-            Side::Right => self.right_path = picked.clone(),
+        self.pick_offscreen(
+            cx,
+            "选择归档（zip / rar / 7z）",
+            true,
+            start,
+            move |this, chosen, cx| {
+                let picked = chosen.to_string_lossy().to_string();
+                match side {
+                    Side::Left => this.left_path = picked.clone(),
+                    Side::Right => this.right_path = picked.clone(),
+                }
+                this.status = format!("归档 {picked}").into();
+                this.after_path_change(cx);
+                this.chain_next(side, true, cx);
+            },
+        );
+    }
+
+    /// 在独立线程上开一次 rfd 对话框，选完回前台交给 `done`。
+    ///
+    /// 取消（对话框返回 `None`）时什么都不动，只把状态行恢复成打开之前的内容。
+    /// `picking` 挡住连点：对话框开着的时候再点按钮不会再开第二个。
+    fn pick_offscreen(
+        &mut self,
+        cx: &mut Context<Self>,
+        title: &'static str,
+        archives: bool,
+        start: Option<PathBuf>,
+        done: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+    ) {
+        if self.picking {
+            return;
         }
-        self.status = format!("归档 {picked}").into();
-        self.after_path_change(cx);
+        self.picking = true;
+        let previous = self.status.clone();
+        self.status = if archives {
+            "正在选择归档…".into()
+        } else {
+            "正在选择目录…".into()
+        };
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title(title);
+            if let Some(dir) = start {
+                dialog = dialog.set_directory(dir);
+            }
+            let picked = if archives {
+                dialog
+                    .add_filter(
+                        "归档",
+                        &["zip", "rar", "7z", "jar", "apk", "war", "docx", "xlsx", "pptx"],
+                    )
+                    .pick_file()
+            } else {
+                dialog.pick_folder()
+            };
+            tx.send(picked).ok();
+        });
+
+        cx.spawn(async move |this, cx| {
+            let picked = loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                match rx.try_recv() {
+                    Ok(picked) => break Some(picked),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    // 线程没了（不该发生）：当成取消，免得 `picking` 一直卡住。
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
+                }
+            };
+            this.update(cx, |this, cx| {
+                this.picking = false;
+                match picked {
+                    Some(Some(chosen)) => done(this, chosen, cx),
+                    // 取消：路径不动，只把状态行恢复。
+                    _ => {
+                        this.status = previous.clone();
+                        this.chain_pick = false;
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 主页「比较文件夹 / 比较归档」的连选：一侧选完，另一侧还空着就接着开对话框。
+    fn chain_next(&mut self, done: Side, archives: bool, cx: &mut Context<Self>) {
+        if !self.chain_pick {
+            return;
+        }
+        let other = match done {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        };
+        let other_empty = match other {
+            Side::Left => self.left_path.trim().is_empty(),
+            Side::Right => self.right_path.trim().is_empty(),
+        };
+        if !other_empty {
+            self.chain_pick = false;
+            return;
+        }
+        if archives {
+            self.pick_archive(other, cx);
+        } else {
+            self.pick_dir(other, cx);
+        }
     }
 
     /// 改完一侧路径后：另一侧也有路径就直接比较，否则只更新界面。
@@ -5854,6 +5993,301 @@ impl Fcmp {
     }
 
     /// 比较标签页：同时开多个比较，点标题切换，× 关掉，「+」新建。
+    /// 主页：左边新建入口（文件夹 / 归档 / 三方合并 / 空白比较），右边会话列表。
+    fn home_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        // 一张「新建比较」卡片：点一下就走对应动作。
+        let card = |id: &'static str,
+                    icon: &'static str,
+                    title: &'static str,
+                    hint: &'static str,
+                    act: fn(&mut Self, &mut Context<Self>),
+                    cx: &mut Context<Self>| -> AnyElement {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(PANEL))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x1f232b)).border_color(rgb(ACCENT)))
+                .child(
+                    gpui::svg()
+                        .path(icon)
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_shrink_0()
+                        .text_color(rgb(ACCENT)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(div().text_sm().text_color(rgb(FG)).child(title))
+                        .child(div().text_xs().text_color(rgb(DIM)).child(hint)),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| act(this, cx)),
+                )
+                .into_any_element()
+        };
+
+        let mut sessions: Vec<AnyElement> = Vec::new();
+        for session in self.saved.sessions.iter().take(20) {
+            let id = session.id.clone();
+            let title = SharedString::from(session.title());
+            let paths = SharedString::from(format!("{}  →  {}", session.left, session.right));
+            let when = SharedString::from(if session.updated > 0 {
+                fc_core::fsutil::fmt_mtime(session.updated * 1000)
+            } else {
+                String::new()
+            });
+            sessions.push(
+                div()
+                    .id(SharedString::from(format!("home-session-{id}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(0x22262e))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x1f232b)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            let id = id.clone();
+                            move |this, _event, _window, cx| this.open_session(&id, cx)
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(FG))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(paths),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(when),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("home-session-del-{id}")))
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded_sm()
+                            .text_color(rgb(DIM))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                            .child("×")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener({
+                                    let id = id.clone();
+                                    move |this, _event, _window, cx| this.delete_session(&id, cx)
+                                }),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let can_save = !self.left_path.trim().is_empty() && !self.right_path.trim().is_empty();
+        let mut session_head = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(div().flex_1().text_sm().text_color(rgb(FG)).child("会话"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(format!(
+                        "{} 条",
+                        self.saved.sessions.len()
+                    ))),
+            );
+        if can_save {
+            session_head = session_head.child(
+                div()
+                    .id("home-session-save")
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(rgb(ACCENT))
+                    .text_xs()
+                    .text_color(rgb(FG))
+                    .cursor_pointer()
+                    .child("保存当前比较")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.show_sessions = true;
+                            this.naming = true;
+                            this.name_text.clear();
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .bg(rgb(BG))
+            .p_6()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w(px(340.0))
+                    .flex_shrink_0()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_lg().text_color(rgb(FG)).child("新建比较"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .child("选一对文件夹、一个归档，或者三份文件做合并。"),
+                            ),
+                    )
+                    .child(card(
+                        "home-new-dir",
+                        "icons/folder.svg",
+                        "比较文件夹",
+                        "选左、右两个目录，按行比对差异",
+                        |this, cx| {
+                            this.home = false;
+                            this.new_tab(cx);
+                            this.chain_pick = true;
+                            this.pick_dir(Side::Left, cx);
+                        },
+                        cx,
+                    ))
+                    .child(card(
+                        "home-new-archive",
+                        "icons/archive.svg",
+                        "比较归档",
+                        "zip / rar / 7z 当目录比，或比归档里的文件",
+                        |this, cx| {
+                            this.home = false;
+                            this.new_tab(cx);
+                            this.chain_pick = true;
+                            this.pick_archive(Side::Left, cx);
+                        },
+                        cx,
+                    ))
+                    .child(card(
+                        "home-new-merge",
+                        "icons/merge.svg",
+                        "三方合并",
+                        "基准 / 左 / 右三份文件，逐处合并冲突",
+                        |this, cx| {
+                            this.home = false;
+                            this.new_tab(cx);
+                            this.merge_base.clear();
+                            this.merge_left.clear();
+                            this.merge_right.clear();
+                            this.merge = None;
+                            this.view = View::Merge;
+                            this.status = "填基准、左、右三份文件后点「合并」".into();
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(card(
+                        "home-new-blank",
+                        "icons/plus.svg",
+                        "空白比较",
+                        "自己填路径，也可以把文件直接拖进来",
+                        |this, cx| {
+                            this.home = false;
+                            this.new_tab(cx);
+                        },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .ml_6()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .overflow_hidden()
+                    .child(session_head)
+                    .child(if sessions.is_empty() {
+                        div()
+                            .px_3()
+                            .py_6()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child("还没有保存过会话。比较完一对路径后点「会话 → 保存当前比较」，下次从这里一键打开。")
+                            .into_any_element()
+                    } else {
+                        div().flex().flex_col().children(sessions).into_any_element()
+                    })
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child("数据在 %APPDATA%\\fcmp\\session.json"),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut bar = div()
             .flex()
@@ -5865,8 +6299,54 @@ impl Fcmp {
             .bg(rgb(BG))
             .overflow_hidden();
 
+        // 最左边常驻一个「主页」：会话列表和新建入口都在那一页，不会找不到。
+        bar = bar.child(
+            div()
+                .id("cmp-tab-home")
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .px_2()
+                .py_1()
+                .rounded_t_md()
+                .border_1()
+                .border_color(if self.home {
+                    rgb(BORDER)
+                } else {
+                    gpui::rgba(0x00000000)
+                })
+                .bg(if self.home { rgb(PANEL) } else { rgb(0x14171c) })
+                .text_color(rgb(if self.home { FG } else { DIM }))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x1f232b)))
+                .child(
+                    gpui::svg()
+                        .path("icons/home.svg")
+                        .w(px(13.0))
+                        .h(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(rgb(if self.home { ACCENT } else { DIM })),
+                )
+                .child(SharedString::from("主页"))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        if !this.home {
+                            this.sync_tab();
+                            this.home = true;
+                            this.show_sessions = false;
+                            this.status = "主页：选一对路径开始比较，或点开下面的会话".into();
+                            this.persist();
+                            cx.notify();
+                        }
+                    }),
+                ),
+        );
+
         for (index, tab) in self.tabs.iter().enumerate() {
-            let active = index == self.active;
+            let active = index == self.active && !self.home;
             let title = SharedString::from(tab.title());
             let mut chip = div()
                 .id(("cmp-tab", index))
@@ -7938,6 +8418,36 @@ impl Render for Fcmp {
         if std::env::temp_dir().join("fcmp-icons.flag").exists() {
             return icon_grid();
         }
+        // `FCMP_DEBUG_PICK=dir|archive`：进界面自动开一次选择对话框，用来脚本化验收
+        // 「点取消不退出」（往对话框发 IDCANCEL 即可，见 docs/GPUI-界面.md）。
+        if let Ok(spec) = std::env::var("FCMP_DEBUG_PICK") {
+            static PICKED: AtomicBool = AtomicBool::new(false);
+            if !PICKED.swap(true, Ordering::SeqCst) {
+                match spec.as_str() {
+                    "dir" => {
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(700))
+                                .await;
+                            this.update(cx, |this, cx| this.pick_dir(Side::Left, cx))
+                                .ok();
+                        })
+                        .detach();
+                    }
+                    "archive" => {
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(700))
+                                .await;
+                            this.update(cx, |this, cx| this.pick_archive(Side::Right, cx))
+                                .ok();
+                        })
+                        .detach();
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut root = div()
             .relative()
             .flex()
@@ -7956,22 +8466,28 @@ impl Render for Fcmp {
                 }),
             )
             .child(self.title_bar(cx))
-            .child(self.tab_bar(cx))
-            .child(self.toolbar(cx))
-            .child(self.main_toolbar(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(match self.view {
-                        View::Dir => self.dir_table(cx),
-                        View::File => self.file_view(cx),
-                        View::Merge => self.merge_view(cx),
-                    }),
-            );
+            .child(self.tab_bar(cx));
+        if self.home {
+            // 主页：只有新建入口和会话列表，不挂路径行和比较工具栏。
+            root = root.child(self.home_view(cx));
+        } else {
+            root = root
+                .child(self.toolbar(cx))
+                .child(self.main_toolbar(cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(match self.view {
+                            View::Dir => self.dir_table(cx),
+                            View::File => self.file_view(cx),
+                            View::Merge => self.merge_view(cx),
+                        }),
+                );
+        }
 
         if self.preview.is_some() {
             root = root.child(self.preview_overlay(cx));
