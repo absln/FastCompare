@@ -122,6 +122,29 @@ impl Saved {
         self.sessions.retain(|item| item.id != id);
     }
 
+    /// 主页会话列表的分组：加星的单独一组「已加星」排最前，其余按本地日期分桶
+    /// （今天 / 昨天 / 2026-12-13，最近的一天在前）。组内沿用 `sessions` 的排序
+    /// （置顶优先、其次按更新时间倒序）。未加星的条目最多 20 条，加星的不受上限影响。
+    pub fn home_groups(&self, now: i64) -> Vec<(String, Vec<&Session>)> {
+        let mut groups: Vec<(String, Vec<&Session>)> = Vec::new();
+        let mut recent = 0usize;
+        for item in &self.sessions {
+            let label = if item.pinned {
+                "已加星".to_string()
+            } else if recent >= 20 {
+                continue;
+            } else {
+                recent += 1;
+                fc_core::fsutil::day_label(item.updated, now)
+            };
+            match groups.iter_mut().find(|(name, _)| *name == label) {
+                Some((_, items)) => items.push(item),
+                None => groups.push((label, vec![item])),
+            }
+        }
+        groups
+    }
+
     /// 同一对路径已经保存过，返回它，免得重复添加。
     pub fn find_pair(&self, left: &str, right: &str) -> Option<&Session> {
         self.sessions
@@ -306,6 +329,62 @@ mod tests {
         assert_eq!(item.title(), "left ↔ right");
         item.name = "发布对比".to_string();
         assert_eq!(item.title(), "发布对比");
+    }
+
+    #[test]
+    fn home_groups_put_pinned_first_then_split_by_day() {
+        let now = 1_797_400_000; // 固定时刻，只比较相对关系
+        let day = 86_400;
+        let mut saved = Saved::default();
+        saved.upsert_session(session("s1", "a", "b", now - day * 3));
+        saved.upsert_session(session("s2", "c", "d", now - 60));
+        saved.upsert_session(session("s3", "e", "f", now - day));
+        saved.upsert_session(session("s4", "g", "h", now - day * 2));
+        saved.toggle_pin("s4");
+
+        let groups = saved.home_groups(now);
+        let labels: Vec<&str> = groups.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(labels[0], "已加星", "加星的单独一组，排最前");
+        assert_eq!(groups[0].1.len(), 1);
+        assert_eq!(groups[0].1[0].id, "s4");
+        assert!(labels.contains(&"今天"), "当天更新的进「今天」");
+        assert!(labels.contains(&"昨天"));
+        assert_eq!(groups.len(), 4, "已加星 + 今天 + 昨天 + 更早的一天");
+
+        // 组内顺序沿用 sessions 的排序：今天里更新的那条在前。
+        let today = groups
+            .iter()
+            .find(|(name, _)| name == "今天")
+            .map(|(_, items)| {
+                items
+                    .iter()
+                    .map(|item| item.id.as_str())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(today, vec!["s2"]);
+    }
+
+    #[test]
+    fn home_groups_cap_recent_at_twenty_but_keep_pinned() {
+        let now = 1_797_400_000;
+        let mut saved = Saved::default();
+        for i in 0..30 {
+            saved.upsert_session(session(&format!("s{i:02}"), "l", "r", now - i as i64 * 60));
+        }
+        saved.toggle_pin("s29");
+        let groups = saved.home_groups(now);
+        let total: usize = groups.iter().map(|(_, items)| items.len()).sum();
+        assert_eq!(total, 21, "20 条未加星 + 1 条加星");
+        assert_eq!(groups[0].0, "已加星");
+        assert!(
+            groups
+                .iter()
+                .skip(1)
+                .flat_map(|(_, items)| items.iter())
+                .all(|item| !item.pinned),
+            "加星的不会重复出现在日期组里"
+        );
     }
 
     #[test]

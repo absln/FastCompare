@@ -571,6 +571,8 @@ struct Fcmp {
     /// 正在改名的那条会话（主页 / 会话面板共用 `name_text` 当输入缓冲）。
     renaming: Option<String>,
     name_text: String,
+    /// 主页会话列表里被收起的组（组名：「已加星」「今天」「昨天」「2026-12-13」）。只在内存里，不落盘。
+    home_closed: std::collections::HashSet<String>,
     /// 文件视图的行过滤与行号开关。
     line_filter: LineFilter,
     show_numbers: bool,
@@ -674,6 +676,7 @@ impl Fcmp {
             naming: false,
             renaming: None,
             name_text: String::new(),
+            home_closed: std::collections::HashSet::new(),
             line_filter: LineFilter::All,
             show_numbers: true,
             sections_on: true,
@@ -6567,140 +6570,193 @@ impl Fcmp {
                 .into_any_element()
         };
 
+        // 会话按「已加星 / 今天 / 昨天 / 具体日期」分组，组头点一下收起或展开。
         let mut sessions: Vec<AnyElement> = Vec::new();
-        for session in self.saved.sessions.iter().take(20) {
-            let id = session.id.clone();
-            let title = SharedString::from(session.title());
-            let paths = SharedString::from(format!("{}  →  {}", session.left, session.right));
-            let when = SharedString::from(if session.updated > 0 {
-                fc_core::fsutil::fmt_mtime(session.updated * 1000)
-            } else {
-                String::new()
-            });
+        for (label, items) in self.saved.home_groups(store::now_secs()) {
+            let closed = self.home_closed.contains(&label);
+            let count = items.len();
             sessions.push(
                 div()
-                    .id(SharedString::from(format!("home-session-{id}")))
+                    .id(SharedString::from(format!("home-group-{label}")))
                     .flex()
                     .items_center()
                     .gap_2()
                     .px_3()
-                    .py_2()
+                    .py_1()
                     .border_b_1()
                     .border_color(rgb(0x22262e))
+                    .bg(rgb(0x181c22))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(0x1f232b)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener({
-                            let id = id.clone();
-                            move |this, _event, _window, cx| this.open_session(&id, cx)
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(FG))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(DIM))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(paths),
-                            ),
-                    )
                     .child(
                         div()
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child(when),
+                            .child(if closed { "▸" } else { "▾" }),
                     )
                     .child(
                         div()
-                            .id(SharedString::from(format!("home-session-pin-{id}")))
-                            .flex_shrink_0()
-                            .px_1()
-                            .rounded_sm()
-                            .text_color(rgb(if session.pinned { ACCENT } else { DIM }))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
-                            .child(if session.pinned { "★" } else { "☆" })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener({
-                                    let id = id.clone();
-                                    move |this, _event, _window, cx| {
-                                        cx.stop_propagation();
-                                        this.saved.toggle_pin(&id);
-                                        this.persist();
-                                        cx.notify();
-                                    }
-                                }),
-                            ),
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(rgb(if label == "已加星" { ACCENT } else { DIM }))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(SharedString::from(format!("{label} · {count}"))),
                     )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("home-session-del-{id}")))
-                            .flex_shrink_0()
-                            .px_1()
-                            .rounded_sm()
-                            .text_color(rgb(DIM))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
-                            .child("×")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener({
-                                    let id = id.clone();
-                                    move |this, _event, _window, cx| {
-                                        cx.stop_propagation();
-                                        this.delete_session(&id, cx)
-                                    }
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("home-session-rename-{id}")))
-                            .flex_shrink_0()
-                            .px_1()
-                            .rounded_sm()
-                            .text_color(rgb(DIM))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
-                            .child("✎")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener({
-                                    let id = id.clone();
-                                    let name = session.name.clone();
-                                    move |this, _event, _window, cx| {
-                                        cx.stop_propagation();
-                                        this.renaming = Some(id.clone());
-                                        this.naming = false;
-                                        this.name_text = name.clone();
-                                        cx.notify();
-                                    }
-                                }),
-                            ),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            let label = label.clone();
+                            move |this, _event, _window, cx| {
+                                if !this.home_closed.remove(&label) {
+                                    this.home_closed.insert(label.clone());
+                                }
+                                cx.notify();
+                            }
+                        }),
                     )
                     .into_any_element(),
             );
+            if closed {
+                continue;
+            }
+            for session in items {
+                let id = session.id.clone();
+                let title = SharedString::from(session.title());
+                let paths = SharedString::from(format!("{}  →  {}", session.left, session.right));
+                let when = SharedString::from(if session.updated > 0 {
+                    fc_core::fsutil::fmt_mtime(session.updated * 1000)
+                } else {
+                    String::new()
+                });
+                sessions.push(
+                    div()
+                        .id(SharedString::from(format!("home-session-{id}")))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(rgb(0x22262e))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x1f232b)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener({
+                                let id = id.clone();
+                                move |this, _event, _window, cx| this.open_session(&id, cx)
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(FG))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(DIM))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(paths),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(rgb(DIM))
+                                .child(when),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("home-session-pin-{id}")))
+                                .flex_shrink_0()
+                                .px_1()
+                                .rounded_sm()
+                                .text_color(rgb(if session.pinned { ACCENT } else { DIM }))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                                .child(if session.pinned { "★" } else { "☆" })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener({
+                                        let id = id.clone();
+                                        move |this, _event, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.saved.toggle_pin(&id);
+                                            this.persist();
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("home-session-rename-{id}")))
+                                .flex_shrink_0()
+                                .px_1()
+                                .rounded_sm()
+                                .text_color(rgb(DIM))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                                .child("✎")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener({
+                                        let id = id.clone();
+                                        let name = session.name.clone();
+                                        move |this, _event, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.renaming = Some(id.clone());
+                                            this.naming = false;
+                                            this.name_text = name.clone();
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("home-session-del-{id}")))
+                                .flex_shrink_0()
+                                .px_1()
+                                .rounded_sm()
+                                .text_color(rgb(DIM))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                                .child("×")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener({
+                                        let id = id.clone();
+                                        move |this, _event, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.delete_session(&id, cx)
+                                        }
+                                    }),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
         }
 
         let can_save = !self.left_path.trim().is_empty() && !self.right_path.trim().is_empty();

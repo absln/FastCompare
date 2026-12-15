@@ -61,6 +61,28 @@ pub fn fmt_mtime(ms: i64) -> String {
     }
 }
 
+/// 本机日期分组名：今天 / 昨天 / `2026-12-13`。`secs` 与 `now` 都是 epoch 秒。
+///
+/// 会话列表按天分桶用这个，跨时区/夏令时交给 chrono 的本地时区算，不做手工 ±86400。
+pub fn day_label(secs: i64, now: i64) -> String {
+    let Some(at) = chrono::DateTime::from_timestamp(secs, 0) else {
+        return String::new();
+    };
+    let Some(current) = chrono::DateTime::from_timestamp(now, 0) else {
+        return String::new();
+    };
+    let at = at.with_timezone(&chrono::Local);
+    let today = current.with_timezone(&chrono::Local).date_naive();
+    let day = at.date_naive();
+    if day == today {
+        "今天".to_string()
+    } else if Some(day) == today.pred_opt() {
+        "昨天".to_string()
+    } else {
+        day.format("%Y-%m-%d").to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
