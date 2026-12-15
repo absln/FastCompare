@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use fc_core::TextFile;
+use fc_core::align::Align;
 use fc_core::dircmp::DirSession;
 use fc_core::dirdiff::Status;
 use fc_core::inline::{Segment, inline_segments};
@@ -59,6 +60,9 @@ pub struct TreeRow {
     /// 修改时间（毫秒），目录视图的「修改时间」列用。
     pub left_mtime: Option<i64>,
     pub right_mtime: Option<i64>,
+    /// CRC 档算出来的校验值（十六进制显示，没校验过就是空）。
+    pub left_crc: Option<u32>,
+    pub right_crc: Option<u32>,
     /// A folder that is currently expanded.
     pub open: bool,
     /// Direct children on either side, used as the "N 项" hint.
@@ -96,6 +100,8 @@ fn walk(session: &mut DirSession, expanded: &HashSet<String>, rel: &str, out: &m
             right_size: node.right_size,
             left_mtime: node.left_mtime,
             right_mtime: node.right_mtime,
+            left_crc: node.left_crc,
+            right_crc: node.right_crc,
             open,
             children: node.children,
         });
@@ -186,7 +192,7 @@ pub fn sections(lines: &[DiffLine], context: usize, expanded: &HashSet<usize>) -
 
 /// Line-by-line view of two files: unchanged lines line up, removed lines sit on
 /// the left number, added lines on the right one.
-pub fn build_diff(left: &Path, right: &Path) -> FileDiff {
+pub fn build_diff(left: &Path, right: &Path, algorithm: Align) -> FileDiff {
     let left_file = TextFile::open(left);
     let right_file = TextFile::open(right);
 
@@ -247,7 +253,7 @@ pub fn build_diff(left: &Path, right: &Path) -> FileDiff {
         .collect();
 
     let truncated = left_lines.len() > ALIGN_LIMIT || right_lines.len() > ALIGN_LIMIT;
-    diff_from_lines(left_lines, right_lines, truncated)
+    diff_from_lines(left_lines, right_lines, truncated, algorithm)
 }
 
 /// 把两段文本按行对齐成 `FileDiff`；Word 段落、docx 正文等非纯文本来源也走这里。
@@ -255,12 +261,13 @@ pub fn diff_from_lines(
     left_lines: Vec<String>,
     right_lines: Vec<String>,
     truncated: bool,
+    algorithm: Align,
 ) -> FileDiff {
     let (left_lines, right_lines) = (trim_tail(left_lines), trim_tail(right_lines));
     let left_slice = &left_lines[..left_lines.len().min(ALIGN_LIMIT)];
     let right_slice = &right_lines[..right_lines.len().min(ALIGN_LIMIT)];
 
-    let mut lines = align(left_slice, right_slice);
+    let mut lines = align(left_slice, right_slice, algorithm);
     pair_inline(&mut lines);
     if truncated {
         lines.push(note(format!(
@@ -290,7 +297,7 @@ pub fn diff_from_lines(
 }
 
 /// 大文件：只读开头 1 MB 参与对比，避免把 1 GB 级文本整份铺成行数组。
-pub fn diff_head(left: &Path, right: &Path) -> FileDiff {
+pub fn diff_head(left: &Path, right: &Path, algorithm: Align) -> FileDiff {
     let read_head = |path: &Path| -> Option<Vec<String>> {
         use std::io::Read as _;
         let file = std::fs::File::open(path).ok()?;
@@ -305,7 +312,7 @@ pub fn diff_head(left: &Path, right: &Path) -> FileDiff {
     };
     let left_lines = read_head(left).unwrap_or_default();
     let right_lines = read_head(right).unwrap_or_default();
-    let mut diff = diff_from_lines(left_lines, right_lines, false);
+    let mut diff = diff_from_lines(left_lines, right_lines, false, algorithm);
     diff.summary = format!("{ALIGN_LIMIT} 行以内 · {}", diff.summary);
     diff.lines.push(note(format!(
         "文件较大，界面只对比开头 {ALIGN_LIMIT} 行；整份比较请用 fcmp 命令行或 --mapped"
@@ -321,67 +328,30 @@ fn trim_tail(mut lines: Vec<String>) -> Vec<String> {
     lines
 }
 
-/// Longest-common-subsequence alignment: equal lines pair up, and a changed line
-/// drops out on one side and comes back on the other.
-fn align(left: &[String], right: &[String]) -> Vec<DiffLine> {
-    let (n, m) = (left.len(), right.len());
-    let at = |i: usize, j: usize| i * (m + 1) + j;
-    let mut table = vec![0u32; (n + 1) * (m + 1)];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            table[at(i, j)] = if left[i] == right[j] {
-                table[at(i + 1, j + 1)] + 1
-            } else {
-                table[at(i + 1, j)].max(table[at(i, j + 1)])
+/// 按行对齐：算法交给 `fc_core::align`（标准 LCS / Myers / Patience），这里只把
+/// `(左行号, 右行号, 标签)` 翻成带文本的 `DiffLine`。
+fn align(left: &[String], right: &[String], algorithm: Align) -> Vec<DiffLine> {
+    fc_core::align::align_lines(left, right, algorithm)
+        .into_iter()
+        .map(|(left_no, right_no, tag)| {
+            let (kind, text) = match tag {
+                fc_core::align::LineTag::Same => (LineKind::Same, left[left_no.unwrap()].clone()),
+                fc_core::align::LineTag::Removed => {
+                    (LineKind::Removed, left[left_no.unwrap()].clone())
+                }
+                fc_core::align::LineTag::Added => {
+                    (LineKind::Added, right[right_no.unwrap()].clone())
+                }
             };
-        }
-    }
-
-    let removed = |i: usize| DiffLine {
-        left_no: Some(i + 1),
-        right_no: None,
-        kind: LineKind::Removed,
-        text: left[i].clone(),
-        segments: None,
-    };
-    let added = |j: usize| DiffLine {
-        left_no: None,
-        right_no: Some(j + 1),
-        kind: LineKind::Added,
-        text: right[j].clone(),
-        segments: None,
-    };
-
-    let mut out = Vec::with_capacity(n.max(m));
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if left[i] == right[j] {
-            out.push(DiffLine {
-                left_no: Some(i + 1),
-                right_no: Some(j + 1),
-                kind: LineKind::Same,
-                text: left[i].clone(),
+            DiffLine {
+                left_no: left_no.map(|ix| ix + 1),
+                right_no: right_no.map(|ix| ix + 1),
+                kind,
+                text,
                 segments: None,
-            });
-            i += 1;
-            j += 1;
-        } else if table[at(i + 1, j)] >= table[at(i, j + 1)] {
-            out.push(removed(i));
-            i += 1;
-        } else {
-            out.push(added(j));
-            j += 1;
-        }
-    }
-    while i < n {
-        out.push(removed(i));
-        i += 1;
-    }
-    while j < m {
-        out.push(added(j));
-        j += 1;
-    }
-    out
+            }
+        })
+        .collect()
 }
 fn note(text: String) -> DiffLine {
     DiffLine {
@@ -449,7 +419,7 @@ mod tests {
         let left = temp_file("l", "one\ntwo\nthree\n");
         let right = temp_file("r", "one\nTWO\nthree\n");
 
-        let diff = build_diff(&left, &right);
+        let diff = build_diff(&left, &right, Align::Standard);
 
         let removed: Vec<_> = diff
             .lines
@@ -478,7 +448,7 @@ mod tests {
         let left = temp_file("big-l", &big);
         let right = temp_file("big-r", &big.replace("tail", "TAIL"));
 
-        let diff = diff_head(&left, &right);
+        let diff = diff_head(&left, &right, Align::Standard);
 
         assert!(diff.summary.starts_with("2000 行以内"), "{}", diff.summary);
         assert!(
@@ -498,7 +468,7 @@ mod tests {
     fn equal_files_line_up() {
         let left = temp_file("same-l", "a\nb\n");
         let right = temp_file("same-r", "a\nb\n");
-        let diff = build_diff(&left, &right);
+        let diff = build_diff(&left, &right, Align::Standard);
         assert_eq!(diff.lines.len(), 2);
         assert!(diff.lines.iter().all(|line| line.kind == LineKind::Same));
         assert_eq!(diff.lines[1].left_no, Some(2));

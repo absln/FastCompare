@@ -45,11 +45,19 @@ fn rgb(hex: u32) -> gpui::Rgba {
     gpui::rgb(theme::color(hex))
 }
 
+use fc_core::align::Align;
 use fc_core::dircmp::{self, DirSession};
-use fc_core::dirdiff::DirOptions;
+use fc_core::dirdiff::{ContentMode, DirOptions};
 use fc_core::preview::Preview;
 use fileview::FileView;
 use ops::Ops;
+
+/// CRC 校验值缓存的位置：和 `session.json` 同一个目录。
+fn crc_cache_path() -> std::path::PathBuf {
+    store::app_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("crc-cache.json")
+}
 
 const BG: u32 = 0x14161a;
 const PANEL: u32 = 0x1b1e24;
@@ -71,6 +79,14 @@ const SCAN_LIMIT: usize = 200_000;
 
 /// 分段显示时差异块前后保留的相同行数。
 const SECTION_CONTEXT: usize = 3;
+/// 目录表格的列宽：两侧半栏共用同一套数字，表头和数据行才对得上。
+const COL_STATUS: f32 = 18.0;
+const COL_TYPE: f32 = 28.0;
+const COL_SIZE: f32 = 80.0;
+const COL_TIME: f32 = 128.0;
+const COL_EXT: f32 = 66.0;
+const COL_CRC: f32 = 88.0;
+const ROW_INDENT: f32 = 12.0;
 /// 三方合并里「相同块」最多画几行（其余折成一句提示）。
 const MERGE_PREVIEW: usize = 8;
 
@@ -501,9 +517,17 @@ struct Fcmp {
     selected_side: Option<Side>,
     /// 选中文件的内容视图：文本 / 表格 / 图片 / 二进制，由 `fileview` 决定。
     file: Option<FileView>,
-    /// 目录比较是否逐字节校验内容。默认只比大小与修改时间（快、不读盘）；
-    /// 打开后后台线程把「大小相同」的文件再读一遍，界面在此期间照常可用。
-    deep: bool,
+    /// 目录比较的内容档位：快速（只比名称 / 大小 / 修改时间）→ 二进制（逐块读、
+    /// 第一个不同字节就停）→ CRC（读完整个文件，但校验值可缓存、下次不读盘）。
+    /// 默认快速：绝大多数文件靠元数据就能判掉，根本不打开。
+    content: ContentMode,
+    /// CRC 校验值缓存（`%APPDATA%\fcmp\crc-cache.json`），CRC 档跨运行复用。
+    crc: Arc<std::sync::Mutex<fc_core::CrcCache>>,
+    /// 文本视图的按行对齐算法：标准（LCS）/ Myers / Patience。
+    align: Align,
+    /// 目录表格的附加列：扩展名、CRC（默认只显示 名称 / 大小 / 修改时间）。
+    show_ext: bool,
+    show_crc: bool,
     /// 后台扫描已经数到多少项（扫描 / 校验进度，状态行用它显示「还活着」）。
     scan_progress: Arc<std::sync::atomic::AtomicUsize>,
     /// 正在跑的那次比较的中止开关；「停止」按钮把它置位，扫描线程在每个目录、
@@ -639,8 +663,20 @@ impl Fcmp {
             selected_side: None,
             file: None,
             pair: false,
-            // 默认快速比较；`FCMP_DIR_DEEP=1` 用来验收逐字节那一档。
-            deep: std::env::var("FCMP_DIR_DEEP").is_ok(),
+            // 默认快速档；`FCMP_DIR_DEEP=1` 走二进制，`FCMP_DIR_CRC=1` 走 CRC。
+            content: if std::env::var("FCMP_DIR_CRC").is_ok() {
+                ContentMode::Crc
+            } else if std::env::var("FCMP_DIR_DEEP").is_ok() {
+                ContentMode::Binary
+            } else {
+                ContentMode::Quick
+            },
+            crc: Arc::new(std::sync::Mutex::new(fc_core::CrcCache::load(
+                crc_cache_path(),
+            ))),
+            align: Align::Standard,
+            show_ext: false,
+            show_crc: false,
             scan_progress: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             cancel_scan: None,
             status: "填写左右路径后按回车或点「比较」".into(),
@@ -1388,7 +1424,7 @@ impl Fcmp {
                 &shallow_right,
                 DirOptions {
                     ignore_git: true,
-                    content_check: false,
+                    content: ContentMode::Quick,
                 },
                 SCAN_LIMIT,
                 cancel_left,
@@ -1397,25 +1433,39 @@ impl Fcmp {
             .map_err(|err| err.to_string())
         });
 
-        // 第二遍：完整清单（只有元数据）。逐字节校验也在这里跑——它本来就在
-        // 后台线程上，界面拿首层先展示，扫描期间照样能点、能展开。
-        let deep = self.deep;
+        // 第二遍：完整清单（只有元数据）。内容校验按档位跑——快速档一个文件都不打开，
+        // 二进制档对「大小相同」的文件逐块比，CRC 档借用 / 回填校验值缓存。
+        // 它本来就在后台线程上，界面拿首层先展示，扫描期间照样能点、能展开。
+        let content = self.content;
+        let crc = self.crc.clone();
         let progress = counted.clone();
         let full = cx.background_executor().spawn(async move {
-            dircmp::open(
-                &left,
-                &right,
-                DirOptions {
-                    ignore_git: true,
-                    content_check: deep,
-                },
-                SCAN_LIMIT,
-                cancel_right,
-                &mut |step| {
-                    progress.store(step.scanned, std::sync::atomic::Ordering::Relaxed);
-                },
-            )
-            .map_err(|err| err.to_string())
+            let opts = DirOptions {
+                ignore_git: true,
+                content,
+            };
+            let mut sink = |step: dircmp::DirProgress| {
+                progress.store(step.scanned, std::sync::atomic::Ordering::Relaxed);
+            };
+            let opened = match content {
+                ContentMode::Crc => dircmp::open_cached(
+                    &left,
+                    &right,
+                    opts,
+                    SCAN_LIMIT,
+                    cancel_right,
+                    &mut sink,
+                    crc.clone(),
+                ),
+                _ => dircmp::open(&left, &right, opts, SCAN_LIMIT, cancel_right, &mut sink),
+            };
+            // 缓存写盘放在后台线程收尾，界面不用等它。
+            if content == ContentMode::Crc
+                && let Ok(cache) = crc.lock()
+            {
+                let _ = cache.save();
+            }
+            opened.map_err(|err| err.to_string())
         });
 
         // 扫描期间每 400ms 把「已扫多少项」写到状态行：既是进度，也让人一眼看出
@@ -1442,10 +1492,12 @@ impl Fcmp {
                             return false;
                         }
                         if n > 0 {
-                            this.status = if this.deep {
-                                format!("后台扫描 / 逐字节校验：{n} 项…").into()
-                            } else {
-                                format!("后台扫描：{n} 项…").into()
+                            this.status = match this.content {
+                                ContentMode::Quick => format!("后台扫描：{n} 项…").into(),
+                                ContentMode::Binary => {
+                                    format!("后台扫描 / 二进制校验：{n} 项…").into()
+                                }
+                                ContentMode::Crc => format!("后台扫描 / CRC 校验：{n} 项…").into(),
                             };
                             cx.notify();
                         }
@@ -1537,10 +1589,18 @@ impl Fcmp {
                     Ok(session) => {
                         debug_event("full-ok: 全量扫描完成");
                         let stats = session.stats();
-                        let mode = if session.content_check() {
-                            format!(" · 逐字节已校验 {} 个文件", session.content_read())
-                        } else {
-                            " · 快速比较（大小 + 修改时间）".to_string()
+                        let mode = match session.content_mode() {
+                            ContentMode::Quick => {
+                                " · 快速档（大小 + 修改时间，没读内容）".to_string()
+                            }
+                            ContentMode::Binary => {
+                                format!(" · 二进制校验 {} 个文件", session.content_read())
+                            }
+                            ContentMode::Crc => format!(
+                                " · CRC 校验 {} 个文件（缓存命中 {}）",
+                                session.content_read(),
+                                session.content_from_cache()
+                            ),
                         };
                         this.status = format!(
                             "左 {} 项 / 右 {} 项，{} 毫秒 · 相同 {}，不同 {}，仅左 {}，仅右 {}{}",
@@ -1883,10 +1943,12 @@ impl Fcmp {
         self.persist();
         cx.notify();
 
+        let align = self.align;
         let task = cx.background_executor().spawn(async move {
             fileview::build_sides(
                 fileview::SideInput::Local(left),
                 fileview::SideInput::Local(right),
+                align,
             )
         });
         cx.spawn(async move |this, cx| {
@@ -1947,11 +2009,12 @@ impl Fcmp {
         cx.notify();
 
         let token = self.token;
+        let align = self.align;
         let task = cx.background_executor().spawn(async move {
             if overrides.is_empty() {
-                fileview::build_sides(left, right)
+                fileview::build_sides(left, right, align)
             } else {
-                fileview::build_edited_sides(left, right, &overrides)
+                fileview::build_edited_sides(left, right, &overrides, align)
             }
         });
 
@@ -2258,6 +2321,30 @@ impl Fcmp {
         cx.notify();
     }
 
+    /// 换一种对齐算法：标准 → Myers → Patience → 标准，然后把当前文件按新算法重算。
+    fn cycle_align(&mut self, cx: &mut Context<Self>) {
+        self.align = match self.align {
+            Align::Standard => Align::Myers,
+            Align::Myers => Align::Patience,
+            Align::Patience => Align::Standard,
+        };
+        self.status = format!("对齐算法：{}", self.align.label()).into();
+        if self.pair {
+            let (left, right) = (
+                PathBuf::from(self.left_path.clone()),
+                PathBuf::from(self.right_path.clone()),
+            );
+            self.open_files(left, right, cx);
+        } else if let Some(rel) = self.selected.clone() {
+            let index = self.rows.iter().position(|row| row.rel == rel);
+            if let Some(index) = index {
+                self.open_diff(index, cx);
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
     /// 改动只在内存里：把改动套进去重新对齐一遍，界面立刻反应。
     fn refresh_edited(&mut self, cx: &mut Context<Self>) {
         let Some(rel) = self.selected.clone() else {
@@ -2266,7 +2353,9 @@ impl Fcmp {
         let overrides = self.overrides.clone();
         let (left, right) = self.side_inputs(&rel);
         let view = match (left, right) {
-            (Some(left), Some(right)) => fileview::build_edited_sides(left, right, &overrides),
+            (Some(left), Some(right)) => {
+                fileview::build_edited_sides(left, right, &overrides, self.align)
+            }
             _ => return,
         };
         self.status = view.summary().into();
@@ -5950,6 +6039,48 @@ impl Fcmp {
         row.into_any_element()
     }
 
+    /// 内容档位三选一：快速（只读元数据）/ 二进制（逐块读、可提前退出）/ CRC（可缓存）。
+    /// 点一下切过去并立刻按新档重扫——便宜的先跑，贵的按需再上。
+    fn content_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut row = div().flex().items_center().gap_1().flex_shrink_0();
+        for (mode, id) in [
+            (ContentMode::Quick, "dir-content-quick"),
+            (ContentMode::Binary, "dir-content-binary"),
+            (ContentMode::Crc, "dir-content-crc"),
+        ] {
+            let active = self.content == mode;
+            row = row.child(
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .px_2()
+                    .h(px(26.0))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if active { ACCENT } else { BORDER }))
+                    .bg(rgb(if active { FIELD_ACTIVE } else { FIELD }))
+                    .text_xs()
+                    .text_color(rgb(if active { FG } else { DIM }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child(SharedString::from(mode.label()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            if this.content == mode {
+                                return;
+                            }
+                            this.content = mode;
+                            this.start_scan(cx);
+                        }),
+                    ),
+            );
+        }
+        row.into_any_element()
+    }
+
     /// 目录视图的按钮组：只出按钮，底色和分隔交给 main_toolbar 排。
     fn dir_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let expandable = self.rows.iter().any(|row| row.is_dir);
@@ -6004,19 +6135,8 @@ impl Fcmp {
         bar = bar
             .child(self.filter_box(cx))
             .child(sep())
-            // 逐字节校验：默认关闭（只比大小 + 修改时间，不读盘）。
-            .child(glyph_button(
-                "icons/deep.svg",
-                "dir-deep",
-                "逐字节校验内容（默认只比大小与修改时间；打开后后台读一遍，界面不卡）",
-                self.deep,
-                true,
-                |this, cx| {
-                    this.deep = !this.deep;
-                    this.start_scan(cx);
-                },
-                cx,
-            ))
+            // 内容档位三选一：快速（不读盘）/ 二进制（提前退出）/ CRC（可缓存）。
+            .child(self.content_picker(cx))
             // 扫描 / 校验在后台跑，「停止」随时中止；已经扫出来的行留着继续看。
             .when(self.busy, |bar| {
                 bar.child(glyph_button(
@@ -6065,7 +6185,34 @@ impl Fcmp {
                 |this, cx| this.swap_sides(cx),
                 cx,
             ))
-            .child(sep());
+            .child(sep())
+            // 附加列开关：默认只显示 名称 / 大小 / 修改时间。
+            .child(seg_text(
+                "扩展名",
+                "col-ext",
+                self.show_ext,
+                |this, cx| {
+                    this.show_ext = !this.show_ext;
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(seg_text(
+                "CRC",
+                "col-crc",
+                self.show_crc,
+                |this, cx| {
+                    this.show_crc = !this.show_crc;
+                    if this.show_crc && this.content != ContentMode::Crc {
+                        // CRC 列要有值，得先按 CRC 档校一遍。
+                        this.content = ContentMode::Crc;
+                        this.start_scan(cx);
+                    } else {
+                        cx.notify();
+                    }
+                },
+                cx,
+            ));
         if in_left && toward_right {
             bar = bar
                 .child(glyph_button(
@@ -6346,6 +6493,29 @@ impl Fcmp {
                                 Some((f32::from(event.position.x), f32::from(event.position.y)));
                             cx.notify();
                         }),
+                    ),
+            );
+            // 对齐算法：点一下换下一个（标准 → Myers → Patience），当前文件立刻按新算法重算。
+            bar = bar.child(
+                div()
+                    .id("align-cycle")
+                    .px_2()
+                    .h(px(26.0))
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(FIELD))
+                    .text_xs()
+                    .text_color(rgb(FG))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child(SharedString::from(format!("对齐 {} ⟳", self.align.label())))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| this.cycle_align(cx)),
                     ),
             );
             if !self.open_gaps.is_empty() {
@@ -7864,26 +8034,62 @@ impl Fcmp {
     /// 顶部标签栏：目录 / 文件，用标签切换主区域。
     /// 目录视图：左右两栏对齐的表格（名称 / 大小 / 修改时间 ×2）。
     fn dir_table(&self, cx: &mut Context<Self>) -> AnyElement {
+        let show_ext = self.show_ext;
+        let show_crc = self.show_crc;
+        // 表头与数据行用同一套列宽：左半栏、右半栏各一份，互相对齐。
         let header_half = |title: &str| -> AnyElement {
-            div()
+            let mut half = div()
                 .flex()
                 .flex_1()
                 .min_w_0()
                 .items_center()
                 .gap_2()
-                .px_3()
+                .pl(px(2.0))
+                .pr_2()
                 .py_1()
                 .text_xs()
                 .text_color(rgb(DIM))
+                .child(div().w(px(COL_TYPE)).flex_shrink_0())
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .child(SharedString::from(format!("{title} · 名称"))),
+                );
+            if show_ext {
+                half = half.child(
+                    div()
+                        .w(px(COL_EXT))
+                        .flex_shrink_0()
+                        .text_right()
+                        .child("扩展名"),
+                );
+            }
+            half = half
+                .child(
+                    div()
+                        .w(px(COL_SIZE))
+                        .flex_shrink_0()
+                        .text_right()
+                        .child("大小"),
                 )
-                .child(div().w(px(76.0)).text_right().child("大小"))
-                .child(div().w(px(140.0)).text_right().child("修改时间"))
-                .into_any_element()
+                .child(
+                    div()
+                        .w(px(COL_TIME))
+                        .flex_shrink_0()
+                        .text_right()
+                        .child("修改时间"),
+                );
+            if show_crc {
+                half = half.child(
+                    div()
+                        .w(px(COL_CRC))
+                        .flex_shrink_0()
+                        .text_right()
+                        .child("CRC"),
+                );
+            }
+            half.into_any_element()
         };
 
         let header = div()
@@ -7892,6 +8098,7 @@ impl Fcmp {
             .border_b_1()
             .border_color(rgb(BORDER))
             .bg(rgb(PANEL))
+            .child(div().w(px(COL_STATUS)).flex_shrink_0())
             .child(header_half("左侧"))
             .child(div().w(px(1.0)).h(px(26.0)).bg(rgb(BORDER)))
             .child(header_half("右侧"))
@@ -7912,7 +8119,7 @@ impl Fcmp {
             uniform_list(
                 "tree",
                 self.rows.len(),
-                cx.processor(|this, range: Range<usize>, _window, cx| {
+                cx.processor(move |this, range: Range<usize>, _window, cx| {
                     let mut items = Vec::with_capacity(range.len());
                     for ix in range {
                         let Some(row) = this.rows.get(ix).cloned() else {
@@ -7921,7 +8128,7 @@ impl Fcmp {
                         let selected = this.selected.as_deref() == Some(row.rel.as_str());
                         let marked =
                             this.multi.len() > 1 && this.multi.iter().any(|one| one == &row.rel);
-                        items.push(tree_row(ix, &row, selected, marked, cx));
+                        items.push(tree_row(ix, &row, selected, marked, show_ext, show_crc, cx));
                     }
                     items
                 }),
@@ -8939,24 +9146,82 @@ fn verdict_color(verdict: Verdict) -> u32 {
     }
 }
 
-/// 目录视图的一行：左栏一格 + 右栏一格，两侧列宽一致（名称 / 大小 / 修改时间）。
+/// 按扩展名挑一个文件类型图标：一个文件在目录表里就能看出「它会被哪种视图比」。
+fn type_icon(name: &str, is_dir: bool) -> &'static str {
+    if is_dir {
+        return "icons/folder.svg";
+    }
+    let ext = std::path::Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "tgz" => "icons/archive.svg",
+        "docx" | "doc" | "odt" | "rtf" | "pdf" => "icons/doc.svg",
+        "xlsx" | "xls" | "csv" | "ods" => "icons/sheet.svg",
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "tif" | "tiff" | "svg" => {
+            "icons/image.svg"
+        }
+        "txt" | "md" | "rs" | "toml" | "json" | "yaml" | "yml" | "js" | "ts" | "py" | "java"
+        | "c" | "cpp" | "h" | "hpp" | "cs" | "go" | "html" | "css" | "sh" | "ps1" | "bat"
+        | "xml" | "log" | "ini" | "cfg" | "sql" | "lock" => "icons/syntax.svg",
+        "exe" | "dll" | "bin" | "lib" | "o" | "obj" | "class" | "jar" | "pdb" | "dat" => {
+            "icons/bin.svg"
+        }
+        _ => "icons/file.svg",
+    }
+}
+
+/// 一行的「展开三角 + 类型图标」小块：目录显示 ▸/▾，文件显示按扩展名挑的图标。
+/// 展开 / 收起交给整行的点击处理（目录行点一下就展开），这里只负责画。
+fn dir_type_block(row: &TreeRow, slot: usize, icon: &'static str, mark_color: u32) -> AnyElement {
+    let lead: AnyElement = if row.is_dir {
+        div()
+            .w(px(10.0))
+            .flex_shrink_0()
+            .text_xs()
+            .text_color(rgb(DIM))
+            .child(SharedString::from(if row.open { "▾" } else { "▸" }))
+            .into_any_element()
+    } else {
+        div().w(px(10.0)).flex_shrink_0().into_any_element()
+    };
+    div()
+        .id(("type", slot))
+        .w(px(COL_TYPE))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(lead)
+        .child(
+            gpui::svg()
+                .path(icon)
+                .w(px(14.0))
+                .h(px(14.0))
+                .flex_shrink_0()
+                .text_color(rgb(mark_color)),
+        )
+        .into_any_element()
+}
+
+/// 目录视图的一行：左栏一格 + 右栏一格，两侧列宽一致
+/// （展开图标 / 类型图标 / 名称 / 扩展名 / 大小 / 修改时间 / CRC）。
 fn tree_row(
     index: usize,
     row: &TreeRow,
     selected: bool,
     marked: bool,
+    show_ext: bool,
+    show_crc: bool,
     cx: &mut Context<Fcmp>,
 ) -> AnyElement {
-    let marker = if row.is_dir {
-        if row.open { "▾" } else { "▸" }
-    } else {
-        match row.verdict {
-            Verdict::Same => "=",
-            Verdict::Different => "≠",
-            Verdict::LeftOnly => "−",
-            Verdict::RightOnly => "+",
-            Verdict::Minor => "~",
-        }
+    let glyph = match row.verdict {
+        Verdict::Same => "=",
+        Verdict::Different => "≠",
+        Verdict::LeftOnly => "−",
+        Verdict::RightOnly => "+",
+        Verdict::Minor => "~",
     };
     let color = verdict_color(row.verdict);
     let mark_color = if row.verdict == Verdict::Same {
@@ -8964,14 +9229,32 @@ fn tree_row(
     } else {
         color
     };
-    let indent = px(6.0 + row.depth as f32 * 14.0);
+    let indent = px(2.0 + row.depth as f32 * ROW_INDENT);
     let name = SharedString::from(if row.is_dir && !row.open && row.children > 0 {
         format!("{} （{} 项）", row.name, row.children)
     } else {
         row.name.clone()
     });
-    let left_size = SharedString::from(human_size(row.left_size));
-    let right_size = SharedString::from(human_size(row.right_size));
+    let ext = SharedString::from(if row.is_dir {
+        String::new()
+    } else {
+        std::path::Path::new(&row.name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .unwrap_or_default()
+    });
+    let icon = type_icon(&row.name, row.is_dir);
+    // 目录不显示大小（元数据里没有「目录总大小」这一说，写 0 反而误导）。
+    let left_size = SharedString::from(if row.is_dir {
+        String::new()
+    } else {
+        human_size(row.left_size)
+    });
+    let right_size = SharedString::from(if row.is_dir {
+        String::new()
+    } else {
+        human_size(row.right_size)
+    });
     let left_time = SharedString::from(
         row.left_mtime
             .map(fc_core::fsutil::fmt_mtime)
@@ -8982,31 +9265,57 @@ fn tree_row(
             .map(fc_core::fsutil::fmt_mtime)
             .unwrap_or_default(),
     );
+    let left_crc = SharedString::from(row.left_crc.map(|c| format!("{c:08X}")).unwrap_or_default());
+    let right_crc = SharedString::from(
+        row.right_crc
+            .map(|c| format!("{c:08X}"))
+            .unwrap_or_default(),
+    );
 
-    let cell = |present: bool, size: &SharedString, mtime: &SharedString| -> AnyElement {
+    let cell = |present: bool,
+                block: AnyElement,
+                size: &SharedString,
+                mtime: &SharedString,
+                crc: &SharedString|
+     -> AnyElement {
         if !present {
             return div().flex_1().min_w_0().into_any_element();
         }
-        div()
+        let mut half = div()
             .flex()
             .flex_1()
             .min_w_0()
             .items_center()
             .gap_2()
             .pl(indent)
-            .pr_3()
-            .child(div().w(px(12.0)).text_color(rgb(mark_color)).child(marker))
+            .pr_2()
+            .child(block)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_color(rgb(color))
                     .child(name.clone()),
-            )
+            );
+        if show_ext {
+            half = half.child(
+                div()
+                    .w(px(COL_EXT))
+                    .flex_shrink_0()
+                    .text_right()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(ext.clone()),
+            );
+        }
+        half = half
             .child(
                 div()
-                    .w(px(76.0))
+                    .w(px(COL_SIZE))
+                    .flex_shrink_0()
                     .text_right()
                     .text_xs()
                     .text_color(rgb(DIM))
@@ -9014,13 +9323,25 @@ fn tree_row(
             )
             .child(
                 div()
-                    .w(px(140.0))
+                    .w(px(COL_TIME))
+                    .flex_shrink_0()
                     .text_right()
                     .text_xs()
                     .text_color(rgb(DIM))
                     .child(mtime.clone()),
-            )
-            .into_any_element()
+            );
+        if show_crc {
+            half = half.child(
+                div()
+                    .w(px(COL_CRC))
+                    .flex_shrink_0()
+                    .text_right()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(crc.clone()),
+            );
+        }
+        half.into_any_element()
     };
 
     div()
@@ -9034,16 +9355,27 @@ fn tree_row(
         .when(selected, |style| style.bg(rgb(0x25314a)))
         .when(marked && !selected, |style| style.bg(rgb(0x1e2a3d)))
         .hover(|style| style.bg(rgb(0x1f242d)))
+        .child(
+            div()
+                .w(px(COL_STATUS))
+                .flex_shrink_0()
+                .text_color(rgb(mark_color))
+                .child(glyph),
+        )
         .child(cell(
             row.verdict != Verdict::RightOnly,
+            dir_type_block(row, index * 2, icon, mark_color),
             &left_size,
             &left_time,
+            &left_crc,
         ))
         .child(div().w(px(1.0)).h(px(22.0)).bg(rgb(BORDER)))
         .child(cell(
             row.verdict != Verdict::LeftOnly,
+            dir_type_block(row, index * 2 + 1, icon, mark_color),
             &right_size,
             &right_time,
+            &right_crc,
         ))
         .on_mouse_down(
             MouseButton::Left,

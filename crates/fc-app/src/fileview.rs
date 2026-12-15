@@ -7,6 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use fc_core::Error;
+use fc_core::align::Align;
 use fc_core::hexdiff::{self, HexRow, HexSummary};
 use fc_core::image_info::{self, ImageInfo};
 use fc_core::office::{self, SheetDiff};
@@ -210,9 +211,10 @@ pub fn build_edited_sides(
     left: SideInput,
     right: SideInput,
     overrides: &crate::edit::Overrides,
+    align: Align,
 ) -> FileView {
     if overrides.is_empty() {
-        return build_sides(left, right);
+        return build_sides(left, right, align);
     }
     let lines = |input: &SideInput| -> Option<Vec<String>> {
         let bytes = input.bytes()?;
@@ -225,7 +227,7 @@ pub fn build_edited_sides(
     };
     let (Some(left_lines), Some(right_lines)) = (lines(&left), lines(&right)) else {
         // 有一侧不是文本：改动没法套，退回原样比较。
-        return build_sides(left, right);
+        return build_sides(left, right, align);
     };
     let left_lines = crate::edit::apply(left_lines, &overrides.left);
     let right_lines = crate::edit::apply(right_lines, &overrides.right);
@@ -233,14 +235,14 @@ pub fn build_edited_sides(
         || right_lines.len() > crate::model::ALIGN_LIMIT;
     FileView::Lines {
         kind: "文本",
-        diff: diff_from_lines(left_lines, right_lines, truncated),
+        diff: diff_from_lines(left_lines, right_lines, truncated, align),
     }
 }
 
 /// 两侧都从磁盘来就直接走 `build`；只要有一侧在归档里，就按字节取出来再比较。
-pub fn build_sides(left: SideInput, right: SideInput) -> FileView {
+pub fn build_sides(left: SideInput, right: SideInput, align: Align) -> FileView {
     if let (SideInput::Local(left), SideInput::Local(right)) = (&left, &right) {
-        return build(left, right);
+        return build(left, right, align);
     }
 
     let left_bytes = left.bytes();
@@ -279,12 +281,12 @@ pub fn build_sides(left: SideInput, right: SideInput) -> FileView {
         || right_lines.len() > crate::model::ALIGN_LIMIT;
     FileView::Lines {
         kind: "归档内文本",
-        diff: diff_from_lines(left_lines, right_lines, truncated),
+        diff: diff_from_lines(left_lines, right_lines, truncated, align),
     }
 }
 
 /// 组合出要显示的文件视图。所有重活都在 `fc-core`，这里只做分派。
-pub fn build(left: &Path, right: &Path) -> FileView {
+pub fn build(left: &Path, right: &Path, align: Align) -> FileView {
     let left_ok = left.is_file();
     let right_ok = right.is_file();
 
@@ -317,7 +319,7 @@ pub fn build(left: &Path, right: &Path) -> FileView {
             || right_lines.len() > crate::model::ALIGN_LIMIT;
         return FileView::Lines {
             kind: "Word 文档",
-            diff: diff_from_lines(left_lines, right_lines, truncated),
+            diff: diff_from_lines(left_lines, right_lines, truncated, align),
         };
     }
 
@@ -341,7 +343,7 @@ pub fn build(left: &Path, right: &Path) -> FileView {
         if text {
             return FileView::Lines {
                 kind: "文本（大文件）",
-                diff: diff_head(left, right),
+                diff: diff_head(left, right, align),
             };
         }
         return hex_view(HexSource::Files(left.to_path_buf(), right.to_path_buf()));
@@ -352,7 +354,7 @@ pub fn build(left: &Path, right: &Path) -> FileView {
     if both_text {
         return FileView::Lines {
             kind: "文本",
-            diff: build_diff(left, right),
+            diff: build_diff(left, right, align),
         };
     }
 
@@ -392,7 +394,7 @@ mod tests {
     fn text_files_take_the_line_view() {
         let left = temp("a.txt", b"one\ntwo\n");
         let right = temp("b.txt", b"one\nTWO\n");
-        match build(&left, &right) {
+        match build(&left, &right, Align::Standard) {
             FileView::Lines { kind, diff } => {
                 assert_eq!(kind, "文本");
                 // 改动的行按「删旧 + 增新」对齐，行数不一定等于文件行数。
@@ -406,7 +408,7 @@ mod tests {
     fn binary_files_take_the_hex_view() {
         let left = temp("a.bin", &[0u8, 1, 2, 3, 0, 255, 0, 7]);
         let right = temp("b.bin", &[0u8, 1, 2, 3, 0, 254, 0, 7]);
-        match build(&left, &right) {
+        match build(&left, &right, Align::Standard) {
             FileView::Hex(hex) => {
                 assert!(!hex.summary.identical);
                 assert!(!hex.rows.is_empty());
@@ -420,7 +422,7 @@ mod tests {
         let left = temp("only.txt", b"hello\n");
         let right = std::env::temp_dir().join("fcmp-view-does-not-exist.txt");
         let _ = std::fs::remove_file(&right);
-        let view = build(&left, &right);
+        let view = build(&left, &right, Align::Standard);
         assert_eq!(view.kind_label(), "文本");
         assert!(view.summary().contains("仅左侧"));
     }

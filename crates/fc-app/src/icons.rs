@@ -16,6 +16,10 @@ impl AssetSource for Icons {
         let bytes: &'static [u8] = match path {
             "icons/folder.svg" => include_bytes!("../assets/icons/folder.svg"),
             "icons/file.svg" => include_bytes!("../assets/icons/file.svg"),
+            "icons/doc.svg" => include_bytes!("../assets/icons/doc.svg"),
+            "icons/sheet.svg" => include_bytes!("../assets/icons/sheet.svg"),
+            "icons/image.svg" => include_bytes!("../assets/icons/image.svg"),
+            "icons/bin.svg" => include_bytes!("../assets/icons/bin.svg"),
             "icons/merge.svg" => include_bytes!("../assets/icons/merge.svg"),
             "icons/refresh.svg" => include_bytes!("../assets/icons/refresh.svg"),
             "icons/swap.svg" => include_bytes!("../assets/icons/swap.svg"),

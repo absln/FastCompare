@@ -36,17 +36,59 @@ pub enum Status {
     Different,
 }
 
+/// 内容比较的档位：**越贵的放越后面**，能靠元数据排除的绝不读文件。
+///
+/// 这是 Beyond Compare 那套「分层漏斗」的落地：
+/// 1. `Quick` 只比名称 / 大小 / 修改时间（遍历目录时顺带就拿到了，成本≈0）；
+/// 2. `Binary` 只对「大小相同、时间又不像同一次写入」的文件读内容，逐块比、
+///    发现第一个不同字节就停——对「明显不同」的文件最便宜；
+/// 3. `Crc` 也要读完整个文件，单次并不比 `Binary` 快，但算出来的 CRC32 能存进
+///    `crc-cache.json`，下次大小 + 时间没变就直接用缓存，连文件都不用打开。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentMode {
+    /// 只比元数据，不读内容。
+    Quick,
+    /// 逐字节（大块读、提前退出）。
+    Binary,
+    /// CRC32，可缓存复用。
+    Crc,
+}
+
+impl ContentMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ContentMode::Quick => "快速",
+            ContentMode::Binary => "二进制",
+            ContentMode::Crc => "CRC",
+        }
+    }
+
+    /// 打开它会不会读文件内容。
+    pub fn reads_content(self) -> bool {
+        self != ContentMode::Quick
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct DirOptions {
     pub ignore_git: bool,
-    pub content_check: bool,
+    pub content: ContentMode,
 }
 
 impl DirOptions {
     pub fn plain() -> Self {
         Self {
             ignore_git: true,
-            content_check: true,
+            content: ContentMode::Binary,
+        }
+    }
+
+    /// 只要元数据的快速档。
+    pub fn quick() -> Self {
+        Self {
+            ignore_git: true,
+            content: ContentMode::Quick,
         }
     }
 }
@@ -378,8 +420,9 @@ impl<'a> Builder<'a> {
                     }
                 }
                 (Some((false, l_size, l_time)), Some((false, r_size, r_time))) => {
-                    let same =
-                        l_size == r_size && (!self.opts.content_check || self.same_content(&rel));
+                    // 大小不同 = 内容必不同，连内容都不用读（最便宜的排除）。
+                    let same = l_size == r_size
+                        && (!self.opts.content.reads_content() || self.same_content(&rel));
                     let minor = same
                         && matches!((l_time, r_time), (Some(a), Some(b)) if (a - b).abs() > MINOR_TOLERANCE_MS);
                     if minor {

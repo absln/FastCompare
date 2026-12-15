@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fc_core::dircmp::{self, DirPage, DEFAULT_LIMIT};
-use fc_core::dirdiff::{DirOptions, Status};
+use fc_core::dirdiff::{ContentMode, DirOptions, Status};
 
 fn open(left: &std::path::Path, right: &std::path::Path, opts: DirOptions) -> fc_core::DirSession {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -84,6 +84,58 @@ fn nested_rows_only_appear_when_asked_for() {
 }
 
 #[test]
+fn crc_mode_reads_once_then_answers_from_cache() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let left = temp.path().join("l");
+    let right = temp.path().join("r");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    fs::write(left.join("same.bin"), b"1234567890").unwrap();
+    fs::write(right.join("same.bin"), b"1234567890").unwrap();
+    fs::write(left.join("diff.bin"), b"abcdefghij").unwrap();
+    fs::write(right.join("diff.bin"), b"abcdefghix").unwrap();
+
+    let store = temp.path().join("crc-cache.json");
+    let cache = Arc::new(std::sync::Mutex::new(fc_core::CrcCache::load(&store)));
+    let opts = DirOptions {
+        ignore_git: true,
+        content: ContentMode::Crc,
+    };
+    let scan = |cache: Arc<std::sync::Mutex<fc_core::CrcCache>>| {
+        dircmp::open_cached(
+            &left,
+            &right,
+            opts,
+            DEFAULT_LIMIT,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+            cache,
+        )
+        .expect("open should work")
+    };
+
+    let mut first = scan(cache.clone());
+    // 第一遍：两个文件都要读出来算 CRC，缓存里一个都没命中。
+    assert_eq!(first.content_read(), 2);
+    assert_eq!(first.content_from_cache(), 0);
+    let page = root(&mut first);
+    assert_eq!(by_name(&page, "same.bin").status, Status::Same);
+    assert_eq!(by_name(&page, "diff.bin").status, Status::Different);
+    cache.lock().unwrap().save().expect("cache should save");
+    assert_eq!(cache.lock().unwrap().len(), 4, "两个文件两侧各一条");
+
+    // 第二遍：大小和时间都没变，结论直接从缓存拿，一个字节都不读。
+    let mut second = scan(Arc::new(std::sync::Mutex::new(fc_core::CrcCache::load(
+        &store,
+    ))));
+    assert_eq!(second.content_read(), 2);
+    assert_eq!(second.content_from_cache(), 2);
+    let page = root(&mut second);
+    assert_eq!(by_name(&page, "same.bin").status, Status::Same);
+    assert_eq!(by_name(&page, "diff.bin").status, Status::Different);
+}
+
+#[test]
 fn same_size_but_different_bytes_is_only_caught_with_content_check() {
     let temp = tempfile::TempDir::new().unwrap();
     let left = temp.path().join("l");
@@ -98,14 +150,7 @@ fn same_size_but_different_bytes_is_only_caught_with_content_check() {
     let page = root(&mut with);
     assert_eq!(by_name(&page, "a.bin").status, Status::Different);
 
-    let mut none = open(
-        &left,
-        &right,
-        DirOptions {
-            ignore_git: true,
-            content_check: false,
-        },
-    );
+    let mut none = open(&left, &right, DirOptions::quick());
     let page = root(&mut none);
     assert_eq!(by_name(&page, "a.bin").status, Status::Same);
 }
@@ -145,14 +190,7 @@ fn deep_check_reads_each_file_once_and_caches_the_verdict() {
     assert_eq!(stats.same, 1, "b.bin");
     assert_eq!(stats.different, 2, "a.bin + c.bin");
 
-    let mut quick = open(
-        &left,
-        &right,
-        DirOptions {
-            ignore_git: true,
-            content_check: false,
-        },
-    );
+    let mut quick = open(&left, &right, DirOptions::quick());
     assert!(!quick.content_check());
     assert_eq!(quick.content_read(), 0);
     let page = root(&mut quick);
@@ -333,10 +371,7 @@ fn perf_scan_and_pages() {
     let mut quick = fc_core::dircmp::open(
         &left,
         &right,
-        DirOptions {
-            ignore_git: true,
-            content_check: false,
-        },
+        DirOptions::quick(),
         DEFAULT_LIMIT,
         cancel,
         &mut |_| {},
@@ -481,7 +516,7 @@ fn a_cancelled_deep_check_stops_before_it_verifies_everything() {
         &right,
         DirOptions {
             ignore_git: true,
-            content_check: true,
+            content: ContentMode::Binary,
         },
         DEFAULT_LIMIT,
         cancel,

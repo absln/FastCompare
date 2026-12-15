@@ -9,8 +9,10 @@
 //! - [`dirdiff`] – directory trees, including archives as trees
 //! - [`archive`] – zip container as a [`dirdiff::Source`]
 
+pub mod align;
 pub mod archive;
 pub mod binary;
+pub mod crcache;
 pub mod detect;
 pub mod diff;
 pub mod dircmp;
@@ -32,10 +34,14 @@ use std::path::Path;
 
 use serde::Serialize;
 
+pub use align::{align_lines, Align, LineTag as AlignTag};
 pub use binary::BinarySummary;
+pub use crcache::CrcCache;
 pub use diff::{DiffOptions, Hunk, Stats, Tag, WsPolicy};
 pub use dircmp::{DirNode, DirPage, DirProgress, DirSession};
-pub use dirdiff::{compare_dirs, DirEntry, DirOptions, DirReport, DirStats, Status as DirStatus};
+pub use dirdiff::{
+    compare_dirs, ContentMode, DirEntry, DirOptions, DirReport, DirStats, Status as DirStatus,
+};
 pub use error::{Error, Result};
 pub use hexdiff::{DiffRuns, HexCell, HexRow, HexSummary};
 pub use image_info::{is_image, ImageInfo};

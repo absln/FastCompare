@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use fc_core::dircmp;
+use fc_core::dirdiff::ContentMode;
 use fc_core::DirOptions;
 
 fn main() {
@@ -19,29 +20,66 @@ fn main() {
     let left = args.next().expect("<左> <右>");
     let right = args.next().expect("<右>");
     let page: usize = args.next().and_then(|n| n.parse().ok()).unwrap_or(200);
-    let deep = std::env::var("DEEP").is_ok();
+    // DEEP=1 走二进制校验，CRC=1 走 CRC 档（可以顺带看缓存命中）。
+    let content = if std::env::var("CRC").is_ok() {
+        ContentMode::Crc
+    } else if std::env::var("DEEP").is_ok() {
+        ContentMode::Binary
+    } else {
+        ContentMode::Quick
+    };
+    let cache_path = std::env::var("CRC_CACHE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("fcmp-crc-bench.json"));
 
     let opts = DirOptions {
         ignore_git: true,
-        content_check: deep,
+        content,
     };
+    let cache = Arc::new(std::sync::Mutex::new(fc_core::CrcCache::load(&cache_path)));
     let started = Instant::now();
-    let mut session = dircmp::open(
-        left.as_ref(),
-        right.as_ref(),
-        opts,
-        200_000,
-        Arc::new(AtomicBool::new(false)),
-        &mut |_| {},
-    )
+    let mut session = match content {
+        ContentMode::Crc => dircmp::open_cached(
+            left.as_ref(),
+            right.as_ref(),
+            opts,
+            200_000,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+            cache.clone(),
+        ),
+        _ => dircmp::open(
+            left.as_ref(),
+            right.as_ref(),
+            opts,
+            200_000,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        ),
+    }
     .expect("open");
     println!(
-        "open      {:>8.1} ms  (左 {} 项 / 右 {} 项, 逐字节 {})",
+        "open      {:>8.1} ms  (左 {} 项 / 右 {} 项, 内容档 {}, 读过 {} 个, 其中缓存命中 {})",
         started.elapsed().as_secs_f64() * 1000.0,
         session.left_total,
         session.right_total,
-        deep
+        content.label(),
+        session.content_read(),
+        session.content_from_cache()
     );
+    if content == ContentMode::Crc {
+        if let Ok(cache) = cache.lock() {
+            // 界面就是这样收尾的：比完把校验值写回缓存，下次直接命中。
+            let _ = cache.save();
+            println!(
+                "crc 缓存  {} 条（命中 {} / 未命中 {}，{}）",
+                cache.len(),
+                cache.hits(),
+                cache.misses(),
+                cache_path.display()
+            );
+        }
+    }
 
     for _ in 0..2 {
         let t = Instant::now();

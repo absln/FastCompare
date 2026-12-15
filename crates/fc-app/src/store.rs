@@ -186,10 +186,15 @@ impl Saved {
 }
 
 fn file() -> Option<PathBuf> {
+    app_dir().map(|dir| dir.join("session.json"))
+}
+
+/// `%APPDATA%\fcmp`：会话与 CRC 缓存都放这里。
+pub fn app_dir() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?;
-    Some(base.join("fcmp").join("session.json"))
+    Some(base.join("fcmp"))
 }
 
 pub fn load() -> Saved {

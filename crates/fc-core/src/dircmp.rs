@@ -23,7 +23,8 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::dirdiff::{DirOptions, DirStats, Status};
+use crate::crcache::{file_crc, CrcCache};
+use crate::dirdiff::{ContentMode, DirOptions, DirStats, Status};
 use crate::fsutil::{read_sorted, MAX_DEPTH};
 
 const CHUNK: usize = 64 * 1024;
@@ -64,6 +65,9 @@ pub struct DirNode {
     pub right_size: Option<u64>,
     pub left_mtime: Option<i64>,
     pub right_mtime: Option<i64>,
+    /// CRC 档算出来的校验值；只有两侧都存在且校验过的文件才有。
+    pub left_crc: Option<u32>,
+    pub right_crc: Option<u32>,
     /// Direct children on either side: 0 means this folder is empty.
     pub children: usize,
     /// Descendants on either side, for the "N items" hint on orphan folders.
@@ -104,13 +108,19 @@ pub struct DirSession {
     right_subtree: HashMap<String, usize>,
     left_dirs: HashSet<String>,
     right_dirs: HashSet<String>,
-    /// 逐字节校验过的文件：`true` 表示两侧内容相同。只有 `content_check` 打开时才会填；
-    /// 没填的文件按「大小相同就算相同」处理——界面读 `children` 时**不做任何磁盘 I/O**。
+    /// 逐字节校验过的文件：`true` 表示两侧内容相同。只有 `content` 档位不是
+    /// `Quick` 时才会填；没填的文件按「大小相同就算相同」处理——界面读
+    /// `children` 时**不做任何磁盘 I/O**。
     content: HashMap<String, bool>,
+    /// CRC 档算出来的校验值（左右各一个），界面「CRC」列直接用它显示，
+    /// 不必为了列一下数字再去读盘。没校验过的文件没有条目。
+    crcs: HashMap<String, (u32, u32)>,
     /// Size/mtime verdict for every directory, computed bottom-up at scan time.
     dir_status: HashMap<String, Status>,
     stats: DirStats,
     content_read: usize,
+    /// 其中有多少个是「直接从 CRC 缓存里拿的结论」——这些文件根本没被打开。
+    content_from_cache: usize,
 }
 
 struct SideScan {
@@ -407,7 +417,30 @@ pub fn open(
     cancel: Arc<AtomicBool>,
     progress: &mut dyn FnMut(DirProgress),
 ) -> io::Result<DirSession> {
-    open_with_depth(left, right, opts, limit, None, cancel, progress)
+    open_with_depth(left, right, opts, limit, None, cancel, progress, None)
+}
+
+/// 同上，但内容校验（`ContentMode::Crc`）可以把算出来的校验值写进 `cache`，
+/// 下次同样的文件直接用缓存判断，不必再读盘。
+pub fn open_cached(
+    left: &Path,
+    right: &Path,
+    opts: DirOptions,
+    limit: usize,
+    cancel: Arc<AtomicBool>,
+    progress: &mut dyn FnMut(DirProgress),
+    cache: Arc<std::sync::Mutex<CrcCache>>,
+) -> io::Result<DirSession> {
+    open_with_depth(
+        left,
+        right,
+        opts,
+        limit,
+        None,
+        cancel,
+        progress,
+        Some(cache),
+    )
 }
 
 /// Read only the two root listings. The reply is ready in milliseconds even when
@@ -420,9 +453,12 @@ pub fn open_shallow(
     cancel: Arc<AtomicBool>,
     progress: &mut dyn FnMut(DirProgress),
 ) -> io::Result<DirSession> {
-    open_with_depth(left, right, opts, limit, Some(1), cancel, progress)
+    open_with_depth(left, right, opts, limit, Some(1), cancel, progress, None)
 }
 
+/// 参数多是因为这里要把「层数 / 中止开关 / 进度 / CRC 缓存」都串起来，
+/// 对外的三入口（`open` / `open_cached` / `open_shallow`）各自省掉一部分。
+#[allow(clippy::too_many_arguments)]
 fn open_with_depth(
     left: &Path,
     right: &Path,
@@ -431,6 +467,7 @@ fn open_with_depth(
     max_depth: Option<usize>,
     cancel: Arc<AtomicBool>,
     progress: &mut dyn FnMut(DirProgress),
+    cache: Option<Arc<std::sync::Mutex<CrcCache>>>,
 ) -> io::Result<DirSession> {
     let started = Instant::now();
     let left_scan = scan_side(
@@ -472,16 +509,18 @@ fn open_with_depth(
         left_dirs: left_scan.dirs,
         right_dirs: right_scan.dirs,
         content: HashMap::new(),
+        crcs: HashMap::new(),
         dir_status: HashMap::new(),
         stats: DirStats::default(),
         content_read: 0,
+        content_from_cache: 0,
     };
     session.index_directories();
-    if opts.content_check && !session.shallow {
-        // 逐字节校验只跑这一遍，结果缓存在 session 里；界面展开目录时不再读盘。
+    if opts.content.reads_content() && !session.shallow {
+        // 内容校验只跑这一遍，结果缓存在 session 里；界面展开目录时不再读盘。
         // 大小不同的文件在索引阶段就已经判为不同，不会进这个循环。
         let cancel = session.cancel.clone();
-        session.verify_contents(&cancel, progress);
+        session.verify_contents(&cancel, progress, cache.as_ref());
         session.index_directories();
     }
     Ok(session)
@@ -493,16 +532,21 @@ impl DirSession {
     /// 这是唯一会读文件内容的入口，调用方要保证它在后台线程上跑（界面在
     /// `background_executor` 里调 `open`，所以天然满足）。`progress` 报的是
     /// 「已校验个数」，`side` 固定 Left，纯粹为了复用同一个回调类型。
+    ///
+    /// 档位决定怎么校验：`Binary` 逐块比、第一个不同字节就停；`Crc` 两侧各算
+    /// 一个 CRC32，`cache` 里大小 + 时间对得上就直接用缓存里的值，文件根本不打开。
     pub fn verify_contents(
         &mut self,
         cancel: &Arc<AtomicBool>,
         progress: &mut dyn FnMut(DirProgress),
+        cache: Option<&Arc<std::sync::Mutex<CrcCache>>>,
     ) {
         if !self.left_root.is_dir() || !self.right_root.is_dir() {
             // 归档没有可直接重开的路径，只能留着大小 + 时间的快速结论。
             return;
         }
-        let mut todo: Vec<String> = Vec::new();
+        let mode = self.opts.content;
+        let mut todo: Vec<(String, u64)> = Vec::new();
         for (rel, left) in &self.left {
             let Some(right) = self.right.get(rel) else {
                 continue;
@@ -523,23 +567,37 @@ impl DirSession {
                 if self.content.contains_key(&child_rel) {
                     continue;
                 }
-                todo.push(child_rel);
+                todo.push((child_rel, a.size));
             }
         }
         todo.sort();
 
         let mut done = 0usize;
-        for rel in todo {
+        let mut from_cache = 0usize;
+        for (rel, size) in todo {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let same = same_bytes(
-                &self.left_root.join(&rel),
-                &self.right_root.join(&rel),
-                cancel,
-            )
-            .unwrap_or(false);
-            self.content.insert(rel, same);
+            let left_path = self.left_root.join(&rel);
+            let right_path = self.right_root.join(&rel);
+            let verdict = match mode {
+                ContentMode::Quick => None,
+                ContentMode::Binary => {
+                    Some(same_bytes(&left_path, &right_path, cancel).unwrap_or(false))
+                }
+                ContentMode::Crc => crc_same(&left_path, &right_path, size, cancel, cache).map(
+                    |(same, cached, left_crc, right_crc)| {
+                        if cached {
+                            from_cache += 1;
+                        }
+                        self.crcs.insert(rel.clone(), (left_crc, right_crc));
+                        same
+                    },
+                ),
+            };
+            if let Some(same) = verdict {
+                self.content.insert(rel, same);
+            }
             done += 1;
             if done.is_multiple_of(PROGRESS_STEP / 4) {
                 progress(DirProgress {
@@ -553,6 +611,7 @@ impl DirSession {
             scanned: done,
         });
         self.content_read = self.content.len();
+        self.content_from_cache = from_cache;
     }
 
     /// Walk the union tree bottom-up and give every folder a size/mtime verdict.
@@ -653,9 +712,19 @@ impl DirSession {
         self.content_read
     }
 
-    /// 这个会话是否做了逐字节校验（构建它的 `DirOptions::content_check`）。
+    /// 这个会话用了哪一档内容比较（构建它的 `DirOptions::content`）。
+    pub fn content_mode(&self) -> ContentMode {
+        self.opts.content
+    }
+
+    /// 是否读过文件内容（`Quick` 档永远为 false）。
     pub fn content_check(&self) -> bool {
-        self.opts.content_check
+        self.opts.content.reads_content()
+    }
+
+    /// 有多少个文件的结论是直接从 CRC 缓存拿的（没有打开文件）。
+    pub fn content_from_cache(&self) -> usize {
+        self.content_from_cache
     }
 
     /// Compare one directory, returning `offset..offset+limit` rows of it.
@@ -757,6 +826,7 @@ impl DirSession {
                     0
                 };
 
+                let crc = self.crcs.get(&child_rel).copied();
                 entries.push(DirNode {
                     rel: child_rel,
                     name: name.to_string(),
@@ -767,6 +837,8 @@ impl DirSession {
                     right_size: b.map(|v| v.size),
                     left_mtime: a.and_then(|v| v.mtime),
                     right_mtime: b.and_then(|v| v.mtime),
+                    left_crc: crc.map(|c| c.0),
+                    right_crc: crc.map(|c| c.1),
                     children: child_count,
                     collapsed,
                     kind_mismatch,
@@ -896,6 +968,51 @@ fn read_chunk(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
         }
     }
     Ok(filled)
+}
+
+/// 文件的 `(大小, 修改时间毫秒)`：CRC 缓存就是按这两个值判断「还是不是同一个文件」。
+fn stat_sig(path: &Path) -> io::Result<(u64, i64)> {
+    let meta = fs::metadata(path)?;
+    let mtime = meta.modified().ok().and_then(to_millis).unwrap_or(0);
+    Ok((meta.len(), mtime))
+}
+
+/// CRC 档：两侧各拿一个 CRC32，相等就算内容相同。
+///
+/// 返回值第二项表示「这一对是不是靠缓存判出来的」——是的话一个字节都没读。
+fn crc_same(
+    left: &Path,
+    right: &Path,
+    size: u64,
+    cancel: &AtomicBool,
+    cache: Option<&Arc<std::sync::Mutex<CrcCache>>>,
+) -> Option<(bool, bool, u32, u32)> {
+    let (lsize, lmtime) = stat_sig(left).ok()?;
+    let (rsize, rmtime) = stat_sig(right).ok()?;
+    if lsize != size || rsize != size {
+        // 扫描完到这里文件被改过：大小都变了，直接判不同。
+        return Some((false, false, 0, 0));
+    }
+
+    let mut cached = true;
+    let mut value = |path: &Path, size: u64, mtime: i64| -> Option<u32> {
+        if let Some(cache) = cache {
+            let mut guard = cache.lock().ok()?;
+            if let Some(crc) = guard.lookup(path, size, mtime) {
+                return Some(crc);
+            }
+            cached = false;
+            let crc = file_crc(path, cancel).ok()?;
+            guard.put(path, size, mtime, crc);
+            return Some(crc);
+        }
+        cached = false;
+        file_crc(path, cancel).ok()
+    };
+
+    let left_crc = value(left, lsize, lmtime)?;
+    let right_crc = value(right, rsize, rmtime)?;
+    Some((left_crc == right_crc, cached, left_crc, right_crc))
 }
 
 pub const DEFAULT_LIMIT: usize = 500_000;
