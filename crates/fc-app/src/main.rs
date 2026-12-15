@@ -565,6 +565,8 @@ struct Fcmp {
     overrides: edit::Overrides,
     line_edit: Option<LineEdit>,
     last_file_click: Option<(std::time::Instant, usize, Side)>,
+    /// 目录表里上一次点中的行，用来认「双击」：单击只选中，双击才在新标签打开对比。
+    last_row_click: Option<(std::time::Instant, usize, Side)>,
     /// 名称过滤框是否处于输入状态。
     filtering: bool,
     /// 名称过滤框的内容（大小写不敏感的子串匹配）。
@@ -696,6 +698,7 @@ impl Fcmp {
             overrides: edit::Overrides::default(),
             line_edit: None,
             last_file_click: None,
+            last_row_click: None,
             filtering: false,
             filter_text: String::new(),
             ops: Ops::persistent(),
@@ -1798,7 +1801,12 @@ impl Fcmp {
         }
     }
 
-    /// 过滤掉同一次点击被重复投递的事件，否则目录会展开又立刻收起。
+    /// 过滤掉同一次点击被重复投递的事件，并在这里认「双击」。
+    ///
+    /// 两件事必须用不同的判据，之前混在一起才导致「双击没反应」：
+    /// 同一次物理点击被 gpui 投递两遍时，两次的坐标**完全一样**、间隔只有几毫秒；
+    /// 而真正的双击在 200–400 ms 之后、坐标会差几个像素。所以重复投递按
+    /// 「坐标相同 + 间隔 < 60 ms」判，双击按「同一行同一侧 + 间隔 < 500 ms」判。
     fn row_pressed(
         &mut self,
         index: usize,
@@ -1810,15 +1818,105 @@ impl Fcmp {
     ) {
         let now = std::time::Instant::now();
         if let Some((at, last_index, last_x, last_y)) = self.last_press {
-            let same_row = last_index == index;
-            let close = (last_x - x).abs() + (last_y - y).abs() < 8.0;
-            if same_row && close && now.duration_since(at).as_millis() < 400 {
+            let same_spot = (last_x - x).abs() < 0.5 && (last_y - y).abs() < 0.5;
+            if last_index == index && same_spot && now.duration_since(at).as_millis() < 60 {
                 debug_event(&format!("row_pressed: duplicate for {index}, ignored"));
                 return;
             }
         }
         self.last_press = Some((now, index, x, y));
+        let double = matches!(self.last_row_click, Some((at, ix, s))
+            if ix == index && s == side && now.duration_since(at).as_millis() < 500);
+        if double {
+            // 双击结束，再点一下要重新开始计数。
+            self.last_row_click = None;
+            debug_event(&format!("row {index} double click → 新标签打开"));
+            return self.activate_row(index, side, modifiers, cx);
+        }
+        self.last_row_click = Some((now, index, side));
         self.on_row_click(index, side, modifiers, cx);
+    }
+
+    /// 「打开」这一行的语义：目录＝展开（双击时只展开不收起），文件＝在新标签里
+    /// 做内容比较。双击、回车、右键「打开」都走这里，单击只负责选中。
+    fn activate_row(
+        &mut self,
+        index: usize,
+        side: Side,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.rows.get(index).cloned() else {
+            return;
+        };
+        if row.is_dir {
+            // 双击目录时第一次点击已经把它展开了，这里再切换一次会立刻收回去。
+            self.selected = Some(row.rel.clone());
+            self.selected_side = Some(side);
+            if !self.expanded.contains(&row.rel) {
+                self.expanded.insert(row.rel.clone());
+                self.rebuild_rows();
+            }
+            self.status = format!("{} · 已展开（{} 项）", row.rel, row.children).into();
+            cx.notify();
+            return;
+        }
+        let _ = modifiers;
+        self.open_row_in_tab(index, cx);
+    }
+
+    /// 把一行文件放到**新标签**里做内容比较，目录标签原样留着。
+    /// 归档里的一侧（文件在 zip / rar / 7z 里）拼不出磁盘路径，只有一侧存在时
+    /// 也没有「一对文件」可言，这两种情况退回就地打开。
+    fn open_row_in_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(index).cloned() else {
+            return;
+        };
+        if row.is_dir {
+            return;
+        }
+        let rel = row.rel.clone();
+        let (left_root, right_root, in_archive) = match self.session.as_ref() {
+            Some(session) => (
+                PathBuf::from(&session.left_label),
+                PathBuf::from(&session.right_label),
+                PathBuf::from(&session.left_label).is_file()
+                    || PathBuf::from(&session.right_label).is_file(),
+            ),
+            None => return,
+        };
+        if in_archive {
+            self.status = format!("{rel} 在归档里，只能在当前标签里比").into();
+            self.open_diff(index, cx);
+            return;
+        }
+        let left = left_root.join(&rel);
+        let right = right_root.join(&rel);
+        if !(left.is_file() && right.is_file()) {
+            // 只在一侧存在：就地打开，缺口那一栏照样看得见。
+            self.open_diff(index, cx);
+            return;
+        }
+        let left_text = left.to_string_lossy().to_string();
+        let right_text = right.to_string_lossy().to_string();
+        // 先把当前目录标签的状态记下来，再新开一个文件对标签。
+        self.sync_tab();
+        self.tabs.push(Tab {
+            left: left_text.clone(),
+            right: right_text.clone(),
+            selected: Some(row.name.clone()),
+            expanded: Vec::new(),
+            blank: false,
+        });
+        self.active = self.tabs.len() - 1;
+        self.reset_compare();
+        self.home = false;
+        self.left_path = left_text;
+        self.right_path = right_text;
+        self.preselect = None;
+        self.editing = None;
+        // 交给 `start_scan` 分派：两个普通文件→直接比内容；两个归档→当目录树比成员。
+        self.start_scan(cx);
     }
 
     fn on_row_click(
@@ -1913,7 +2011,16 @@ impl Fcmp {
 
         self.selected = Some(row.rel.clone());
         self.selected_side = Some(side);
-        self.open_diff(index, cx);
+        // 单击只选中：不读盘、不切视图。内容比较交给双击 / 回车 / 右键「打开」，
+        // 那三个都走 `activate_row`，在新标签里开一对文件。
+        if self.view != View::Dir || self.file.is_some() {
+            self.view = View::Dir;
+            self.file = None;
+            self.overrides.clear();
+            self.line_edit = None;
+        }
+        self.status = format!("{} · 双击在新标签里打开对比", row.rel).into();
+        cx.notify();
     }
 
     /// 两个文件直接比：不进目录面板，按扩展名分派到文本 / 表格 / 图片 / 十六进制视图。
@@ -4411,7 +4518,7 @@ impl Fcmp {
                     self.toggle_dir(&rel, cx);
                 } else if let Some(index) = self.rows.iter().position(|row| row.rel == rel) {
                     self.selected = Some(rel);
-                    self.open_diff(index, cx);
+                    self.open_row_in_tab(index, cx);
                     return;
                 }
             }
@@ -4676,7 +4783,13 @@ impl Fcmp {
             cx.notify();
             return;
         }
-        self.open_diff(next, cx);
+        // 上下移动只换选中行，不读文件；回车才在新标签里打开对比。
+        if self.view != View::Dir || self.file.is_some() {
+            self.view = View::Dir;
+            self.file = None;
+        }
+        self.status = format!("{} · 回车在新标签里打开对比", self.rows[next].rel).into();
+        cx.notify();
     }
 
     fn cursor_index(&self) -> Option<usize> {
@@ -5469,7 +5582,7 @@ impl Fcmp {
                 "enter" => {
                     if let Some(ix) = self.cursor_index() {
                         let side = self.selected_side.unwrap_or(Side::Left);
-                        return self.on_row_click(ix, side, gpui::Modifiers::default(), cx);
+                        return self.activate_row(ix, side, gpui::Modifiers::default(), cx);
                     }
                 }
                 _ => {}
@@ -5482,7 +5595,8 @@ impl Fcmp {
                     self.preview = None;
                 } else if self.editing.is_some() {
                     self.editing = None;
-                } else if self.view == View::File {
+                } else if self.view == View::File && !self.pair {
+                    // 文件对标签页没有目录列表可回，Esc 不动它。
                     self.view = View::Dir;
                 }
                 cx.notify();
