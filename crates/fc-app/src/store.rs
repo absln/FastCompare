@@ -128,6 +128,38 @@ impl Saved {
             .iter()
             .find(|item| item.left == left && item.right == right)
     }
+
+    /// 自动记一条会话（比较一完成就调）：同一对路径只把 `updated` 推到现在，
+    /// 名字和星标一律不动；没见过的路径对新建一条，名字留空（标题按文件夹名自动生成）。
+    /// 返回是否新建。
+    pub fn touch_pair(&mut self, left: &str, right: &str, updated: i64) -> bool {
+        let seen = self
+            .sessions
+            .iter_mut()
+            .find(|item| item.left == left && item.right == right);
+        let created = match seen {
+            Some(item) => {
+                item.updated = updated;
+                false
+            }
+            None => {
+                self.sessions.insert(
+                    0,
+                    Session {
+                        id: new_id(),
+                        name: String::new(),
+                        left: left.to_string(),
+                        right: right.to_string(),
+                        updated,
+                        pinned: false,
+                    },
+                );
+                true
+            }
+        };
+        self.sort_sessions();
+        created
+    }
 }
 
 fn file() -> Option<PathBuf> {
@@ -274,5 +306,31 @@ mod tests {
         assert_eq!(item.title(), "left ↔ right");
         item.name = "发布对比".to_string();
         assert_eq!(item.title(), "发布对比");
+    }
+
+    #[test]
+    fn touch_pair_adds_once_and_keeps_name_and_pin() {
+        let mut saved = Saved::default();
+        assert!(saved.touch_pair("C:\\a", "C:\\b", 10), "第一次是新建");
+        assert_eq!(saved.sessions.len(), 1);
+        assert_eq!(saved.sessions[0].title(), "a ↔ b", "没名字时按文件夹名");
+
+        let id = saved.sessions[0].id.clone();
+        saved.rename_session(&id, "发布对比");
+        saved.toggle_pin(&id);
+
+        assert!(
+            !saved.touch_pair("C:\\a", "C:\\b", 99),
+            "同一对路径不再新建"
+        );
+        assert_eq!(saved.sessions.len(), 1);
+        assert_eq!(saved.sessions[0].id, id, "id 不变");
+        assert_eq!(saved.sessions[0].name, "发布对比", "自动保存不动名字");
+        assert!(saved.sessions[0].pinned, "自动保存不动星标");
+        assert_eq!(saved.sessions[0].updated, 99, "只把时间推到现在");
+
+        assert!(saved.touch_pair("C:\\a", "C:\\c", 50), "换一侧就是另一条");
+        assert_eq!(saved.sessions.len(), 2);
+        assert_eq!(saved.sessions[0].right, "C:\\b", "置顶的仍排最前");
     }
 }

@@ -1555,6 +1555,8 @@ impl Fcmp {
                         this.apply_pending_expanded();
                         this.rebuild_rows();
                         this.stamp = this.stamp_now();
+                        // 比较成功就自动记进会话列表，不用再点「保存当前比较」。
+                        this.touch_session();
                         // `FCMP_DEBUG_MULTI=1`：选上前三个文件，便于截多选态。
                         if std::env::var("FCMP_DEBUG_MULTI").is_ok() {
                             let files: Vec<String> = this
@@ -4440,6 +4442,28 @@ impl Fcmp {
     }
 
     /// 把当前两侧路径存成一条会话；同一对路径重复保存就更新它。
+    /// 目录 / 归档比较一完成就写进会话列表：同一对路径只把时间推到现在，
+    /// 用户起的名字和星标都不动（`store::Saved::touch_pair` 负责去重）。
+    /// 文件对比较不进列表——那是单个文件的对照，不是「一对路径的会话」。
+    fn touch_session(&mut self) {
+        let left = self.left_path.trim().to_string();
+        let right = self.right_path.trim().to_string();
+        if left.is_empty() || right.is_empty() {
+            return;
+        }
+        self.saved.touch_pair(&left, &right, store::now_secs());
+    }
+
+    /// 当前这对路径在会话列表里的名字（自动保存过就一定有记录），用于「给当前比较命名」时回填。
+    fn current_session_name(&self) -> String {
+        let left = self.left_path.trim();
+        let right = self.right_path.trim();
+        self.saved
+            .find_pair(left, right)
+            .map(|item| item.name.clone())
+            .unwrap_or_default()
+    }
+
     fn save_current_session(&mut self, name: String, cx: &mut Context<Self>) {
         let left = self.left_path.trim().to_string();
         let right = self.right_path.trim().to_string();
@@ -7309,6 +7333,54 @@ impl Fcmp {
                     )
                     .child(
                         div()
+                            .id(SharedString::from(format!("session-pin-{id}")))
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded_sm()
+                            .text_color(rgb(if session.pinned { ACCENT } else { DIM }))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                            .child(if session.pinned { "★" } else { "☆" })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener({
+                                    let id = id.clone();
+                                    move |this, _event, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.saved.toggle_pin(&id);
+                                        this.persist();
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("session-rename-{id}")))
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded_sm()
+                            .text_color(rgb(DIM))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                            .child("✎")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener({
+                                    let id = id.clone();
+                                    let name = session.name.clone();
+                                    move |this, _event, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.renaming = Some(id.clone());
+                                        this.naming = false;
+                                        this.name_text = name.clone();
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
                             .id(SharedString::from(format!("session-del-{id}")))
                             .flex_shrink_0()
                             .px_1()
@@ -7321,7 +7393,10 @@ impl Fcmp {
                                 MouseButton::Left,
                                 cx.listener({
                                     let id = id.clone();
-                                    move |this, _event, _window, cx| this.delete_session(&id, cx)
+                                    move |this, _event, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_session(&id, cx)
+                                    }
                                 }),
                             ),
                     )
@@ -7339,7 +7414,7 @@ impl Fcmp {
                 .border_b_1()
                 .border_color(rgb(BORDER))
                 .child(div().flex_1().text_sm().text_color(rgb(FG)).child("会话"));
-            if !self.naming {
+            if !self.naming && self.renaming.is_none() {
                 head = head.child(
                     div()
                         .id("session-save")
@@ -7350,12 +7425,13 @@ impl Fcmp {
                         .text_xs()
                         .text_color(rgb(FG))
                         .cursor_pointer()
-                        .child("保存当前比较")
+                        .child("给当前比较命名")
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _event, _window, cx| {
+                                // 自动保存后这条只用来改名：先带出已有名字，方便直接改。
                                 this.naming = true;
-                                this.name_text.clear();
+                                this.name_text = this.current_session_name();
                                 cx.notify();
                             }),
                         ),
@@ -7383,6 +7459,9 @@ impl Fcmp {
             head
         };
 
+        // 名字那一行：`naming` 是「给当前这对路径起名」，`renaming` 是「改某一条的名字」，
+        // 两种都在这条输入框里输入，确认时走不同分支。
+        let renaming = self.renaming.is_some();
         let editing = div()
             .flex()
             .items_center()
@@ -7408,14 +7487,19 @@ impl Fcmp {
                         rgb(FG)
                     })
                     .child(SharedString::from(if self.name_text.is_empty() {
-                        "给这次比较起个名字，回车保存".to_string()
+                        if renaming {
+                            "输入新名字，回车确认；留空回到自动命名".to_string()
+                        } else {
+                            "给这次比较起个名字，回车确认".to_string()
+                        }
                     } else {
-                        self.name_text.clone()
+                        format!("{}▏", self.name_text)
                     })),
             )
             .child(
                 div()
                     .id("session-save-confirm")
+                    .flex_shrink_0()
                     .px_2()
                     .py_0p5()
                     .rounded_md()
@@ -7423,12 +7507,16 @@ impl Fcmp {
                     .text_xs()
                     .text_color(rgb(FG))
                     .cursor_pointer()
-                    .child("保存")
+                    .child(if renaming { "改名" } else { "保存" })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| {
-                            let name = this.name_text.clone();
-                            this.save_current_session(name, cx);
+                            if this.renaming.is_some() {
+                                this.commit_rename(cx);
+                            } else {
+                                let name = this.name_text.clone();
+                                this.save_current_session(name, cx);
+                            }
                         }),
                     ),
             );
@@ -7441,6 +7529,7 @@ impl Fcmp {
                 cx.listener(|this, _event, _window, cx| {
                     this.show_sessions = false;
                     this.naming = false;
+                    this.renaming = None;
                     cx.notify();
                 }),
             )
@@ -7457,20 +7546,20 @@ impl Fcmp {
                     .shadow_lg()
                     .overflow_hidden()
                     .child(head)
-                    .when(self.naming, |panel| panel.child(editing))
+                    .when(self.naming || renaming, |panel| panel.child(editing))
                     .child(if rows.is_empty() {
                         div()
                             .px_3()
                             .py_4()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("还没有保存过会话。比较一对路径后点「保存当前比较」。")
+                            .child("比较完一对目录 / 归档就会自动出现在这里，不需要手动保存。")
                             .into_any_element()
                     } else {
                         div().flex().flex_col().children(rows).into_any_element()
                     })
                     .child(div().px_3().py_1p5().text_xs().text_color(rgb(DIM)).child(
-                        "点任意会话在新标签里重开；× 删除。数据在 %APPDATA%\\fcmp\\session.json",
+                        "点任意会话在新标签里重开；☆ 置顶、✎ 改名、× 删除。数据在 %APPDATA%\\fcmp\\session.json",
                     )),
             )
             .into_any_element()
