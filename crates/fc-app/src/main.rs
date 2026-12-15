@@ -6826,7 +6826,125 @@ impl Fcmp {
                             this.new_tab(cx);
                         },
                         cx,
-                    )),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .mt_2()
+                            .p_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL))
+                            .child(div().text_xs().text_color(rgb(DIM)).child("外观与系统集成"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(64.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(rgb(DIM))
+                                            .child("主题"),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .id("home-theme-toggle")
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(rgb(BORDER))
+                                            .text_xs()
+                                            .text_color(rgb(FG))
+                                            .cursor_pointer()
+                                            .hover(|style| {
+                                                style.bg(rgb(0x1f232b)).border_color(rgb(ACCENT))
+                                            })
+                                            .child(SharedString::from(if theme::is_light() {
+                                                "明色"
+                                            } else {
+                                                "暗色"
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _event, _window, cx| {
+                                                    this.toggle_theme(cx)
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(64.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(rgb(DIM))
+                                            .child("右键菜单"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(rgb(DIM))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(if self.menu_installed {
+                                                "资源管理器右键已可用"
+                                            } else {
+                                                "资源管理器右键比较"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("home-shell-menu")
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(rgb(if self.menu_installed {
+                                                ACCENT
+                                            } else {
+                                                BORDER
+                                            }))
+                                            .text_xs()
+                                            .text_color(rgb(if self.menu_installed {
+                                                FG
+                                            } else {
+                                                DIM
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(|style| {
+                                                style.bg(rgb(0x1f232b)).text_color(rgb(FG))
+                                            })
+                                            .child(SharedString::from(if self.menu_installed {
+                                                "移除 ✓"
+                                            } else {
+                                                "安装"
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _event, _window, cx| {
+                                                    this.toggle_menu(cx)
+                                                }),
+                                            ),
+                                    ),
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -7082,86 +7200,6 @@ impl Fcmp {
                 ),
         )
         .child(div().flex_1())
-        .child(
-            div()
-                .id("theme-toggle")
-                .flex_shrink_0()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(BORDER))
-                .text_xs()
-                .text_color(rgb(DIM))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x1f232b)).text_color(rgb(FG)))
-                .child(SharedString::from(if theme::is_light() {
-                    "明色"
-                } else {
-                    "暗色"
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| this.toggle_theme(cx)),
-                ),
-        )
-        .child(
-            div()
-                .id("shell-menu")
-                .flex_shrink_0()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(if self.menu_installed { ACCENT } else { BORDER }))
-                .text_xs()
-                .text_color(rgb(if self.menu_installed { FG } else { DIM }))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x1f232b)).text_color(rgb(FG)))
-                .child(SharedString::from(if self.menu_installed {
-                    "右键菜单 ✓"
-                } else {
-                    "加右键菜单"
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| this.toggle_menu(cx)),
-                ),
-        )
-        .child(
-            div()
-                .id("sessions-open")
-                .flex_shrink_0()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(if self.show_sessions { ACCENT } else { BORDER }))
-                .text_xs()
-                .text_color(rgb(if self.show_sessions { FG } else { DIM }))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x1f232b)).text_color(rgb(FG)))
-                .child(SharedString::from(format!(
-                    "会话 {}",
-                    self.saved.sessions.len()
-                )))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| {
-                        this.show_sessions = !this.show_sessions;
-                        this.naming = false;
-                        this.name_text.clear();
-                        cx.notify();
-                    }),
-                ),
-        )
-        .child(
-            div()
-                .pr_1()
-                .text_xs()
-                .text_color(rgb(DIM))
-                .child(SharedString::from(format!("{} 个比较", self.tabs.len()))),
-        )
         .into_any_element()
     }
 
