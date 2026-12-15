@@ -43,7 +43,9 @@ pub enum Status {
 /// 2. `Binary` 只对「大小相同、时间又不像同一次写入」的文件读内容，逐块比、
 ///    发现第一个不同字节就停——对「明显不同」的文件最便宜；
 /// 3. `Crc` 也要读完整个文件，单次并不比 `Binary` 快，但算出来的 CRC32 能存进
-///    `crc-cache.json`，下次大小 + 时间没变就直接用缓存，连文件都不用打开。
+///    `crc-cache.json`，下次大小 + 时间没变就直接用缓存，连文件都不用打开；
+/// 4. `Sha` 同理，只是换成 SHA-256：同样可缓存，但 32 字节的摘要碰撞概率远低于
+///    CRC32，需要「敢签字」的结论时用它。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentMode {
@@ -53,6 +55,8 @@ pub enum ContentMode {
     Binary,
     /// CRC32，可缓存复用。
     Crc,
+    /// SHA-256，可缓存复用，强度最高。
+    Sha,
 }
 
 impl ContentMode {
@@ -61,6 +65,7 @@ impl ContentMode {
             ContentMode::Quick => "快速",
             ContentMode::Binary => "二进制",
             ContentMode::Crc => "CRC",
+            ContentMode::Sha => "SHA",
         }
     }
 

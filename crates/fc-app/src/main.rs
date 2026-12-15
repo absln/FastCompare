@@ -37,7 +37,7 @@ use gpui::{
     size, uniform_list,
 };
 use highlight::{Lang, changed_mask, pieces};
-use model::{LineKind, SectionRow, TreeRow, Verdict, build_rows};
+use model::{LineKind, MAX_ROWS, SectionRow, TreeRow, Verdict, build_rows};
 use shellmenu::{PICK_LEGEND, WITH_LEGEND};
 
 /// 界面里所有颜色都从这里出：暗色主题原样，明色主题把亮度翻过来（见 `theme`）。
@@ -59,6 +59,13 @@ fn crc_cache_path() -> std::path::PathBuf {
         .join("crc-cache.json")
 }
 
+/// 目录扫描清单缓存的位置（几十万项的清单不进去，见 `ScanStore::MAX_ITEMS`）。
+fn scan_cache_path() -> std::path::PathBuf {
+    store::app_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("scan-cache.bin")
+}
+
 const BG: u32 = 0x14161a;
 const PANEL: u32 = 0x1b1e24;
 const FIELD: u32 = 0x22262e;
@@ -76,6 +83,16 @@ const MINOR: u32 = 0x6fa8dc;
 /// Entry limit for one scan. The paged engine keeps the window at one screen of
 /// rows, so this only bounds how much of a huge tree is indexed at all.
 const SCAN_LIMIT: usize = 200_000;
+
+/// 每次扫描的条目上限。到顶之后只停文件、目录骨架照旧保留（不会再出现
+/// 「扫着扫着某些目录就不见了」）；`FCMP_SCAN_LIMIT=500000` 可以调高。
+fn scan_limit() -> usize {
+    std::env::var("FCMP_SCAN_LIMIT")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1_000)
+        .unwrap_or(SCAN_LIMIT)
+}
 
 /// 分段显示时差异块前后保留的相同行数。
 const SECTION_CONTEXT: usize = 3;
@@ -523,6 +540,9 @@ struct Fcmp {
     content: ContentMode,
     /// CRC 校验值缓存（`%APPDATA%\fcmp\crc-cache.json`），CRC 档跨运行复用。
     crc: Arc<std::sync::Mutex<fc_core::CrcCache>>,
+    /// 目录扫描清单缓存（`%APPDATA%\fcmp\scan-cache.bin`）：同一对路径的元数据
+    /// 清单留一份，下次进来先拿它铺满列表，后台照常重扫核对。
+    scan_cache: fc_core::ScanStore,
     /// 文本视图的按行对齐算法：标准（LCS）/ Myers / Patience。
     align: Align,
     /// 目录表格的附加列：扩展名、CRC（默认只显示 名称 / 大小 / 修改时间）。
@@ -665,8 +685,11 @@ impl Fcmp {
             selected_side: None,
             file: None,
             pair: false,
-            // 默认快速档；`FCMP_DIR_DEEP=1` 走二进制，`FCMP_DIR_CRC=1` 走 CRC。
-            content: if std::env::var("FCMP_DIR_CRC").is_ok() {
+            // 默认快速档；`FCMP_DIR_DEEP=1` 走二进制，`FCMP_DIR_CRC=1` 走 CRC，
+            // `FCMP_DIR_SHA=1` 走 SHA-256（验收截图用）。
+            content: if std::env::var("FCMP_DIR_SHA").is_ok() {
+                ContentMode::Sha
+            } else if std::env::var("FCMP_DIR_CRC").is_ok() {
                 ContentMode::Crc
             } else if std::env::var("FCMP_DIR_DEEP").is_ok() {
                 ContentMode::Binary
@@ -676,6 +699,7 @@ impl Fcmp {
             crc: Arc::new(std::sync::Mutex::new(fc_core::CrcCache::load(
                 crc_cache_path(),
             ))),
+            scan_cache: fc_core::ScanStore::load(&scan_cache_path()),
             align: Align::Standard,
             show_ext: false,
             show_crc: false,
@@ -901,6 +925,11 @@ impl Fcmp {
     fn accept_paths(&mut self, lines: Vec<String>, cx: &mut Context<Self>) {
         let mut paired = false;
         for line in lines {
+            // 不带路径的再次启动：只把窗口叫到前台，不多开窗口。
+            if line == "focus" {
+                cx.activate(true);
+                continue;
+            }
             if let Some(path) = line.strip_prefix("left\t") {
                 self.pending_left = Some(path.to_string());
                 self.status =
@@ -1245,6 +1274,13 @@ impl Fcmp {
             }
             None => self.rows.clear(),
         }
+        // 行数到顶时把话说清楚——不提示的话，看起来就像「有些东西不见了」。
+        if self.rows.len() >= MAX_ROWS {
+            self.status = format!(
+                "列表已到 {MAX_ROWS} 行显示上限，更深的内容没有铺进来（收起一些目录再展开别处即可）"
+            )
+            .into();
+        }
     }
 
     /// 目录行的操作条：复制 / 移动 / 删除 / 预览 / 撤销。
@@ -1402,12 +1438,6 @@ impl Fcmp {
         self.token += 1;
         let token = self.token;
         self.busy = true;
-        self.session = None;
-        self.rows.clear();
-        self.selected = None;
-        self.file = None;
-        self.expanded.clear();
-        self.status = "正在读取首层…".into();
         self.editing = None;
         self.scan_progress
             .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1417,6 +1447,46 @@ impl Fcmp {
         self.cancel_scan = Some(cancel.clone());
         let cancel_left = cancel.clone();
         let cancel_right = cancel.clone();
+        let limit = scan_limit();
+
+        // 同一对路径的重扫（自动重扫、切回标签、手动重新加载）不清空列表：
+        // 旧清单留在屏幕上顶到新结果回来为止，界面不会先缩成光秃秃的首层。
+        let want_left = left.to_string_lossy().to_string();
+        let want_right = right.to_string_lossy().to_string();
+        let same_pair = self.session.as_ref().is_some_and(|session| {
+            session.left_label.trim() == want_left.trim()
+                && session.right_label.trim() == want_right.trim()
+        });
+
+        // 扫描清单缓存：同一对路径、根目录指纹没变，就把上次的元数据清单先铺出来。
+        // 它只是「名字 / 大小 / 修改时间」，和快速档结论一致；后台照样整份重扫核对。
+        let mut seeded = false;
+        if let Some(snap) = self.scan_cache.get(&want_left, &want_right) {
+            let session = snap.into_session(limit);
+            let (l, r) = (session.left_total, session.right_total);
+            if !same_pair {
+                self.expanded.clear();
+                self.selected = None;
+                self.file = None;
+            }
+            self.session = Some(session);
+            self.apply_pending_expanded();
+            self.rebuild_rows();
+            self.status =
+                format!("先用上次的扫描清单（左 {l} 项 / 右 {r} 项），后台核对中…").into();
+            seeded = true;
+            debug_event("scan-cache: 命中，先铺旧清单");
+        }
+        if !same_pair && !seeded {
+            self.session = None;
+            self.rows.clear();
+            self.expanded.clear();
+            self.selected = None;
+            self.file = None;
+            self.status = "正在读取首层…".into();
+        } else if !seeded {
+            self.status = "路径有变动，正在重新扫描（列表暂时保留旧的）…".into();
+        }
 
         let shallow_left = left.clone();
         let shallow_right = right.clone();
@@ -1429,7 +1499,7 @@ impl Fcmp {
                     ignore_git: true,
                     content: ContentMode::Quick,
                 },
-                SCAN_LIMIT,
+                limit,
                 cancel_left,
                 &mut |_| {},
             )
@@ -1451,19 +1521,19 @@ impl Fcmp {
                 progress.store(step.scanned, std::sync::atomic::Ordering::Relaxed);
             };
             let opened = match content {
-                ContentMode::Crc => dircmp::open_cached(
+                ContentMode::Crc | ContentMode::Sha => dircmp::open_cached(
                     &left,
                     &right,
                     opts,
-                    SCAN_LIMIT,
+                    limit,
                     cancel_right,
                     &mut sink,
                     crc.clone(),
                 ),
-                _ => dircmp::open(&left, &right, opts, SCAN_LIMIT, cancel_right, &mut sink),
+                _ => dircmp::open(&left, &right, opts, limit, cancel_right, &mut sink),
             };
             // 缓存写盘放在后台线程收尾，界面不用等它。
-            if content == ContentMode::Crc
+            if matches!(content, ContentMode::Crc | ContentMode::Sha)
                 && let Ok(cache) = crc.lock()
             {
                 let _ = cache.save();
@@ -1501,6 +1571,9 @@ impl Fcmp {
                                     format!("后台扫描 / 二进制校验：{n} 项…").into()
                                 }
                                 ContentMode::Crc => format!("后台扫描 / CRC 校验：{n} 项…").into(),
+                                ContentMode::Sha => {
+                                    format!("后台扫描 / SHA-256 校验：{n} 项…").into()
+                                }
                             };
                             cx.notify();
                         }
@@ -1546,10 +1619,14 @@ impl Fcmp {
                 }
                 match first {
                     Ok(session) => {
+                        // 屏幕上已经有清单了（缓存铺的、或者上一次的结果），
+                        // 就别拿「只有首层」的结果把它换掉——那正是列表看着变少的原因。
+                        if this.session.is_some() {
+                            debug_event("shallow-skip: 已有清单，首层不覆盖");
+                            cx.notify();
+                            return;
+                        }
                         debug_event("shallow-ok: 首层已挂上");
-                        this.status = format!("首层 {} 项，后台继续扫描…", session.left_total)
-                            .replace("{} 项", "")
-                            .into();
                         this.status = format!(
                             "首层已就绪（左 {} 项，右 {} 项），后台继续…",
                             session.left_total, session.right_total
@@ -1560,13 +1637,18 @@ impl Fcmp {
                         this.rebuild_rows();
                     }
                     Err(err) => {
-                        this.busy = false;
                         let cancelled = err.contains("取消");
                         debug_event(if cancelled {
                             "shallow-cancelled: 首层被中止"
                         } else {
                             "shallow-err: 首层读不出来"
                         });
+                        // 屏幕上已经有完整清单时，首层失败不影响它，等全量那份就行。
+                        if this.session.is_some() {
+                            cx.notify();
+                            return;
+                        }
+                        this.busy = false;
                         this.status = if cancelled {
                             "已中止比较（已经扫出来的行还留着）".into()
                         } else {
@@ -1604,6 +1686,11 @@ impl Fcmp {
                                 session.content_read(),
                                 session.content_from_cache()
                             ),
+                            ContentMode::Sha => format!(
+                                " · SHA-256 校验 {} 个文件（缓存命中 {}）",
+                                session.content_read(),
+                                session.content_from_cache()
+                            ),
                         };
                         this.status = format!(
                             "左 {} 项 / 右 {} 项，{} 毫秒 · 相同 {}，不同 {}，仅左 {}，仅右 {}{}",
@@ -1617,6 +1704,24 @@ impl Fcmp {
                             mode
                         )
                         .into();
+                        // 到扫描上限时明说，别让人以为是目录自己少了（目录骨架是保留的，
+                        // 丢的只是超预算的文件）。
+                        if session.truncated {
+                            this.status = format!(
+                                "{} · 已到扫描上限 {} 项，超出预算的文件未列出（目录仍在，可用 FCMP_SCAN_LIMIT 调高）",
+                                this.status, limit
+                            )
+                            .into();
+                        }
+                        // 扫描清单落盘：下次同一对路径先进来先铺列表，再后台核对。
+                        let snap = session.snapshot();
+                        this.scan_cache.put(snap);
+                        let cache_copy = this.scan_cache.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = cache_copy.save(&scan_cache_path());
+                            })
+                            .detach();
                         this.session = Some(session);
                         this.apply_pending_expanded();
                         this.rebuild_rows();
@@ -6161,6 +6266,7 @@ impl Fcmp {
             (ContentMode::Quick, "dir-content-quick"),
             (ContentMode::Binary, "dir-content-binary"),
             (ContentMode::Crc, "dir-content-crc"),
+            (ContentMode::Sha, "dir-content-sha"),
         ] {
             let active = self.content == mode;
             row = row.child(
@@ -6317,8 +6423,9 @@ impl Fcmp {
                 self.show_crc,
                 |this, cx| {
                     this.show_crc = !this.show_crc;
-                    if this.show_crc && this.content != ContentMode::Crc {
-                        // CRC 列要有值，得先按 CRC 档校一遍。
+                    if this.show_crc && !matches!(this.content, ContentMode::Crc | ContentMode::Sha)
+                    {
+                        // 这一列要有值，得先按带校验值的档位校一遍（CRC 就够，SHA 更严）。
                         this.content = ContentMode::Crc;
                         this.start_scan(cx);
                     } else {
@@ -9379,12 +9486,17 @@ fn tree_row(
             .map(fc_core::fsutil::fmt_mtime)
             .unwrap_or_default(),
     );
-    let left_crc = SharedString::from(row.left_crc.map(|c| format!("{c:08X}")).unwrap_or_default());
-    let right_crc = SharedString::from(
-        row.right_crc
-            .map(|c| format!("{c:08X}"))
-            .unwrap_or_default(),
-    );
+    // 「摘要」列：CRC 档显示 CRC32，SHA 档显示 SHA-256 的前 8 位。
+    let left_sig = SharedString::from(match (&row.left_sha, row.left_crc) {
+        (Some(sha), _) => sha.clone(),
+        (None, Some(crc)) => format!("{crc:08X}"),
+        (None, None) => String::new(),
+    });
+    let right_sig = SharedString::from(match (&row.right_sha, row.right_crc) {
+        (Some(sha), _) => sha.clone(),
+        (None, Some(crc)) => format!("{crc:08X}"),
+        (None, None) => String::new(),
+    });
 
     let cell = |present: bool,
                 block: AnyElement,
@@ -9481,7 +9593,7 @@ fn tree_row(
             dir_type_block(row, index * 2, icon, mark_color),
             &left_size,
             &left_time,
-            &left_crc,
+            &left_sig,
         ))
         .child(div().w(px(1.0)).h(px(22.0)).bg(rgb(BORDER)))
         .child(cell(
@@ -9489,7 +9601,7 @@ fn tree_row(
             dir_type_block(row, index * 2 + 1, icon, mark_color),
             &right_size,
             &right_time,
-            &right_crc,
+            &right_sig,
         ))
         .on_mouse_down(
             MouseButton::Left,

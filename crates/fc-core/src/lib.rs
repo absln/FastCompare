@@ -36,9 +36,9 @@ use serde::Serialize;
 
 pub use align::{align_lines, Align, LineTag as AlignTag};
 pub use binary::BinarySummary;
-pub use crcache::CrcCache;
+pub use crcache::{file_sha256, CrcCache};
 pub use diff::{DiffOptions, Hunk, Stats, Tag, WsPolicy};
-pub use dircmp::{DirNode, DirPage, DirProgress, DirSession};
+pub use dircmp::{DirNode, DirPage, DirProgress, DirSession, ScanSnapshot, ScanStore};
 pub use dirdiff::{
     compare_dirs, ContentMode, DirEntry, DirOptions, DirReport, DirStats, Status as DirStatus,
 };

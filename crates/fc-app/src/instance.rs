@@ -1,19 +1,24 @@
-//! 单实例 + 路径队列。
+//! 单实例 + 路径队列：**全程只有一个进程**，新的比较都以标签页的形式开。
 //!
-//! 第二个 `fcmp-gpui` 起来时，如果已经有一个窗口在跑，就把命令行里的路径通过本机
-//! 端口交给它，自己直接退出——资源管理器里连点多下只留一个窗口。
-//! 端口写在 `%TEMP%\fcmp-gpui.port`，谁先起来谁占。
+//! 本机固定端口 [`PORT`] 由先起来的那个窗口占住。第二个 `fcmp-gpui` 起来时：
+//! 连得上（并且对端先报 `fcmp` 这三个字节）就把命令行里的路径递给它、自己退出；
+//! 连不上（那是别的程序占着端口，或者根本没有实例）就照常开窗。
+//!
+//! 窗口收到路径后走 `open_pair`：当前标签是空白页就地用掉，否则新开一个标签——
+//! 于是「再点一次 exe / 资源管理器里再比一对」都只是多一个标签，不会多一个进程。
+//!
+//! 什么路径都没带（双击 exe、开始菜单）时发一句 `focus`：已有窗口直接激活到前台。
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
-/// 端口号存在这里，后起的实例读它。
-fn port_file() -> PathBuf {
-    std::env::temp_dir().join("fcmp-gpui.port")
-}
+/// 本机只允许一个窗口占这个端口。
+pub const PORT: u16 = 47813;
+
+/// 对端是不是 fcmp：先互报一句，避免把别人的端口当成自己人。
+const HELLO: &[u8; 4] = b"fcmp";
 
 /// 资源管理器有两个动词：`--left` 埋下左侧那一项，`--with` 把它和点中的这一项配对。
 /// 不带动词的路径先排队，等到第二项再比。
@@ -44,42 +49,48 @@ pub fn launch_lines(raw: &[String]) -> Vec<String> {
     lines
 }
 
-/// 把路径交给已经在跑的那个窗口；没有实例在跑（端口文件过期、连不上）就返回 false。
-pub fn forward(lines: &[String]) -> bool {
-    if lines.is_empty() {
-        return false;
-    }
-    let Some(port) = std::fs::read_to_string(port_file())
-        .ok()
-        .and_then(|text| text.trim().parse::<u16>().ok())
-    else {
-        return false;
-    };
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
-        return false;
-    };
-    // 对端读完就关，写一小段就够。
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
-    let payload = format!("{}\n", lines.join("\n"));
-    stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok()
+fn addr() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], PORT))
 }
 
-/// 占住端口，返回一条「又来了一批路径」的通道。
-/// 端口占不住说明本机上已经有一个窗口在跑（它先占了），这里返回 `None`，
-/// 由调用方照常开窗——多开一个窗口总比什么都不开好。
-pub fn listen() -> Option<Receiver<Vec<String>>> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
-    let port = listener.local_addr().ok()?.port();
-    let _ = std::fs::write(port_file(), port.to_string());
+/// 把路径交给已经在跑的那个窗口。返回 `true` 表示本机确实已有实例（调用方该退出）。
+/// 不带路径也返回 `true`——那只是把已有窗口叫到前台。
+pub fn forward(lines: &[String]) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr(), Duration::from_millis(300)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+    // 握手：对面先报 `fcmp`，确认是我们自己的窗口而不是别的程序占着端口。
+    let mut hello = [0u8; 4];
+    if stream.read_exact(&mut hello).is_err() || &hello != HELLO {
+        return false;
+    }
+    let payload = if lines.is_empty() {
+        "focus\n".to_string()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+    let _ = stream.write_all(payload.as_bytes());
+    let _ = stream.flush();
+    true
+}
 
+/// 占住固定端口，返回一条「又来了一批路径」的通道。
+/// 端口占不到说明本机上已经有一个窗口在跑（它先占了），这里返回 `None`。
+pub fn listen() -> Option<Receiver<Vec<String>>> {
+    let listener = TcpListener::bind(addr()).ok()?;
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut stream = stream;
             let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+            if stream.write_all(HELLO).is_err() {
+                continue;
+            }
             let mut text = String::new();
-            // 对方写完就关，读到 EOF 为止。
+            // 对方写完就关，读到 EOF 为止（调用方一般会主动 shutdown）。
             let _ = stream.read_to_string(&mut text);
             let lines: Vec<String> = text
                 .lines()
@@ -127,16 +138,19 @@ mod tests {
         assert_eq!(launch_lines(&raw), vec!["C:\\only".to_string()]);
     }
 
+    /// 一个进程独占端口：第二个 `listen` 必须失败，它只能 `forward` 给第一个。
     #[test]
-    fn empty_arguments_are_not_forwarded() {
-        assert!(!forward(&[]));
-    }
+    fn one_instance_owns_the_port() {
+        let rx = listen().expect("first listener takes the port");
+        assert!(listen().is_none(), "第二个实例占不到端口");
 
-    #[test]
-    fn a_listener_hands_paths_over_the_port() {
-        let rx = listen().expect("bind a port");
         assert!(forward(&["x\ty".to_string(), "z".to_string()]));
         let got = rx.recv_timeout(Duration::from_secs(2)).expect("delivered");
         assert_eq!(got, vec!["x\ty".to_string(), "z".to_string()]);
+
+        // 不带路径：只把已有窗口叫到前台。
+        assert!(forward(&[]));
+        let got = rx.recv_timeout(Duration::from_secs(2)).expect("focus");
+        assert_eq!(got, vec!["focus".to_string()]);
     }
 }

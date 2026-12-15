@@ -21,9 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::crcache::{file_crc, CrcCache};
+use crate::crcache::{file_crc, file_sha256, CrcCache};
 use crate::dirdiff::{ContentMode, DirOptions, DirStats, Status};
 use crate::fsutil::{read_sorted, MAX_DEPTH};
 
@@ -45,8 +45,8 @@ pub struct DirProgress {
     pub scanned: usize,
 }
 
-#[derive(Debug, Clone)]
-struct Child {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Child {
     name: String,
     is_dir: bool,
     size: u64,
@@ -68,6 +68,9 @@ pub struct DirNode {
     /// CRC 档算出来的校验值；只有两侧都存在且校验过的文件才有。
     pub left_crc: Option<u32>,
     pub right_crc: Option<u32>,
+    /// SHA 档的摘要前缀（8 位十六进制），界面「摘要」列用它。
+    pub left_sha: Option<String>,
+    pub right_sha: Option<String>,
     /// Direct children on either side: 0 means this folder is empty.
     pub children: usize,
     /// Descendants on either side, for the "N items" hint on orphan folders.
@@ -115,6 +118,8 @@ pub struct DirSession {
     /// CRC 档算出来的校验值（左右各一个），界面「CRC」列直接用它显示，
     /// 不必为了列一下数字再去读盘。没校验过的文件没有条目。
     crcs: HashMap<String, (u32, u32)>,
+    /// SHA 档算出来的摘要（左右各一份十六进制），界面「CRC / 摘要」列用它显示。
+    hashes: HashMap<String, (String, String)>,
     /// Size/mtime verdict for every directory, computed bottom-up at scan time.
     dir_status: HashMap<String, Status>,
     stats: DirStats,
@@ -129,6 +134,192 @@ struct SideScan {
     dirs: HashSet<String>,
     total: usize,
     truncated: bool,
+}
+
+/// 一份可以落盘的「扫描清单」：两侧的元数据索引 + 当时的根目录指纹。
+///
+/// 它只是**元数据**（名字 / 类型 / 大小 / 修改时间），不含任何内容校验结论，
+/// 所以拿它先铺出来的界面，结论和「快速档」一致。命中缓存后界面立刻有内容，
+/// 后台照常重扫一遍再把结果换上来——缓存用来省等待，不用来当真相。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanSnapshot {
+    pub left_label: String,
+    pub right_label: String,
+    pub left_total: usize,
+    pub right_total: usize,
+    pub truncated: bool,
+    pub(crate) left: BTreeMap<String, Vec<Child>>,
+    pub(crate) right: BTreeMap<String, Vec<Child>>,
+    pub left_subtree: HashMap<String, usize>,
+    pub right_subtree: HashMap<String, usize>,
+    pub left_dirs: HashSet<String>,
+    pub right_dirs: HashSet<String>,
+    /// 落盘时两侧根目录的（大小, 修改时间毫秒）。根目录变了就当缓存过期。
+    pub left_stamp: Option<(u64, i64)>,
+    pub right_stamp: Option<(u64, i64)>,
+}
+
+impl ScanSnapshot {
+    /// 这一侧收了多少项（两侧取大的，用来限制缓存体积）。
+    pub fn items(&self) -> usize {
+        self.left_total.max(self.right_total)
+    }
+
+    /// 根目录指纹还对不对得上（对不上就不用拿出来给用户看了）。
+    pub fn fresh(&self) -> bool {
+        fresh_stamp(&self.left_label, self.left_stamp)
+            && fresh_stamp(&self.right_label, self.right_stamp)
+    }
+
+    /// 把 `a` `b` 换成一份可以直接用的会话：结论按「大小 + 修改时间」现算。
+    pub fn into_session(self, limit: usize) -> DirSession {
+        let mut session = DirSession {
+            left_label: self.left_label,
+            right_label: self.right_label,
+            left_total: self.left_total,
+            right_total: self.right_total,
+            truncated: self.truncated,
+            elapsed_ms: 0,
+            shallow: false,
+            opts: DirOptions {
+                ignore_git: true,
+                content: ContentMode::Quick,
+            },
+            limit,
+            cancel: Arc::new(AtomicBool::new(false)),
+            left_root: PathBuf::new(),
+            right_root: PathBuf::new(),
+            left: self.left,
+            right: self.right,
+            left_subtree: self.left_subtree,
+            right_subtree: self.right_subtree,
+            left_dirs: self.left_dirs,
+            right_dirs: self.right_dirs,
+            content: HashMap::new(),
+            crcs: HashMap::new(),
+            hashes: HashMap::new(),
+            dir_status: HashMap::new(),
+            stats: DirStats::default(),
+            content_read: 0,
+            content_from_cache: 0,
+        };
+        session.index_directories();
+        session
+    }
+}
+
+/// 路径 + （大小, 修改时间毫秒）对不对得上。
+fn fresh_stamp(label: &str, stamp: Option<(u64, i64)>) -> bool {
+    let Some(stamp) = stamp else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(label) else {
+        return false;
+    };
+    let size = if meta.is_dir() { 0 } else { meta.len() };
+    let mtime = meta.modified().ok().and_then(to_millis).unwrap_or(0);
+    size == stamp.0 && mtime == stamp.1
+}
+
+/// 「扫描清单」缓存：一对路径一条，最多 [`ScanStore::MAX_ENTRIES`] 条，
+/// 超出按最近使用淘汰；单条超过 [`ScanStore::MAX_ITEMS`] 项的不入缓存
+/// （几十万项的清单落盘要几十 MB，读回来的时间已经不比重扫快）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScanStore {
+    entries: Vec<ScanEntry>,
+    /// 命中次数，界面上「缓存命中 N 次」用它。
+    hits: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScanEntry {
+    key: String,
+    used: i64,
+    snap: ScanSnapshot,
+}
+
+impl ScanStore {
+    pub const MAX_ENTRIES: usize = 12;
+    pub const MAX_ITEMS: usize = 40_000;
+
+    pub fn hits(&self) -> usize {
+        self.hits
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn key(left: &str, right: &str) -> String {
+        format!("{}\u{1}{}", left.trim(), right.trim())
+    }
+
+    /// 从磁盘读回来；文件不在 / 版本不对都返回空缓存，不报错。
+    pub fn load(path: &Path) -> Self {
+        let Ok(bytes) = fs::read(path) else {
+            return Self::default();
+        };
+        bincode::deserialize(&bytes).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let bytes = bincode::serialize(self)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        fs::write(path, bytes)
+    }
+
+    /// 取一份还新鲜的清单；根目录指纹对不上就把这条丢掉（并算一次未命中）。
+    pub fn get(&mut self, left: &str, right: &str) -> Option<ScanSnapshot> {
+        let key = Self::key(left, right);
+        let pos = self.entries.iter().position(|entry| entry.key == key)?;
+        if !self.entries[pos].snap.fresh() {
+            self.entries.remove(pos);
+            return None;
+        }
+        let now = now_millis();
+        self.entries[pos].used = now;
+        self.hits += 1;
+        Some(self.entries[pos].snap.clone())
+    }
+
+    /// 存一份清单（同一对路径覆盖），顺手淘汰最久没用的与过大的条目。
+    pub fn put(&mut self, snap: ScanSnapshot) {
+        if snap.items() > Self::MAX_ITEMS {
+            return;
+        }
+        let key = Self::key(&snap.left_label, &snap.right_label);
+        let used = now_millis();
+        match self.entries.iter_mut().find(|entry| entry.key == key) {
+            Some(entry) => {
+                entry.snap = snap;
+                entry.used = used;
+            }
+            None => self.entries.push(ScanEntry { key, used, snap }),
+        }
+        self.entries
+            .sort_by_key(|entry| std::cmp::Reverse(entry.used));
+        self.entries.truncate(Self::MAX_ENTRIES);
+    }
+
+    /// 清空（界面上「清空扫描缓存」用）。
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.hits = 0;
+    }
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|dur| dur.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn join_rel(parent: &str, name: &str) -> String {
@@ -200,9 +391,6 @@ impl Walk {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "扫描已取消"));
             }
-            if self.truncated {
-                break;
-            }
 
             let Some(entry) = frame.entries.next() else {
                 let done = stack.pop().expect("frame checked above");
@@ -220,19 +408,26 @@ impl Walk {
             if self.ignore_git && name == ".git" {
                 continue;
             }
-            if self.total >= self.limit {
+            let file_type = entry.file_type()?;
+            let is_dir = file_type.is_dir();
+            // 预算用完以后**只丢文件、保住目录骨架**：原来这里是整体停止，
+            // 后面按遍历顺序还没轮到的目录就凭空消失了，看起来就是「目录变少」。
+            // 现在目录行照样收进来，只是不再往里走、不再收它下面的文件。
+            let over = self.truncated || self.total >= self.limit;
+            if over && !is_dir {
                 self.truncated = true;
-                break;
+                continue;
+            }
+            if over {
+                self.truncated = true;
             }
 
-            let file_type = entry.file_type()?;
             let metadata = entry.metadata().ok();
             let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
             let mtime = metadata
                 .as_ref()
                 .and_then(|m| m.modified().ok())
                 .and_then(to_millis);
-            let is_dir = file_type.is_dir();
 
             self.map.entry(rel.clone()).or_default().push(Child {
                 name: name.clone(),
@@ -249,7 +444,7 @@ impl Walk {
                 let child_rel = join_rel(&rel, &name);
                 let depth = depth_of(&child_rel);
                 let capped = depth >= MAX_DEPTH || self.max_depth.is_some_and(|cap| depth >= cap);
-                if capped {
+                if over || capped {
                     // Stop at the cap: the folder row is real, its inside is not.
                     self.dirs.insert(child_rel.clone());
                     self.subtree.insert(child_rel, 0);
@@ -313,12 +508,16 @@ fn scan_archive_side(
     dirs.insert(String::new());
 
     for entry in manifest {
-        if total >= limit {
-            truncated = true;
-            break;
-        }
         if cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "扫描已取消"));
+        }
+        // 和目录扫描一致：超出预算后文件不再收，目录骨架保留。
+        let over = truncated || total >= limit;
+        if over {
+            truncated = true;
+            if !entry.is_dir {
+                continue;
+            }
         }
         total += 1;
         let depth = depth_of(&entry.rel);
@@ -510,6 +709,7 @@ fn open_with_depth(
         right_dirs: right_scan.dirs,
         content: HashMap::new(),
         crcs: HashMap::new(),
+        hashes: HashMap::new(),
         dir_status: HashMap::new(),
         stats: DirStats::default(),
         content_read: 0,
@@ -591,6 +791,15 @@ impl DirSession {
                             from_cache += 1;
                         }
                         self.crcs.insert(rel.clone(), (left_crc, right_crc));
+                        same
+                    },
+                ),
+                ContentMode::Sha => sha_same(&left_path, &right_path, size, cancel, cache).map(
+                    |(same, cached, left_hex, right_hex)| {
+                        if cached {
+                            from_cache += 1;
+                        }
+                        self.hashes.insert(rel.clone(), (left_hex, right_hex));
                         same
                     },
                 ),
@@ -827,6 +1036,8 @@ impl DirSession {
                 };
 
                 let crc = self.crcs.get(&child_rel).copied();
+                // 摘要只给前 8 位：列宽固定，够看出两侧一不一样。
+                let sha = self.hashes.get(&child_rel);
                 entries.push(DirNode {
                     rel: child_rel,
                     name: name.to_string(),
@@ -839,6 +1050,8 @@ impl DirSession {
                     right_mtime: b.and_then(|v| v.mtime),
                     left_crc: crc.map(|c| c.0),
                     right_crc: crc.map(|c| c.1),
+                    left_sha: sha.map(|(l, _)| l.chars().take(8).collect()),
+                    right_sha: sha.map(|(_, r)| r.chars().take(8).collect()),
                     children: child_count,
                     collapsed,
                     kind_mismatch,
@@ -862,6 +1075,32 @@ impl DirSession {
 
     pub fn limit(&self) -> usize {
         self.limit
+    }
+
+    /// 把这份会话的元数据清单拍成快照，交给 [`ScanStore`] 落盘。
+    /// 内容校验结论（`content` / `crcs`）不带走——它们比清单更容易过期。
+    pub fn snapshot(&self) -> ScanSnapshot {
+        let stamp = |root: &PathBuf| -> Option<(u64, i64)> {
+            let meta = fs::metadata(root).ok()?;
+            let size = if meta.is_dir() { 0 } else { meta.len() };
+            let mtime = meta.modified().ok().and_then(to_millis).unwrap_or(0);
+            Some((size, mtime))
+        };
+        ScanSnapshot {
+            left_label: self.left_label.clone(),
+            right_label: self.right_label.clone(),
+            left_total: self.left_total,
+            right_total: self.right_total,
+            truncated: self.truncated,
+            left: self.left.clone(),
+            right: self.right.clone(),
+            left_subtree: self.left_subtree.clone(),
+            right_subtree: self.right_subtree.clone(),
+            left_dirs: self.left_dirs.clone(),
+            right_dirs: self.right_dirs.clone(),
+            left_stamp: stamp(&self.left_root),
+            right_stamp: stamp(&self.right_root),
+        }
     }
 }
 
@@ -1017,6 +1256,41 @@ fn crc_same(
 
 pub const DEFAULT_LIMIT: usize = 500_000;
 
+/// SHA 档：两侧各拿一个 SHA-256，相等就算内容相同（同样可以吃缓存）。
+fn sha_same(
+    left: &Path,
+    right: &Path,
+    size: u64,
+    cancel: &AtomicBool,
+    cache: Option<&Arc<std::sync::Mutex<CrcCache>>>,
+) -> Option<(bool, bool, String, String)> {
+    let (lsize, lmtime) = stat_sig(left).ok()?;
+    let (rsize, rmtime) = stat_sig(right).ok()?;
+    if lsize != size || rsize != size {
+        return Some((false, false, String::new(), String::new()));
+    }
+
+    let mut cached = true;
+    let mut value = |path: &Path, size: u64, mtime: i64| -> Option<String> {
+        if let Some(cache) = cache {
+            let mut guard = cache.lock().ok()?;
+            if let Some(hex) = guard.lookup_sha(path, size, mtime) {
+                return Some(hex);
+            }
+            cached = false;
+            let hex = file_sha256(path, cancel).ok()?;
+            guard.put_sha(path, size, mtime, hex.clone());
+            return Some(hex);
+        }
+        cached = false;
+        file_sha256(path, cancel).ok()
+    };
+
+    let left_hex = value(left, lsize, lmtime)?;
+    let right_hex = value(right, rsize, rmtime)?;
+    Some((left_hex == right_hex, cached, left_hex, right_hex))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,5 +1321,92 @@ mod tests {
         let r = Some(&right);
         assert_eq!(union_count(&Some(&left), &Some(&right)), 3);
         assert_eq!(union(&l, &r).len(), 3);
+    }
+
+    /// 预算用完以后，目录行必须还在（原来整体停下，后面的目录凭空消失）。
+    #[test]
+    fn truncation_keeps_the_dir_skeleton() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("l");
+        let right = dir.path().join("r");
+        for root in [&left, &right] {
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            std::fs::write(root.join("a.txt"), b"a").unwrap();
+            std::fs::write(root.join("sub/inner.txt"), b"b").unwrap();
+        }
+        let session = open(
+            &left,
+            &right,
+            DirOptions::quick(),
+            1,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(session.truncated, "上限 1 项必然截断");
+        let mut session = session;
+        let page = session.children("", 0, 100).unwrap();
+        let names: Vec<&str> = page.entries.iter().map(|n| n.name.as_str()).collect();
+        assert!(names.contains(&"sub"), "目录骨架要保留：{names:?}");
+    }
+
+    #[test]
+    fn scan_store_roundtrip_and_invalidates_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("l");
+        let right = dir.path().join("r");
+        for root in [&left, &right] {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join("a.txt"), b"a").unwrap();
+        }
+        let session = open(
+            &left,
+            &right,
+            DirOptions::quick(),
+            100,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .unwrap();
+        let snap = session.snapshot();
+        let path = dir.path().join("scan-cache.bin");
+
+        let mut store = ScanStore::default();
+        store.put(snap);
+        store.save(&path).unwrap();
+
+        let mut back = ScanStore::load(&path);
+        let left_s = left.display().to_string();
+        let right_s = right.display().to_string();
+        assert!(back.get(&left_s, &right_s).is_some(), "同路径同指纹应命中");
+        assert_eq!(back.hits(), 1);
+
+        // 根目录内容一变，指纹对不上，缓存必须作废（否则界面会摆过期结果）。
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(left.join("b.txt"), b"b").unwrap();
+        assert!(back.get(&left_s, &right_s).is_none(), "根目录变了要作废");
+        assert_eq!(back.len(), 0);
+    }
+
+    #[test]
+    fn scan_store_skips_oversized_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ScanStore::default();
+        store.put(ScanSnapshot {
+            left_label: dir.path().display().to_string(),
+            right_label: dir.path().display().to_string(),
+            left_total: ScanStore::MAX_ITEMS + 1,
+            right_total: 0,
+            truncated: false,
+            left: BTreeMap::new(),
+            right: BTreeMap::new(),
+            left_subtree: HashMap::new(),
+            right_subtree: HashMap::new(),
+            left_dirs: HashSet::new(),
+            right_dirs: HashSet::new(),
+            left_stamp: None,
+            right_stamp: None,
+        });
+        assert!(store.is_empty(), "超过 4 万项的清单不入缓存");
     }
 }
