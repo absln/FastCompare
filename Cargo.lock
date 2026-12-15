@@ -1841,6 +1841,7 @@ version = "0.1.0"
 dependencies = [
  "chardetng",
  "chrono",
+ "crc32fast",
  "encoding_rs",
  "filetime",
  "image",
@@ -1848,6 +1849,7 @@ dependencies = [
  "rar-reader",
  "rar-rs",
  "serde",
+ "serde_json",
  "sevenz-rust",
  "similar",
  "tempfile",
