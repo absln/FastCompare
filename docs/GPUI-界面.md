@@ -313,7 +313,7 @@ res.compile();
 | --- | --- | --- |
 | 标题栏 | 32 | ◆ + 标题 + 最小化 / 最大化 / 关闭 |
 | 标签栏 | 30 | 多个比较会话，`+` 新建 |
-| 路径行 | 约 40 | 左右两个路径框 + 上一层 / 选文件夹 / 选归档 + 「比较」+ 交换 |
+| 路径行 | 约 40 | 左右两个**固定宽度**的路径框（各 430）+ 上一层 / 选文件夹 / 选归档 + 「比较」+ 交换 |
 | 工具栏 | 42 | 视图切换 ｜ 按视图变化的按钮组 ｜ 右端状态文字 |
 | 内容 | 剩余 | 目录树 / 文件双栏 / 合并三栏 |
 
@@ -324,6 +324,8 @@ res.compile();
 - **三方合并**：一行说明文字 + 「开始合并」图标。
 
 **复制 / 移动只出一个方向**：看当前选中行在哪一侧、以及它是否存在——选中的是左栏就只出「向右复制 / 向右移动」，选中的是右栏就只出向左的两个按钮，行只在一侧存在时也只出可行的那一个方向。这样不会像原来那样并排摆两个箭头却总有一个是灰的。
+
+**路径框固定宽度（r27）**：左右两个路径框各 430px（`PATH_FIELD_W`），不随窗口伸缩，两个框永远一样宽，窗口拉宽拉窄时这一行都不会跳动；三个方图标跟在各自框后面，剩下的空间推给右端的「比较 / 交换」。长路径按字符数（`PATH_FIELD_CHARS = 58`）从**头部**截断，留成 `…\new-chat\fcmp\docs` 这样——路径的末级目录最有用，砍尾会把最该看的字吃掉。窗口被拉得很窄时框可以压到 240px 起步，免得把「比较」挤出屏幕。三方合并那三个框同理，固定 280px（`MERGE_FIELD_W`）。
 
 **图标**：`crates/fc-app/assets/icons/` 里 27 个 16×16 SVG（folder、file、merge、refresh、swap、expand、collapse、copy-left/right、move-left/right、plus、pencil、trash、eye、undo、redo、prev、next、sections、numbers、syntax、filter、save、close、up、archive），由 `src/icons.rs` 用 `include_bytes!` 编进 exe，`Application::new().with_assets(icons::Icons)` 注册。gpui 只取 SVG 的 alpha 当遮罩、颜色继承所在元素的文字色，所以一套图标在明 / 暗主题下都能直接反色。
 

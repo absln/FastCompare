@@ -74,6 +74,14 @@ const SECTION_CONTEXT: usize = 3;
 /// 三方合并里「相同块」最多画几行（其余折成一句提示）。
 const MERGE_PREVIEW: usize = 8;
 
+/// 路径输入框的固定宽度（逻辑像素）。宽度不随窗口伸缩：左右两框一样宽，
+/// 长路径靠省略号截断，窗口拉宽拉窄时这一行都不会跳动。
+const PATH_FIELD_W: f32 = 430.0;
+/// 固定宽度下大约放得下多少个字符（12px 等宽近似），超出的部分从头部截掉。
+const PATH_FIELD_CHARS: usize = 58;
+/// 三方合并那三个路径框窄一点，三个并排才放得下。
+const MERGE_FIELD_W: f32 = 280.0;
+
 /// 图片视图的三种看法：并排、叠加、热力图。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImageMode {
@@ -2909,7 +2917,8 @@ impl Fcmp {
         div()
             .id(SharedString::from(format!("merge-field-{index}")))
             .flex()
-            .flex_1()
+            .w(px(MERGE_FIELD_W))
+            .flex_shrink_0()
             .min_w_0()
             .items_center()
             .px_2()
@@ -3000,6 +3009,7 @@ impl Fcmp {
                     .child(left_pick)
                     .child(right_field)
                     .child(right_pick)
+                    .child(div().flex_1())
                     .child(
                         div()
                             .id("merge-run")
@@ -5693,7 +5703,8 @@ impl Fcmp {
         let shown = if empty {
             format!("{label}：点击后输入路径")
         } else {
-            value.clone()
+            // 框宽固定，长路径只留尾巴，避免省略号把最关键的末级目录吃掉。
+            tail_path(&value, PATH_FIELD_CHARS)
         };
         let can_up = parent_of_dir(&value).is_some();
         let color = if empty { DIM } else { FG };
@@ -5701,8 +5712,7 @@ impl Fcmp {
         div()
             .flex()
             .items_center()
-            .flex_1()
-            .min_w_0()
+            .flex_shrink_0()
             .child(
                 div()
                     .flex()
@@ -5715,8 +5725,11 @@ impl Fcmp {
                             } else {
                                 "right-field"
                             })
-                            .flex_1()
-                            .min_w_0()
+                            // 固定宽度：两个框永远一样宽，不随窗口伸缩跳来跳去；
+                            // 窗口被拉得特别窄时允许压到 240，免得把「比较」挤出屏幕。
+                            .w(px(PATH_FIELD_W))
+                            .max_w(px(PATH_FIELD_W))
+                            .min_w(px(240.0))
                             .px_2()
                             .py_1()
                             .rounded_md()
@@ -5799,6 +5812,8 @@ impl Fcmp {
                     .items_center()
                     .child(self.path_field(Side::Left, "左侧", cx))
                     .child(self.path_field(Side::Right, "右侧", cx))
+                    // 两个框宽度固定，余下的空间推给右端的「比较 / 交换」。
+                    .child(div().flex_1())
                     .child(
                         div()
                             .id("compare")
@@ -8295,6 +8310,20 @@ fn set_image_mode(this: &mut Fcmp, mode: ImageMode, cx: &mut Context<Fcmp>) {
     })
     .detach();
     cx.notify();
+}
+
+/// 路径框里显示用的缩写：太长就只留尾巴（前导 `…`）。
+/// 路径有信息量的部分在末尾（目录名 / 文件名），砍头比砍尾更好认。
+fn tail_path(value: &str, max_chars: usize) -> String {
+    let count = value.chars().count();
+    if count <= max_chars {
+        return value.to_string();
+    }
+    let tail: String = value
+        .chars()
+        .skip(count - (max_chars - 1))
+        .collect::<String>();
+    format!("…{tail}")
 }
 
 /// 目录路径的上一层；盘根、UNC 共享根、相对路径都返回 `None`。
