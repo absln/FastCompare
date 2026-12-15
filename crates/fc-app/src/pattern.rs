@@ -1,7 +1,8 @@
 //! 过滤框的 gitignore 语法：`*`、`?`、`**`、行首 `/` 锚定、行尾 `/` 只匹配目录、`!` 取反。
 //!
-//! 过滤框里空格或逗号分隔多条规则，和 `.gitignore` 一样：先按顺序判定，
-//! 后面的规则覆盖前面的，最后一条说了算；只看规则本身，不读磁盘上的 `.gitignore`。
+//! 读法和 `.gitignore` 一样：**写出来的模式就是「排除」**，`!` 开头表示「放回来」。
+//! 不写任何规则 = 不过滤。过滤框里空格或逗号分隔多条规则，先按顺序判定，
+//! 后面的规则覆盖前面的，最后一条说了算；只看规则本身，不读磁盘上的 `.gitignore` 文件。
 
 /// 一条规则。
 #[derive(Debug, Clone)]
@@ -65,7 +66,8 @@ impl Patterns {
         self.rules.is_empty()
     }
 
-    /// 这一行要不要留下。没有任何「保留」规则时，只要不是被 `!` 命中就留下。
+    /// 这一行要不要留下。没写规则就全留；写了规则就是「命中即排除」，
+    /// `!` 开头的规则把命中的项重新放回来（和 `.gitignore` 的读法一致）。
     pub fn keeps(&self, rel: &str, is_dir: bool) -> bool {
         if self.rules.is_empty() {
             return true;
@@ -75,16 +77,16 @@ impl Patterns {
             .filter(|seg| !seg.is_empty())
             .map(|seg| seg.to_lowercase())
             .collect();
-        let mut kept: Option<bool> = None;
+        let mut hidden = false;
         for rule in &self.rules {
             if rule.dir_only && !is_dir {
                 continue;
             }
             if rule.hits(&path) {
-                kept = Some(!rule.negate);
+                hidden = !rule.negate;
             }
         }
-        kept.unwrap_or_else(|| !self.rules.iter().any(|rule| !rule.negate))
+        !hidden
     }
 }
 
@@ -168,52 +170,52 @@ mod tests {
 
     #[test]
     fn bare_name_matches_at_any_depth() {
-        assert!(keeps("main.rs", "src/main.rs", false));
-        assert!(keeps("main.rs", "main.rs", false));
-        assert!(!keeps("main.rs", "src/main.rs.bak", false));
+        assert!(!keeps("main.rs", "src/main.rs", false));
+        assert!(!keeps("main.rs", "main.rs", false));
+        assert!(keeps("main.rs", "src/main.rs.bak", false));
     }
 
     #[test]
     fn wildcards_work_inside_a_segment() {
-        assert!(keeps("*.rs", "src/main.rs", false));
-        assert!(!keeps("*.rs", "README.md", false));
-        assert!(keeps("main.?s", "main.rs", false));
-        assert!(!keeps("main.?s", "main.rss", false));
+        assert!(!keeps("*.rs", "src/main.rs", false));
+        assert!(keeps("*.rs", "README.md", false));
+        assert!(!keeps("main.?s", "main.rs", false));
+        assert!(keeps("main.?s", "main.rss", false));
     }
 
     #[test]
     fn anchored_pattern_only_matches_from_the_root() {
-        assert!(keeps("/src/main.rs", "src/main.rs", false));
-        assert!(!keeps("/src/main.rs", "crates/src/main.rs", false));
+        assert!(!keeps("/src/main.rs", "src/main.rs", false));
+        assert!(keeps("/src/main.rs", "crates/src/main.rs", false));
     }
 
     #[test]
     fn double_star_spans_directories() {
-        assert!(keeps("src/**/*.rs", "src/a/b/c.rs", false));
-        assert!(keeps("src/**", "src/a/b/c.rs", false));
-        assert!(!keeps("src/**", "tests/a.rs", false));
+        assert!(!keeps("src/**/*.rs", "src/a/b/c.rs", false));
+        assert!(!keeps("src/**", "src/a/b/c.rs", false));
+        assert!(keeps("src/**", "tests/a.rs", false));
     }
 
     #[test]
     fn trailing_slash_only_matches_directories() {
-        assert!(keeps("target/", "target", true));
-        assert!(!keeps("target/", "target", false));
+        assert!(!keeps("target/", "target", true));
+        assert!(keeps("target/", "target", false));
     }
 
     #[test]
-    fn negation_removes_a_match() {
-        assert!(!keeps("*.rs !main.rs", "main.rs", false));
-        assert!(keeps("*.rs !main.rs", "lib.rs", false));
+    fn negation_puts_a_match_back() {
+        assert!(keeps("*.rs !main.rs", "main.rs", false));
+        assert!(!keeps("*.rs !main.rs", "lib.rs", false));
     }
 
     #[test]
-    fn only_negation_hides_the_matched_entries() {
-        assert!(!keeps("!*.md", "README.md", false));
+    fn negation_alone_hides_nothing() {
+        assert!(keeps("!*.md", "README.md", false));
         assert!(keeps("!*.md", "main.rs", false));
     }
 
     #[test]
     fn later_rules_win() {
-        assert!(keeps("*.rs !main.rs main.rs", "main.rs", false));
+        assert!(!keeps("*.rs !main.rs main.rs", "main.rs", false));
     }
 }

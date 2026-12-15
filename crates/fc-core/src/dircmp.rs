@@ -657,6 +657,30 @@ pub fn open_shallow(
     open_with_depth(left, right, opts, limit, Some(1), cancel, progress, None)
 }
 
+/// 只扫到第 `depth` 层，内容校验留给调用方（可用 [`DirSession::adopt_verdicts`]
+/// 复用上一层已经读过的结论）。界面「一层一层往外长」就是靠它：
+/// 第 1 层几毫秒回来先把目录甩上去，之后 2、3、4…… 每层回来再刷一次。
+pub fn open_depth(
+    left: &Path,
+    right: &Path,
+    opts: DirOptions,
+    limit: usize,
+    depth: usize,
+    cancel: Arc<AtomicBool>,
+    progress: &mut dyn FnMut(DirProgress),
+) -> io::Result<DirSession> {
+    open_with_depth(
+        left,
+        right,
+        opts,
+        limit,
+        Some(depth.max(1)),
+        cancel,
+        progress,
+        None,
+    )
+}
+
 /// 参数多是因为这里要把「层数 / 中止开关 / 进度 / CRC 缓存」都串起来，
 /// 对外的三入口（`open` / `open_cached` / `open_shallow`）各自省掉一部分。
 #[allow(clippy::too_many_arguments)]
@@ -728,7 +752,44 @@ fn open_with_depth(
     Ok(session)
 }
 
+/// 已经算好的内容结论（哪一对文件相同、两侧 CRC / SHA）。逐层推进时用它
+/// 把上一层的结果搬进下一层，同一对文件只读一次盘。
+#[derive(Debug, Clone, Default)]
+pub struct Verdicts {
+    pub content: HashMap<String, bool>,
+    pub crcs: HashMap<String, (u32, u32)>,
+    pub hashes: HashMap<String, (String, String)>,
+}
+
 impl DirSession {
+    /// 导出当前的内容结论，交给下一层复用。
+    pub fn verdicts(&self) -> Verdicts {
+        Verdicts {
+            content: self.content.clone(),
+            crcs: self.crcs.clone(),
+            hashes: self.hashes.clone(),
+        }
+    }
+
+    /// 把上一轮（更浅 / 更旧）已经算好的内容结论搬过来：逐层推进时同一对文件
+    /// 只读一次，而不是每加一层就把整棵树重读一遍。
+    pub fn adopt_verdicts(&mut self, prev: &Verdicts) {
+        for (rel, same) in &prev.content {
+            self.content.entry(rel.clone()).or_insert(*same);
+        }
+        for (rel, crc) in &prev.crcs {
+            self.crcs.entry(rel.clone()).or_insert(*crc);
+        }
+        for (rel, sha) in &prev.hashes {
+            self.hashes.entry(rel.clone()).or_insert(sha.clone());
+        }
+    }
+
+    /// 内容结论变了以后重算「每个目录的结论 / 统计」。内容校验完必须调一次。
+    pub fn reindex(&mut self) {
+        self.index_directories();
+    }
+
     /// 把所有「大小相同、还没校验过」的文件两两读一遍，结果记进 `content`。
     ///
     /// 这是唯一会读文件内容的入口，调用方要保证它在后台线程上跑（界面在

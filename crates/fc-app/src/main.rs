@@ -301,6 +301,8 @@ enum MenuAction {
     Rename,
     NewFolder,
     CopyPath,
+    /// 把这一行（或整批多选）排除出比较：实质是往「过滤名称」里加一条 `!` 规则。
+    Exclude,
     Reveal,
     PickLeft,
     CompareWith,
@@ -641,10 +643,18 @@ struct Fcmp {
     prompt: Option<Prompt>,
     /// 多选：Ctrl 点逐行加选、Shift 点整段选，批量复制 / 移动 / 删除都吃这一份。
     multi: Vec<String>,
+    /// 多选属于哪一侧：左右是两个不同的文件系统，换到另一侧点就从头开始选。
+    multi_side: Option<Side>,
     /// Shift 整段选的起点。
     multi_anchor: Option<String>,
     /// 自动重新比较用的指纹：两侧根目录与选中文件的 (路径, 大小, 修改时间)。
     stamp: Vec<(String, u64, u64)>,
+    /// 指纹里跟着一起探的展开目录（扫描那一刻的快照）。
+    /// 展开 / 收起本身不算外部改动，所以探针集合只在扫描完成后更新，
+    /// 否则「每展开一个目录就重扫一遍」。
+    stamp_rels: Vec<String>,
+    /// 扫描中按钮的闪烁相位：400ms 翻一次，让人一眼看出「后台还在跑」。
+    scan_blink: bool,
     /// 文件视图的右键菜单。
     line_menu: Option<LineMenu>,
     /// 图片视图当前怎么看，以及算好的热力图。
@@ -757,8 +767,11 @@ impl Fcmp {
             merge: None,
             prompt: None,
             multi: Vec::new(),
+            multi_side: None,
             multi_anchor: None,
             stamp: Vec::new(),
+            stamp_rels: Vec::new(),
+            scan_blink: false,
             line_menu: None,
             image_mode: ImageMode::Side,
             heat: None,
@@ -1055,12 +1068,27 @@ impl Fcmp {
         for side in [Side::Left, Side::Right] {
             if let Some(base) = self.base(side) {
                 probe(base.clone());
-                if let Some(rel) = self.selected.clone() {
-                    probe(base.join(&rel));
+                // 再看一眼展开着的目录：里面增删文件，目录的 mtime 就会变。
+                // 这里**不能**把当前选中的文件放进来——选中只是一次点击，
+                // 不是外部改动，放进来就会「点一行、两秒后整棵树重扫一遍」，
+                // 展开状态和滚动位置全被打断（表现成「只能展开前几个目录」）。
+                if base.is_dir() {
+                    for rel in &self.stamp_rels {
+                        probe(base.join(rel));
+                    }
                 }
             }
         }
         out
+    }
+
+    /// 重新记一次指纹：探针集合跟着当前的展开状态一起换新。
+    fn refresh_stamp(&mut self) {
+        let mut rels = expanded_list(&self.expanded);
+        rels.sort();
+        rels.truncate(512);
+        self.stamp_rels = rels;
+        self.stamp = self.stamp_now();
     }
 
     /// 自动重新比较：每 2 秒探一次指纹，外部改动就重扫一遍，展开状态和选中行都保留。
@@ -1085,7 +1113,7 @@ impl Fcmp {
                     if now == this.stamp {
                         return false;
                     }
-                    this.stamp = now;
+                    this.refresh_stamp();
                     this.status = "检测到外部改动，正在重新比较…".into();
                     this.pending_expanded = expanded_list(&this.expanded);
                     this.preselect = this.selected.clone();
@@ -1266,25 +1294,28 @@ impl Fcmp {
                 self.rows.retain(|row| filter.matches(row));
                 let patterns = pattern::Patterns::parse(&self.filter_text);
                 if !patterns.is_empty() {
-                    // 命中行留下，同时留下它的祖先目录，否则看不出层级。
-                    let mut keep = vec![false; self.rows.len()];
+                    // 排除语义：命中规则的行藏掉，目录被排除时整棵子树一起藏
+                    // （否则会出现「父目录没了、孩子还挂在那儿」）。
+                    let mut drop = vec![false; self.rows.len()];
+                    let mut cut: Option<usize> = None;
                     for (ix, row) in self.rows.iter().enumerate() {
-                        if patterns.keeps(&row.rel, row.is_dir) {
-                            keep[ix] = true;
-                            let mut depth = row.depth;
-                            let mut at = ix;
-                            while depth > 0 && at > 0 {
-                                at -= 1;
-                                if self.rows[at].depth < depth {
-                                    keep[at] = true;
-                                    depth = self.rows[at].depth;
-                                }
+                        if let Some(depth) = cut {
+                            if row.depth > depth {
+                                drop[ix] = true;
+                                continue;
+                            }
+                            cut = None;
+                        }
+                        if !patterns.keeps(&row.rel, row.is_dir) {
+                            drop[ix] = true;
+                            if row.is_dir {
+                                cut = Some(row.depth);
                             }
                         }
                     }
                     let mut ix = 0;
                     self.rows.retain(|_| {
-                        let keep_it = keep[ix];
+                        let keep_it = !drop[ix];
                         ix += 1;
                         keep_it
                     });
@@ -1307,11 +1338,10 @@ impl Fcmp {
         let active = self.filtering;
         let empty = self.filter_text.is_empty();
         let shown = if empty {
-            "过滤名称…".to_string()
+            "文件过滤（通配）…".to_string()
         } else {
             self.filter_text.clone()
         };
-
         div()
             .id("filter-box")
             .flex()
@@ -1374,7 +1404,7 @@ impl Fcmp {
     fn filter_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
         let empty = self.filter_text.is_empty();
         let shown = if empty {
-            "输入名称片段，支持 * 通配".to_string()
+            "通配片段，写了就排除（*.bak、/build）".to_string()
         } else {
             self.filter_text.clone()
         };
@@ -1407,7 +1437,7 @@ impl Fcmp {
                     .border_1()
                     .border_color(rgb(ACCENT))
                     .bg(rgb(PANEL))
-                    .child(div().text_sm().text_color(rgb(FG)).child("名称过滤"))
+                    .child(div().text_sm().text_color(rgb(FG)).child("文件过滤（通配）"))
                     .child(
                         div()
                             .flex()
@@ -1426,7 +1456,7 @@ impl Fcmp {
                         div()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("回车确认 · Esc 关闭 · 支持 * 通配、! 排除"),
+                            .child("回车确认 · Esc 关闭 · 空格分隔多条 · 写了就是排除 · ! 开头放回 · 右键「排除」自动加规则"),
                     ),
             )
             .into_any_element()
@@ -1591,31 +1621,69 @@ impl Fcmp {
         let content = self.content;
         let crc = self.crc.clone();
         let progress = counted.clone();
+        // 逐层推进：第 1 层（首层）上面那个任务已经负责，这里从第 2 层开始，
+        // 每扫完一层就把结果交给界面先画出来，再继续往深走。
+        // 「这一层」通过 stage 交给界面（session 整个让出去），后台只留内容结论，
+        // 所以同一对文件只读一次盘，界面却能一层一层地长出来。
+        let stage: Arc<std::sync::Mutex<Option<dircmp::DirSession>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let stage_pair = stage.clone();
         let full = cx.background_executor().spawn(async move {
             let opts = DirOptions {
                 ignore_git: true,
                 content,
             };
-            let mut sink = |step: dircmp::DirProgress| {
-                progress.store(step.scanned, std::sync::atomic::Ordering::Relaxed);
-            };
-            // 二进制档也会把 CRC32 写进缓存，所以统一走带缓存的入口。
-            let opened = dircmp::open_cached(
-                &left,
-                &right,
-                opts,
-                limit,
-                cancel_right,
-                &mut sink,
-                crc.clone(),
-            );
+            let mut verdicts = dircmp::Verdicts::default();
+            let mut prev_total: Option<usize> = None;
+            let mut deepest: Option<dircmp::DirSession> = None;
+            let mut depth = 2usize;
+            while depth <= 64 {
+                if cancel_right.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let mut sink = |step: dircmp::DirProgress| {
+                    progress.store(step.scanned, std::sync::atomic::Ordering::Relaxed);
+                };
+                let mut session = dircmp::open_depth(
+                    &left,
+                    &right,
+                    opts,
+                    limit,
+                    depth,
+                    cancel_right.clone(),
+                    &mut sink,
+                )
+                .map_err(|err| err.to_string())?;
+                // 上一层判过的对直接从结论里搬，不重读文件。
+                session.adopt_verdicts(&verdicts);
+                if content.reads_content() {
+                    session.verify_contents(&cancel_right, &mut sink, Some(&crc));
+                    session.reindex();
+                }
+                verdicts = session.verdicts();
+                let total = session.left_total + session.right_total;
+                // 这一层没有比上一层多出任何条目 → 已经到底了。
+                let bottom = prev_total == Some(total) || depth >= 64;
+                prev_total = Some(total);
+                if bottom {
+                    deepest = Some(session);
+                    break;
+                }
+                if let Ok(mut slot) = stage_pair.lock() {
+                    *slot = Some(session);
+                }
+                depth += 1;
+            }
             // 缓存写盘放在后台线程收尾，界面不用等它。
             if !matches!(content, ContentMode::Quick)
                 && let Ok(cache) = crc.lock()
             {
                 let _ = cache.save();
             }
-            opened.map_err(|err| err.to_string())
+            match deepest {
+                Some(session) => Ok(session),
+                None => Err("取消".to_string()),
+            }
         });
 
         // 扫描期间每 400ms 把「已扫多少项」写到状态行：既是进度，也让人一眼看出
@@ -1628,10 +1696,24 @@ impl Fcmp {
                     .await;
                 let stop = this
                     .update(cx, |this, cx| {
+                        // 闪烁相位：扫描中按钮每 400ms 换一次亮度。
+                        this.scan_blink = !this.scan_blink;
                         if !this.busy || this.token != token {
                             return true;
                         }
                         let n = ticker.load(Ordering::Relaxed);
+                        // 后台刚扫完一层就把这一层铺到屏幕上：目录先长出来，
+                        // 差异结论随后一层比一层准，不用等整棵树扫完。
+                        let handed = stage.lock().ok().and_then(|mut slot| slot.take());
+                        if let Some(session) = handed {
+                            this.session = Some(session);
+                            this.apply_pending_expanded();
+                            this.rebuild_rows();
+                            this.status =
+                                format!("已扫到 {} 行，继续往深走…", this.rows.len()).into();
+                            cx.notify();
+                            return false;
+                        }
                         let stopping = this
                             .cancel_scan
                             .as_ref()
@@ -1802,7 +1884,7 @@ impl Fcmp {
                         this.session = Some(session);
                         this.apply_pending_expanded();
                         this.rebuild_rows();
-                        this.stamp = this.stamp_now();
+                        this.refresh_stamp();
                         // 比较成功就自动记进会话列表，不用再点「保存当前比较」。
                         this.touch_session();
                         // `FCMP_DEBUG_MULTI=1`：选上前三个文件，便于截多选态。
@@ -1898,7 +1980,7 @@ impl Fcmp {
                         };
                         if cancelled {
                             // 同首层：让自动重新比较从「现在」重新算指纹。
-                            this.stamp = this.stamp_now();
+                            this.refresh_stamp();
                         }
                     }
                 }
@@ -2133,6 +2215,12 @@ impl Fcmp {
         ));
         // Ctrl 点加选 / Shift 点整段选：只改多选集合，不展开目录、不打开文件。
         if modifiers.control || modifiers.shift {
+            // 左右是两个不同的文件系统：在另一侧点第一下时，多选从头开始。
+            if self.multi_side != Some(side) {
+                self.multi.clear();
+                self.multi_anchor = None;
+                self.multi_side = Some(side);
+            }
             if modifiers.shift {
                 match self
                     .multi_anchor
@@ -2178,6 +2266,7 @@ impl Fcmp {
 
         // 普通点击把多选收回这一行。
         self.multi = vec![row.rel.clone()];
+        self.multi_side = Some(side);
         self.multi_anchor = Some(row.rel.clone());
 
         if row.is_dir {
@@ -4690,6 +4779,82 @@ impl Fcmp {
         right.exists().then_some(right)
     }
 
+    /// 复制路径：一行就一行，多选就一次全给，一行一条（Windows 换行），
+    /// 并且严格按「点的是哪一侧」拼：左边点出来的是左边那棵树的路径。
+    fn copy_paths(&mut self, rels: &[String], side: Side, cx: &mut Context<Self>) {
+        let label = match side {
+            Side::Left => "左侧",
+            Side::Right => "右侧",
+        };
+        let Some(base) = self.base(side) else {
+            self.status = format!("{label}还没有根目录").into();
+            return cx.notify();
+        };
+        // 归档里的成员拼不出磁盘路径，用「归档::成员」这种一眼能认出来的写法。
+        let in_archive = base.is_file();
+        let mut lines: Vec<String> = Vec::new();
+        let mut missing = 0usize;
+        for rel in rels {
+            let path = base.join(rel);
+            if in_archive {
+                lines.push(format!("{}::{}", base.display(), rel));
+            } else if path.exists() {
+                lines.push(path.to_string_lossy().to_string());
+            } else {
+                missing += 1;
+            }
+        }
+        if lines.is_empty() {
+            self.status = format!("{label}这些行在磁盘上已经不存在，没有可复制的路径").into();
+            return cx.notify();
+        }
+        let text = lines.join("\r\n");
+        let count = lines.len();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status = if count > 1 {
+            format!("已复制{label} {count} 条路径").into()
+        } else if missing > 0 {
+            format!("已复制路径 {}（{} 行在{label}已不存在）", lines[0], missing).into()
+        } else {
+            format!("已复制路径 {}", lines[0]).into()
+        };
+        cx.notify();
+    }
+
+    /// 排除：把这一行（或多选整批）写成过滤框里的一条排除规则，目录 / 文件立刻从
+    /// 比较结果里消失；规则原文就在过滤框里，点开删掉就恢复。
+    fn exclude_rows(&mut self, rels: &[String], cx: &mut Context<Self>) {
+        let mut added = 0usize;
+        for rel in rels {
+            // 锚定根目录的整条路径；空格在过滤语法里是分隔符，用 `?`（任意单字符）顶掉，语义不变。
+            let token = format!("/{}", rel.replace('\\', "/").replace(' ', "?"));
+            let exists = self
+                .filter_text
+                .split([' ', ',', ';', '\t', '\n'])
+                .any(|one| one.trim() == token);
+            if exists {
+                continue;
+            }
+            if !self.filter_text.is_empty() && !self.filter_text.ends_with(' ') {
+                self.filter_text.push(' ');
+            }
+            self.filter_text.push_str(&token);
+            added += 1;
+        }
+        if added == 0 {
+            self.status = "这些项已经被排除了".into();
+            return cx.notify();
+        }
+        // 排除是从比较结果里拿掉，不需要重新扫盘。
+        self.rebuild_rows();
+        self.status = format!(
+            "已排除 {added} 项（过滤框里多了 {} 条排除规则，点开过滤框删掉即恢复）",
+            added
+        )
+        .into();
+        cx.notify();
+    }
+
     /// 右键点在行上：选中它并弹出菜单。
     fn open_menu(&mut self, index: usize, side: Side, x: f32, y: f32, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(index).cloned() else {
@@ -4698,6 +4863,12 @@ impl Fcmp {
         // 点在哪儿就以哪儿为准：选中行、选中侧、菜单内容全都跟着这一侧走。
         self.selected = Some(row.rel.clone());
         self.selected_side = Some(side);
+        // 右键点在多选之外的行上，多选就收回这一行；点在多选之内则保留整批。
+        if self.multi_side != Some(side) || !self.multi.iter().any(|one| one == &row.rel) {
+            self.multi = vec![row.rel.clone()];
+            self.multi_side = Some(side);
+            self.multi_anchor = Some(row.rel.clone());
+        }
         let present = match side {
             Side::Left => row.verdict != Verdict::RightOnly,
             Side::Right => row.verdict != Verdict::LeftOnly,
@@ -4752,15 +4923,23 @@ impl Fcmp {
             }
             MenuAction::Rename => return self.open_rename(Some(menu.side), cx),
             MenuAction::NewFolder => return self.open_new_folder(Some(menu.side), cx),
-            MenuAction::CopyPath => match self.abs_path(&rel) {
-                Some(path) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(
-                        path.to_string_lossy().to_string(),
-                    ));
-                    self.status = format!("已复制路径 {}", path.display()).into();
-                }
-                None => self.status = "找不到这一行的路径".into(),
-            },
+            MenuAction::CopyPath => {
+                // 点在这一行上、而这一行本来就在多选集合里 → 复选的全部路径一起进剪贴板。
+                let rels = if self.multi.len() > 1 && self.multi.iter().any(|one| one == &rel) {
+                    self.batch_rels()
+                } else {
+                    vec![rel.clone()]
+                };
+                return self.copy_paths(&rels, menu.side, cx);
+            }
+            MenuAction::Exclude => {
+                let rels = if self.multi.len() > 1 && self.multi.iter().any(|one| one == &rel) {
+                    self.batch_rels()
+                } else {
+                    vec![rel.clone()]
+                };
+                return self.exclude_rows(&rels, cx);
+            }
             MenuAction::Reveal => match self.abs_path(&rel) {
                 Some(path) => {
                     cx.reveal_path(&path);
@@ -5502,11 +5681,7 @@ impl Fcmp {
             "home" => edit.caret = 0,
             "end" => edit.caret = edit.text.chars().count(),
             _ => {
-                if let Some(text) = keystroke.key_char.clone()
-                    && !text.is_empty()
-                    && !keystroke.modifiers.control
-                    && !keystroke.modifiers.platform
-                {
+                if let Some(text) = typed_text(keystroke) {
                     let mut chars: Vec<char> = edit.text.chars().collect();
                     for ch in text.chars() {
                         if ch.is_control() {
@@ -5528,6 +5703,14 @@ impl Fcmp {
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
+        debug_event(&format!(
+            "key={:?} char={:?} ctrl={} shift={} alt={}",
+            keystroke.key,
+            keystroke.key_char,
+            keystroke.modifiers.control,
+            keystroke.modifiers.shift,
+            keystroke.modifiers.alt
+        ));
 
         // 输入弹窗（新建文件夹 / 重命名）开着时，按键都归它。
         if self.prompt.is_some() {
@@ -5545,11 +5728,7 @@ impl Fcmp {
                     cx.notify();
                 }
                 _ => {
-                    if let Some(text) = keystroke.key_char.clone()
-                        && !text.is_empty()
-                        && !keystroke.modifiers.control
-                        && !keystroke.modifiers.platform
-                    {
+                    if let Some(text) = typed_text(keystroke) {
                         if let Some(prompt) = self.prompt.as_mut() {
                             for ch in text.chars().filter(|ch| !ch.is_control()) {
                                 prompt.text.push(ch);
@@ -5647,11 +5826,7 @@ impl Fcmp {
                     return;
                 }
                 _ => {
-                    if let Some(text) = keystroke.key_char.clone()
-                        && !text.is_empty()
-                        && !keystroke.modifiers.control
-                        && !keystroke.modifiers.platform
-                    {
+                    if let Some(text) = typed_text(keystroke) {
                         self.merge_path_mut(index).push_str(&text);
                         cx.notify();
                     }
@@ -5704,11 +5879,7 @@ impl Fcmp {
                     return;
                 }
                 _ => {
-                    if let Some(text) = keystroke.key_char.clone()
-                        && !text.is_empty()
-                        && !keystroke.modifiers.control
-                        && !keystroke.modifiers.platform
-                    {
+                    if let Some(text) = typed_text(keystroke) {
                         self.name_text.push_str(&text);
                         cx.notify();
                     }
@@ -5737,11 +5908,7 @@ impl Fcmp {
                         return;
                     }
                     _ => {
-                        if let Some(text) = keystroke.key_char.clone()
-                            && !text.is_empty()
-                            && !keystroke.modifiers.control
-                            && !keystroke.modifiers.platform
-                        {
+                        if let Some(text) = typed_text(keystroke) {
                             self.name_text.push_str(&text);
                             cx.notify();
                         }
@@ -5769,11 +5936,7 @@ impl Fcmp {
                     cx.notify();
                 }
                 _ => {
-                    if let Some(text) = keystroke.key_char.clone()
-                        && !text.is_empty()
-                        && !keystroke.modifiers.control
-                        && !keystroke.modifiers.platform
-                    {
+                    if let Some(text) = typed_text(keystroke) {
                         self.filter_text.push_str(&text);
                         self.rebuild_rows();
                         cx.notify();
@@ -5898,12 +6061,9 @@ impl Fcmp {
                     }
                     return;
                 }
-                let Some(text) = keystroke.key_char.clone() else {
+                let Some(text) = typed_text(keystroke) else {
                     return;
                 };
-                if text.is_empty() {
-                    return;
-                }
                 if self.path_all {
                     self.path_mut(side).clear();
                     self.path_all = false;
@@ -6438,18 +6598,9 @@ impl Fcmp {
             .child(sep())
             // 「快速 / 二进制 / CRC / SHA」四个按钮撤掉了：扫描按漏斗顺序自己走，
             // 不用人来选档位（r36）。
-            // 扫描 / 校验在后台跑，「停止」随时中止；已经扫出来的行留着继续看。
-            .when(self.busy, |bar| {
-                bar.child(glyph_button(
-                    "icons/close.svg",
-                    "dir-stop",
-                    "中止比较",
-                    false,
-                    true,
-                    |this, cx| this.stop_scan(cx),
-                    cx,
-                ))
-            })
+            // 扫描 / 校验在后台跑；按钮会一闪一闪地告诉你「还在跑」，
+            // 点它就停掉后续的目录与内容比较，已经扫出来的行全留着（r37）。
+            .when(self.busy, |bar| bar.child(self.scan_button(cx)))
             .child(glyph_button(
                 "icons/expand.svg",
                 "dir-expand-all",
@@ -8151,8 +8302,33 @@ impl Fcmp {
                 ));
             }
             items.push(sep());
-            items.push(item("复制路径", MenuAction::CopyPath));
+            // 这一行本来就在多选里 → 菜单写清楚「全部 N 条」都会被复制。
+            let picked = if self.multi.len() > 1 && self.multi.iter().any(|one| one == &menu.rel) {
+                self.batch_rels().len()
+            } else {
+                1
+            };
+            items.push(item(
+                &if picked > 1 {
+                    format!("复制 {picked} 条路径")
+                } else {
+                    "复制路径".to_string()
+                },
+                MenuAction::CopyPath,
+            ));
             items.push(item("在资源管理器中显示", MenuAction::Reveal));
+            items.push(sep());
+            // 排除：不改磁盘，只往「文件过滤」里加一条 ! 规则，立刻从比较结果里消失。
+            items.push(item(
+                &if picked > 1 {
+                    format!("排除这 {picked} 项（加入过滤）")
+                } else if menu.is_dir {
+                    "排除这个目录（加入过滤）".to_string()
+                } else {
+                    "排除这个文件（加入过滤）".to_string()
+                },
+                MenuAction::Exclude,
+            ));
         } else {
             // 点的是空的那一半：只能把对侧的东西搬过来，或者在这边新建。
             if menu.side == Side::Left {
@@ -8386,10 +8562,6 @@ impl Fcmp {
         // 两个半栏的宽度都由窗口宽度直接算出来（不是靠 flex 分配，也不随内容伸缩）：
         // 中线严格落在窗口正中，左右第 n 列关于中线镜像。
         let half_w = ((f32::from(window.viewport_size().width) - 1.0) / 2.0).max(320.0);
-        debug_event(&format!(
-            "dir_layout viewport={} half={half_w}",
-            f32::from(window.viewport_size().width)
-        ));
         // 每一列的 x 偏移都算成一个常量，行和表头都用同一组数、并且绝对定位摆放：
         // 不再让 flex 去「协商」宽度，两半栏就是同一套坐标镜像过去的，绝不可能错开。
         // 半栏里「非名字」部分的总宽度：状态列 + 类型图标列 + 大小 + 修改时间（+ 可选扩展名/CRC），
@@ -8529,6 +8701,37 @@ impl Fcmp {
                     .min_w_0()
                     .overflow_hidden()
                     .child(body),
+            )
+            .into_any_element()
+    }
+
+    fn scan_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        // 扫描中：红底闪烁的「停止」，提示里写清楚停下来会保留已扫结果。
+        let hot = self.scan_blink;
+        div()
+            .id("dir-scan-stop")
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .h(px(26.0))
+            .flex_shrink_0()
+            .rounded_md()
+            .bg(rgb(if hot { 0xb4352c } else { 0x7a2a24 }))
+            .text_xs()
+            .text_color(rgb(0xffe9e6))
+            .cursor_pointer()
+            .tooltip(|_window, cx| {
+                cx.new(|_| Hint {
+                    text: "停止后续的目录与内容比较，已经扫出来的行都留着".into(),
+                })
+                .into()
+            })
+            .child("■")
+            .child("停止")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| this.stop_scan(cx)),
             )
             .into_any_element()
     }
@@ -9446,7 +9649,9 @@ fn hex_row(row: &fc_core::HexRow) -> AnyElement {
 /// 只有设置了环境变量 `FCMP_DEBUG_EVENTS=1` 时才把鼠标/键盘事件追加到
 /// `%TEMP%\fcmp-gpui-events.log`，平时不产生任何 IO。
 fn debug_enabled() -> bool {
+    // 环境变量，或直接放一个哨兵文件（gcu 拉起的实例继承不到环境变量时用）。
     std::env::var_os("FCMP_DEBUG_EVENTS").is_some()
+        || std::env::temp_dir().join("fcmp-debug-on").exists()
 }
 
 /// 归档 / 包类文件按目录树看待（zip 对 zip 比成员），不当普通文件比字节。
@@ -9465,6 +9670,35 @@ fn is_container(path: &Path) -> bool {
 /// 两侧都是磁盘上的普通文件：直接走文件视图，不用建目录会话。
 fn both_plain_files(left: &Path, right: &Path) -> bool {
     left.is_file() && right.is_file() && !is_container(left) && !is_container(right)
+}
+
+/// 这一次按键真正「打出来」的文字。
+///
+/// GPUI 在 Windows 上不少情况下 `key_char` 是空的（输入法开着、某些键位布局、
+/// 组合键的第二次投递），这时自绘输入框一个字都收不到，表现就是「点上去能高亮，
+/// 但怎么打字都没反应」。所以这里在 `key_char` 为空时退回到单字符的 `key`，
+/// 并按 Shift 补大小写；Ctrl / Alt / Win 组合键一律不算输入。
+fn typed_text(keystroke: &gpui::Keystroke) -> Option<String> {
+    if keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform {
+        return None;
+    }
+    if let Some(text) = keystroke.key_char.as_ref()
+        && !text.is_empty()
+        && !text.chars().all(char::is_control)
+    {
+        return Some(text.clone());
+    }
+    let key = keystroke.key.as_str();
+    let mut chars = key.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() || ch.is_control() {
+        return None;
+    }
+    Some(if keystroke.modifiers.shift {
+        ch.to_uppercase().to_string()
+    } else {
+        ch.to_string()
+    })
 }
 
 fn debug_event(line: &str) {
