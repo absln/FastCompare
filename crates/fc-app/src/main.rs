@@ -5920,14 +5920,14 @@ impl Fcmp {
             .into_any_element()
     }
 
-    /// 视图切换（目录 / 文件 / 三方合并），塞在工具栏最左边。
+    /// 视图切换（目录 / 文件），塞在工具栏最左边。三方合并已按用户要求从界面拿掉，
+    /// 合并引擎和 CLI 的 `--merge` 还在，界面里不再给入口。
     fn view_switch(&self, cx: &mut Context<Self>) -> AnyElement {
         let has_file = self.file.is_some();
         let mut row = div().flex().items_center().gap_1().flex_shrink_0();
         for (view, icon, tip, enabled) in [
             (View::Dir, "icons/folder.svg", "目录比较", true),
             (View::File, "icons/file.svg", "文件比较", has_file),
-            (View::Merge, "icons/merge.svg", "三方合并", true),
         ] {
             row = row.child(glyph_button(
                 icon,
@@ -5941,21 +5941,7 @@ impl Fcmp {
                 enabled,
                 move |this, cx| {
                     this.view = view;
-                    if view != View::Merge {
-                        this.merge_focus = None;
-                    } else {
-                        // 进合并页时，把当前比较的两侧文件顺手填进去。
-                        if this.merge_left.trim().is_empty()
-                            && std::path::Path::new(this.left_path.trim()).is_file()
-                        {
-                            this.merge_left = this.left_path.trim().to_string();
-                        }
-                        if this.merge_right.trim().is_empty()
-                            && std::path::Path::new(this.right_path.trim()).is_file()
-                        {
-                            this.merge_right = this.right_path.trim().to_string();
-                        }
-                    }
+                    this.merge_focus = None;
                     cx.notify();
                 },
                 cx,
@@ -6827,58 +6813,14 @@ impl Fcmp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(DIM))
-                                    .child("选一对文件夹、一个归档，或者三份文件做合并。"),
+                                    .child("开一个空白比较，自己填左右路径；文件和目录都行。"),
                             ),
                     )
                     .child(card(
-                        "home-new-dir",
-                        "icons/folder.svg",
-                        "比较文件夹",
-                        "选左、右两个目录，按行比对差异",
-                        |this, cx| {
-                            this.home = false;
-                            this.new_tab(cx);
-                            this.chain_pick = true;
-                            this.pick_dir(Side::Left, cx);
-                        },
-                        cx,
-                    ))
-                    .child(card(
-                        "home-new-archive",
-                        "icons/archive.svg",
-                        "比较归档",
-                        "zip / rar / 7z 当目录比，或比归档里的文件",
-                        |this, cx| {
-                            this.home = false;
-                            this.new_tab(cx);
-                            this.chain_pick = true;
-                            this.pick_archive(Side::Left, cx);
-                        },
-                        cx,
-                    ))
-                    .child(card(
-                        "home-new-merge",
-                        "icons/merge.svg",
-                        "三方合并",
-                        "基准 / 左 / 右三份文件，逐处合并冲突",
-                        |this, cx| {
-                            this.home = false;
-                            this.new_tab(cx);
-                            this.merge_base.clear();
-                            this.merge_left.clear();
-                            this.merge_right.clear();
-                            this.merge = None;
-                            this.view = View::Merge;
-                            this.status = "填基准、左、右三份文件后点「合并」".into();
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(card(
                         "home-new-blank",
                         "icons/plus.svg",
-                        "空白比较",
-                        "自己填路径，也可以把文件直接拖进来",
+                        "新建比较",
+                        "填左、右两个路径，按回车就开始；文件、目录、归档都可以",
                         |this, cx| {
                             this.home = false;
                             this.new_tab(cx);
@@ -6982,10 +6924,14 @@ impl Fcmp {
                             .py_6()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("还没有保存过会话。比较完一对路径后点「会话 → 保存当前比较」，下次从这里一键打开。")
+                            .child("还没有会话。比较完一对路径就会自动出现在这里，下次一键打开。")
                             .into_any_element()
                     } else {
-                        div().flex().flex_col().children(sessions).into_any_element()
+                        div()
+                            .flex()
+                            .flex_col()
+                            .children(sessions)
+                            .into_any_element()
                     })
                     .child(
                         div()
