@@ -28,6 +28,8 @@ use crate::dirdiff::{ContentMode, DirOptions, DirStats, Status};
 use crate::fsutil::{read_sorted, MAX_DEPTH};
 
 const CHUNK: usize = 64 * 1024;
+/// 已经判出「不同」之后，还愿意把整份读完补一个 CRC 的体积上限（差异行不至于一堆「—」）。
+const CRC_FINISH_MAX: u64 = 8 * 1024 * 1024;
 const MINOR_TOLERANCE_MS: i64 = 2_000;
 /// Progress is reported at most every this many entries.
 const PROGRESS_STEP: usize = 1_024;
@@ -760,14 +762,17 @@ impl DirSession {
                 let Some(b) = by_name.get(a.name.as_str()) else {
                     continue;
                 };
-                if b.is_dir || a.size != b.size {
+                if b.is_dir {
                     continue;
                 }
                 let child_rel = join_rel(rel, &a.name);
                 if self.content.contains_key(&child_rel) {
                     continue;
                 }
-                todo.push((child_rel, a.size));
+                // CRC / SHA 档要的是「每对文件的校验值」，大小不同也要各算各的：
+                // 用户看的是这一列有没有值，而不是只有大小相同才给值（r36）。
+                let size = if a.size == b.size { a.size } else { u64::MAX };
+                todo.push((child_rel, size));
             }
         }
         todo.sort();
@@ -783,7 +788,12 @@ impl DirSession {
             let verdict = match mode {
                 ContentMode::Quick => None,
                 ContentMode::Binary => {
-                    Some(same_bytes(&left_path, &right_path, cancel).unwrap_or(false))
+                    same_and_crc(&left_path, &right_path, cancel, cache).map(|(same, crcs)| {
+                        if let Some((left_crc, right_crc)) = crcs {
+                            self.crcs.insert(rel.clone(), (left_crc, right_crc));
+                        }
+                        same
+                    })
                 }
                 ContentMode::Crc => crc_same(&left_path, &right_path, size, cancel, cache).map(
                     |(same, cached, left_crc, right_crc)| {
@@ -1178,6 +1188,7 @@ fn union_count(left: &Option<&Vec<Child>>, right: &Option<&Vec<Child>>) -> usize
     count
 }
 
+#[allow(dead_code)]
 fn same_bytes(left: &Path, right: &Path, cancel: &AtomicBool) -> io::Result<bool> {
     let mut a = fs::File::open(left)?;
     let mut b = fs::File::open(right)?;
@@ -1196,6 +1207,92 @@ fn same_bytes(left: &Path, right: &Path, cancel: &AtomicBool) -> io::Result<bool
             return Ok(true);
         }
     }
+}
+
+/// 二进制档的「一趟两件事」：逐块比到第一个不同的字节就停，同时把比过的那部分
+/// 喂给 CRC32。于是逐字节相同的文件拿到 (true, 两个 CRC32)，不同的文件立刻返回
+/// (false, None)——校验值一列因此有值，而不用为它多读一遍盘。
+fn same_and_crc(
+    left: &Path,
+    right: &Path,
+    cancel: &AtomicBool,
+    cache: Option<&Arc<std::sync::Mutex<CrcCache>>>,
+) -> Option<(bool, Option<(u32, u32)>)> {
+    let (lsize, lmtime) = stat_sig(left).ok()?;
+    let (rsize, rmtime) = stat_sig(right).ok()?;
+    if lsize != rsize {
+        return Some((false, None));
+    }
+    // 缓存里两侧都有现成的校验值：一个字节都不读。
+    if let Some(cache) = cache {
+        if let Ok(mut guard) = cache.lock() {
+            if let (Some(a), Some(b)) = (
+                guard.lookup(left, lsize, lmtime),
+                guard.lookup(right, rsize, rmtime),
+            ) {
+                return Some((a == b, Some((a, b))));
+            }
+        }
+    }
+    let mut a = fs::File::open(left).ok()?;
+    let mut b = fs::File::open(right).ok()?;
+    let mut buf_a = vec![0u8; CHUNK];
+    let mut buf_b = vec![0u8; CHUNK];
+    let mut crc_a = crc32fast::Hasher::new();
+    let mut crc_b = crc32fast::Hasher::new();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let na = read_chunk(&mut a, &mut buf_a).ok()?;
+        let nb = read_chunk(&mut b, &mut buf_b).ok()?;
+        if na != nb || buf_a[..na] != buf_b[..nb] {
+            // 已经不同：大文件就此打住（省掉整份读盘），小文件顺手把剩下的读完，
+            // 让差异行在 CRC 列里也有值，而不是一片「—」。
+            if lsize > CRC_FINISH_MAX {
+                return Some((false, None));
+            }
+            crc_a.update(&buf_a[..na]);
+            crc_b.update(&buf_b[..nb]);
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let ra = read_chunk(&mut a, &mut buf_a).ok()?;
+                let rb = read_chunk(&mut b, &mut buf_b).ok()?;
+                if ra > 0 {
+                    crc_a.update(&buf_a[..ra]);
+                }
+                if rb > 0 {
+                    crc_b.update(&buf_b[..rb]);
+                }
+                if ra == 0 && rb == 0 {
+                    break;
+                }
+            }
+            let (ca, cb) = (crc_a.finalize(), crc_b.finalize());
+            if let Some(cache) = cache {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.put(left, lsize, lmtime, ca);
+                    guard.put(right, rsize, rmtime, cb);
+                }
+            }
+            return Some((false, Some((ca, cb))));
+        }
+        if na == 0 {
+            break;
+        }
+        crc_a.update(&buf_a[..na]);
+        crc_b.update(&buf_b[..nb]);
+    }
+    let (ca, cb) = (crc_a.finalize(), crc_b.finalize());
+    if let Some(cache) = cache {
+        if let Ok(mut guard) = cache.lock() {
+            guard.put(left, lsize, lmtime, ca);
+            guard.put(right, rsize, rmtime, cb);
+        }
+    }
+    Some((true, Some((ca, cb))))
 }
 
 fn read_chunk(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
@@ -1228,10 +1325,11 @@ fn crc_same(
 ) -> Option<(bool, bool, u32, u32)> {
     let (lsize, lmtime) = stat_sig(left).ok()?;
     let (rsize, rmtime) = stat_sig(right).ok()?;
-    if lsize != size || rsize != size {
+    if size != u64::MAX && (lsize != size || rsize != size) {
         // 扫描完到这里文件被改过：大小都变了，直接判不同。
         return Some((false, false, 0, 0));
     }
+    let size_matches = lsize == rsize;
 
     let mut cached = true;
     let mut value = |path: &Path, size: u64, mtime: i64| -> Option<u32> {
@@ -1251,7 +1349,12 @@ fn crc_same(
 
     let left_crc = value(left, lsize, lmtime)?;
     let right_crc = value(right, rsize, rmtime)?;
-    Some((left_crc == right_crc, cached, left_crc, right_crc))
+    Some((
+        size_matches && left_crc == right_crc,
+        cached,
+        left_crc,
+        right_crc,
+    ))
 }
 
 pub const DEFAULT_LIMIT: usize = 500_000;
@@ -1266,9 +1369,10 @@ fn sha_same(
 ) -> Option<(bool, bool, String, String)> {
     let (lsize, lmtime) = stat_sig(left).ok()?;
     let (rsize, rmtime) = stat_sig(right).ok()?;
-    if lsize != size || rsize != size {
+    if size != u64::MAX && (lsize != size || rsize != size) {
         return Some((false, false, String::new(), String::new()));
     }
+    let size_matches = lsize == rsize;
 
     let mut cached = true;
     let mut value = |path: &Path, size: u64, mtime: i64| -> Option<String> {
@@ -1288,7 +1392,12 @@ fn sha_same(
 
     let left_hex = value(left, lsize, lmtime)?;
     let right_hex = value(right, rsize, rmtime)?;
-    Some((left_hex == right_hex, cached, left_hex, right_hex))
+    Some((
+        size_matches && left_hex == right_hex,
+        cached,
+        left_hex,
+        right_hex,
+    ))
 }
 
 #[cfg(test)]

@@ -107,11 +107,8 @@ const ROW_INDENT: f32 = 12.0;
 /// 三方合并里「相同块」最多画几行（其余折成一句提示）。
 const MERGE_PREVIEW: usize = 8;
 
-/// 路径输入框的固定宽度（逻辑像素）。宽度不随窗口伸缩：左右两框一样宽，
-/// 长路径靠省略号截断，窗口拉宽拉窄时这一行都不会跳动。
-const PATH_FIELD_W: f32 = 430.0;
-/// 固定宽度下大约放得下多少个字符（12px 等宽近似），超出的部分从头部截掉。
-const PATH_FIELD_CHARS: usize = 58;
+/// 路径框不再定死像素宽：左右两组各占一半（r36），长路径按字符数从头部截断。
+const PATH_FIELD_CHARS: usize = 56;
 /// 三方合并那三个路径框窄一点，三个并排才放得下。
 const MERGE_FIELD_W: f32 = 280.0;
 
@@ -277,15 +274,17 @@ struct LineEdit {
     caret: usize,
 }
 
-/// 右键菜单：记下弹出位置和它作用的那一行。
+/// 右键菜单：记下弹出位置、作用的那一行，以及**点在左半栏还是右半栏**。
+/// 左右是两套文件系统，菜单里的一切动作都只针对点击的那一侧。
 #[derive(Clone)]
 struct Menu {
     x: f32,
     y: f32,
     rel: String,
     is_dir: bool,
-    in_left: bool,
-    in_right: bool,
+    side: Side,
+    /// 点击的那一侧到底有没有这个东西（只有一侧才有的行，另一侧是空的）。
+    present: bool,
 }
 
 /// 右键菜单上的动作。
@@ -621,6 +620,8 @@ struct Fcmp {
     home_closed: std::collections::HashSet<String>,
     /// 文件视图的行过滤与行号开关。
     line_filter: LineFilter,
+    /// 路径框里「刚点进来、整条被选中」：此时输入或粘贴直接替换整条路径。
+    path_all: bool,
     show_numbers: bool,
     /// 分段显示：只列差异块及其上下文，中间的相同行折叠。
     sections_on: bool,
@@ -685,16 +686,17 @@ impl Fcmp {
             selected_side: None,
             file: None,
             pair: false,
-            // 默认快速档；`FCMP_DIR_DEEP=1` 走二进制，`FCMP_DIR_CRC=1` 走 CRC，
-            // `FCMP_DIR_SHA=1` 走 SHA-256（验收截图用）。
+            // 扫描自己按漏斗走，界面上不再给「快速/二进制/CRC/SHA」按钮：
+            // 先比名称 / 大小 / 修改时间（一个字节都不读），大小相同才逐块比，
+            // 逐块比的同时顺手把 CRC32 算出来（不额外读盘）。环境变量只留给验收。
             content: if std::env::var("FCMP_DIR_SHA").is_ok() {
                 ContentMode::Sha
             } else if std::env::var("FCMP_DIR_CRC").is_ok() {
                 ContentMode::Crc
-            } else if std::env::var("FCMP_DIR_DEEP").is_ok() {
-                ContentMode::Binary
-            } else {
+            } else if std::env::var("FCMP_DIR_QUICK").is_ok() {
                 ContentMode::Quick
+            } else {
+                ContentMode::Binary
             },
             crc: Arc::new(std::sync::Mutex::new(fc_core::CrcCache::load(
                 crc_cache_path(),
@@ -741,6 +743,7 @@ impl Fcmp {
             name_text: String::new(),
             home_closed: std::collections::HashSet::new(),
             line_filter: LineFilter::All,
+            path_all: false,
             show_numbers: true,
             sections_on: true,
             open_gaps: HashSet::new(),
@@ -1197,10 +1200,25 @@ impl Fcmp {
     }
 
     fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.tabs.len() <= 1 {
+        if index >= self.tabs.len() {
             return;
         }
         self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            // 最后一个比较标签也能关：关完回常驻的「主页」。
+            self.home = true;
+            self.active = 0;
+            self.reset_compare();
+            self.pending_expanded.clear();
+            self.left_path.clear();
+            self.right_path.clear();
+            self.selected = None;
+            self.editing = None;
+            self.status = "已关闭最后一个比较标签，回到主页".into();
+            self.persist();
+            cx.notify();
+            return;
+        }
         if index < self.active {
             self.active -= 1;
         } else if index == self.active {
@@ -1351,9 +1369,70 @@ impl Fcmp {
             .into_any_element()
     }
 
-    /// 目录工具栏：筛选下拉 + 展开 / 折叠 / 刷新 / 交换 + 名称过滤框。
-    /// 全部展开：沿目录树把能看到的目录都展开，最多 400 个——预算与早期实现一致，
-    /// 免得一棵几万节点的树一次铺成全表把界面拖死。
+    /// 名称过滤的弹出输入框（r36）：工具栏里那个「过滤名称」只是一枚按钮，
+    /// 点开这个浮层才真正输入，回车确认、Esc 关闭。
+    fn filter_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let empty = self.filter_text.is_empty();
+        let shown = if empty {
+            "输入名称片段，支持 * 通配".to_string()
+        } else {
+            self.filter_text.clone()
+        };
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(gpui::black().opacity(0.45))
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(110.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, window, cx| {
+                    this.filtering = true;
+                    window.focus(&this.focus);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(560.0))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(ACCENT))
+                    .bg(rgb(PANEL))
+                    .child(div().text_sm().text_color(rgb(FG)).child("名称过滤"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(FIELD))
+                            .text_sm()
+                            .text_color(rgb(if empty { DIM } else { FG }))
+                            .child(SharedString::from(shown)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child("回车确认 · Esc 关闭 · 支持 * 通配、! 排除"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 展开所有可见目录（最多 400 个，免得一次铺成全表把界面拖死）。
     fn expand_all(&mut self, cx: &mut Context<Self>) {
         const BUDGET: usize = 400;
         let mut dirs: Vec<String> = Vec::new();
@@ -1520,20 +1599,18 @@ impl Fcmp {
             let mut sink = |step: dircmp::DirProgress| {
                 progress.store(step.scanned, std::sync::atomic::Ordering::Relaxed);
             };
-            let opened = match content {
-                ContentMode::Crc | ContentMode::Sha => dircmp::open_cached(
-                    &left,
-                    &right,
-                    opts,
-                    limit,
-                    cancel_right,
-                    &mut sink,
-                    crc.clone(),
-                ),
-                _ => dircmp::open(&left, &right, opts, limit, cancel_right, &mut sink),
-            };
+            // 二进制档也会把 CRC32 写进缓存，所以统一走带缓存的入口。
+            let opened = dircmp::open_cached(
+                &left,
+                &right,
+                opts,
+                limit,
+                cancel_right,
+                &mut sink,
+                crc.clone(),
+            );
             // 缓存写盘放在后台线程收尾，界面不用等它。
-            if matches!(content, ContentMode::Crc | ContentMode::Sha)
+            if !matches!(content, ContentMode::Quick)
                 && let Ok(cache) = crc.lock()
             {
                 let _ = cache.save();
@@ -1753,9 +1830,9 @@ impl Fcmp {
                         // `FCMP_DEBUG_PROMPT=new` / `rename`：直接摆出输入弹窗（截图用）。
                         if let Ok(kind) = std::env::var("FCMP_DEBUG_PROMPT") {
                             if kind == "rename" {
-                                this.open_rename(cx);
+                                this.open_rename(None, cx);
                             } else {
-                                this.open_new_folder(cx);
+                                this.open_new_folder(None, cx);
                             }
                         }
                         this.sync_tab();
@@ -1881,7 +1958,7 @@ impl Fcmp {
             // 截图 / 验收用：`FCMP_DEBUG_MENU=1` 时直接把右键菜单摆出来，
             // 因为合成的鼠标消息进不了 GPUI 窗口，菜单只能这样看。
             if std::env::var("FCMP_DEBUG_MENU").is_ok() && self.menu.is_none() {
-                self.open_menu(ix, 620.0, 300.0, cx);
+                self.open_menu(ix, Side::Left, 620.0, 300.0, cx);
             }
             // 同理 `FCMP_DEBUG_LINES=diff|same|jump` 用来验收文件工具栏。
             if let Ok(mode) = std::env::var("FCMP_DEBUG_LINES") {
@@ -1967,19 +2044,21 @@ impl Fcmp {
             return;
         }
         let _ = modifiers;
-        self.open_row_in_tab(index, cx);
+        self.open_row_in_tab(index, side, cx);
     }
 
     /// 把一行文件放到**新标签**里做内容比较，目录标签原样留着。
     /// 归档里的一侧（文件在 zip / rar / 7z 里）拼不出磁盘路径，只有一侧存在时
     /// 也没有「一对文件」可言，这两种情况退回就地打开。
-    fn open_row_in_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn open_row_in_tab(&mut self, index: usize, side: Side, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(index).cloned() else {
             return;
         };
         if row.is_dir {
             return;
         }
+        // 打开就是「点的那一侧」发起：左侧那一格双击，就以左侧这份为准去找对侧同名文件。
+        self.selected_side = Some(side);
         let rel = row.rel.clone();
         let (left_root, right_root, in_archive) = match self.session.as_ref() {
             Some(session) => (
@@ -1998,7 +2077,15 @@ impl Fcmp {
         let left = left_root.join(&rel);
         let right = right_root.join(&rel);
         if !(left.is_file() && right.is_file()) {
-            // 只在一侧存在：就地打开，缺口那一栏照样看得见。
+            // 只在一侧存在：就地打开，缺口那一栏照样看得见，状态行写清楚开的是哪一侧。
+            let only = if left.is_file() {
+                "左侧"
+            } else if right.is_file() {
+                "右侧"
+            } else {
+                "两侧都"
+            };
+            self.status = format!("{only}有 {rel}，另一侧没有，就地打开").into();
             self.open_diff(index, cx);
             return;
         }
@@ -3969,7 +4056,11 @@ impl Fcmp {
     }
 
     /// Ctrl+Shift+N / 操作条「新建」：在选中目录（或它的父目录）下建一个文件夹。
-    fn open_new_folder(&mut self, cx: &mut Context<Self>) {
+    /// `side` 为 `None` 时用当前选中侧；右键菜单会明确指定点的那一侧。
+    fn open_new_folder(&mut self, side: Option<Side>, cx: &mut Context<Self>) {
+        if let Some(side) = side {
+            self.selected_side = Some(side);
+        }
         let parent = match self.selected.clone() {
             Some(rel) => {
                 let is_dir = self.rows.iter().any(|row| row.rel == rel && row.is_dir);
@@ -3991,13 +4082,17 @@ impl Fcmp {
     }
 
     /// F2 / 操作条「重命名」：给选中行改名，只改它所在的那一侧。
-    fn open_rename(&mut self, cx: &mut Context<Self>) {
+    /// `side` 明确给定时就只改那一侧，不再「这一侧没有就换另一侧」。
+    fn open_rename(&mut self, side: Option<Side>, cx: &mut Context<Self>) {
         let Some(rel) = self.selected.clone() else {
             self.status = "先选中一行再重命名".into();
             cx.notify();
             return;
         };
-        let Some(side) = self.write_side(&rel) else {
+        if let Some(side) = side {
+            self.selected_side = Some(side);
+        }
+        let Some(side) = side.or_else(|| self.write_side(&rel)) else {
             self.status = "还没有比较目录".into();
             cx.notify();
             return;
@@ -4016,44 +4111,36 @@ impl Fcmp {
         cx.notify();
     }
 
-    /// 回收站删除：不进撤销栈，资源管理器里可以还原；归档成员没有回收站，直接删（可撤销）。
-    fn recycle_rows(&mut self, rels: &[String], cx: &mut Context<Self>) {
+    /// 回收站删除：只删 `side` 这一侧（右键点的是哪边就删哪边），不进撤销栈，
+    /// 资源管理器里可以还原；归档成员没有回收站，直接删（可撤销）。
+    fn recycle_rows(&mut self, rels: &[String], side: Side, cx: &mut Context<Self>) {
         let mut done = 0usize;
         let mut errors = Vec::new();
         let mut jobs = Vec::new();
+        let where_ = if side == Side::Left {
+            "左侧"
+        } else {
+            "右侧"
+        };
         for rel in rels {
-            let mut targets = Vec::new();
-            if self
-                .base(Side::Left)
-                .is_some_and(|base| self.side_has(&base, rel))
-            {
-                targets.push(Side::Left);
-            }
-            if self
-                .base(Side::Right)
-                .is_some_and(|base| self.side_has(&base, rel))
-            {
-                targets.push(Side::Right);
-            }
-            if targets.is_empty() {
-                errors.push(format!("{rel} 两侧都不存在"));
+            let Some(base) = self.base(side) else {
+                errors.push(format!("{where_}还没有目录"));
+                continue;
+            };
+            if !self.side_has(&base, rel) {
+                errors.push(format!("{where_}没有 {rel}"));
                 continue;
             }
-            for side in targets {
-                let Some(base) = self.base(side) else {
-                    continue;
-                };
-                if archive_ops::is_archive(&base) {
-                    jobs.push(Job::Remove {
-                        target: base,
-                        rels: vec![rel.clone()],
-                    });
-                    continue;
-                }
-                match self.ops.recycle(&base, rel) {
-                    Ok(_) => done += 1,
-                    Err(err) => errors.push(format!("{rel}：{err}")),
-                }
+            if archive_ops::is_archive(&base) {
+                jobs.push(Job::Remove {
+                    target: base,
+                    rels: vec![rel.clone()],
+                });
+                continue;
+            }
+            match self.ops.recycle(&base, rel) {
+                Ok(_) => done += 1,
+                Err(err) => errors.push(format!("{rel}：{err}")),
             }
         }
         if !jobs.is_empty() {
@@ -4331,17 +4418,28 @@ impl Fcmp {
                 }
             }
             Action::Delete => {
-                for (base, _side) in [(left_base, Side::Left), (right_base, Side::Right)] {
-                    let archive = archive_ops::is_archive(&base);
-                    let mut hits = Vec::new();
-                    for rel in rels {
-                        if self.side_has(&base, rel) {
-                            hits.push(rel.clone());
-                        }
+                // 批量删除也只动选中那一侧（r36）。
+                let side = self.selected_side.unwrap_or(Side::Left);
+                let where_ = if side == Side::Left {
+                    "左侧"
+                } else {
+                    "右侧"
+                };
+                let base = if side == Side::Left {
+                    left_base.clone()
+                } else {
+                    right_base.clone()
+                };
+                let archive = archive_ops::is_archive(&base);
+                let mut hits = Vec::new();
+                for rel in rels {
+                    if self.side_has(&base, rel) {
+                        hits.push(rel.clone());
+                    } else {
+                        errors.push(format!("{where_}没有 {rel}"));
                     }
-                    if hits.is_empty() {
-                        continue;
-                    }
+                }
+                if !hits.is_empty() {
                     if archive {
                         jobs.push(Job::Remove {
                             target: base,
@@ -4452,45 +4550,50 @@ impl Fcmp {
                 return self.transfer(Side::Right, Side::Left, vec![rel], true, cx);
             }
             Action::Delete => {
-                // 两侧都有就两边都删：归档那边进作业，目录那边直接进撤销栈。
-                let mut jobs = Vec::new();
-                let mut messages = Vec::new();
-                for (base, side) in [
-                    (left_base.clone(), Side::Left),
-                    (right_base.clone(), Side::Right),
-                ] {
-                    if !self.side_has(&base, &rel) {
-                        continue;
-                    }
-                    if archive_ops::is_archive(&base) {
-                        jobs.push(Job::Remove {
-                            target: base,
-                            rels: vec![rel.clone()],
-                        });
-                    } else {
-                        let _ = side;
-                        messages.push(self.ops.delete(&base, &rel));
-                    }
-                }
-                let errors: Vec<String> = messages
-                    .iter()
-                    .filter_map(|m| m.as_ref().err().cloned())
-                    .collect();
-                if !errors.is_empty() {
-                    Err(errors.join("；"))
-                } else if !jobs.is_empty() {
+                // 只删「选中那一侧」（r36）：点左半栏删左边、点右半栏删右边，
+                // 不再两边一起删；要换侧按空格。
+                let side = self.selected_side.unwrap_or(Side::Left);
+                let base = if side == Side::Left {
+                    left_base.clone()
+                } else {
+                    right_base.clone()
+                };
+                let where_ = if side == Side::Left {
+                    "左侧"
+                } else {
+                    "右侧"
+                };
+                if base.as_os_str().is_empty() || !self.side_has(&base, &rel) {
+                    Err(format!("{where_}没有 {rel}"))
+                } else if archive_ops::is_archive(&base) {
                     self.multi.clear();
                     self.multi_anchor = None;
-                    self.start_jobs(jobs, "删除".to_string(), Some(rel.clone()), cx);
+                    self.start_jobs(
+                        vec![Job::Remove {
+                            target: base,
+                            rels: vec![rel.clone()],
+                        }],
+                        "删除".to_string(),
+                        Some(rel.clone()),
+                        cx,
+                    );
                     return;
-                } else if messages.is_empty() {
-                    Err(format!("{rel} 两侧都不存在"))
                 } else {
-                    Ok(format!("已删除 {rel}（Ctrl+Z 撤销）"))
+                    self.ops
+                        .delete(&base, &rel)
+                        .map(|_| format!("已删除{where_} {rel}（Ctrl+Z 撤销）"))
                 }
             }
             Action::Preview => {
-                let base = if left_base.join(&rel).exists() {
+                // 预览看的就是「你点的那一侧」：那一侧没有才退回另一侧。
+                let left_has = left_base.join(&rel).exists();
+                let right_has = right_base.join(&rel).exists();
+                let want_left = !matches!(self.selected_side, Some(Side::Right));
+                let base = if want_left && left_has {
+                    left_base.clone()
+                } else if !want_left && right_has {
+                    right_base.clone()
+                } else if left_has {
                     left_base.clone()
                 } else {
                     right_base.clone()
@@ -4588,18 +4691,24 @@ impl Fcmp {
     }
 
     /// 右键点在行上：选中它并弹出菜单。
-    fn open_menu(&mut self, index: usize, x: f32, y: f32, cx: &mut Context<Self>) {
+    fn open_menu(&mut self, index: usize, side: Side, x: f32, y: f32, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(index).cloned() else {
             return;
         };
+        // 点在哪儿就以哪儿为准：选中行、选中侧、菜单内容全都跟着这一侧走。
         self.selected = Some(row.rel.clone());
+        self.selected_side = Some(side);
+        let present = match side {
+            Side::Left => row.verdict != Verdict::RightOnly,
+            Side::Right => row.verdict != Verdict::LeftOnly,
+        };
         self.menu = Some(Menu {
             x,
             y,
             rel: row.rel,
             is_dir: row.is_dir,
-            in_left: row.verdict != Verdict::RightOnly,
-            in_right: row.verdict != Verdict::LeftOnly,
+            side,
+            present,
         });
         cx.notify();
     }
@@ -4623,7 +4732,7 @@ impl Fcmp {
                     self.toggle_dir(&rel, cx);
                 } else if let Some(index) = self.rows.iter().position(|row| row.rel == rel) {
                     self.selected = Some(rel);
-                    self.open_row_in_tab(index, cx);
+                    self.open_row_in_tab(index, menu.side, cx);
                     return;
                 }
             }
@@ -4639,10 +4748,10 @@ impl Fcmp {
                 } else {
                     vec![rel.clone()]
                 };
-                return self.recycle_rows(&rels, cx);
+                return self.recycle_rows(&rels, menu.side, cx);
             }
-            MenuAction::Rename => return self.open_rename(cx),
-            MenuAction::NewFolder => return self.open_new_folder(cx),
+            MenuAction::Rename => return self.open_rename(Some(menu.side), cx),
+            MenuAction::NewFolder => return self.open_new_folder(Some(menu.side), cx),
             MenuAction::CopyPath => match self.abs_path(&rel) {
                 Some(path) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(
@@ -5455,12 +5564,12 @@ impl Fcmp {
 
         // Ctrl+Shift+N：新建文件夹。
         if keystroke.modifiers.control && keystroke.modifiers.shift && keystroke.key == "n" {
-            return self.open_new_folder(cx);
+            return self.open_new_folder(None, cx);
         }
 
         // F2：重命名选中行。
         if keystroke.key == "f2" {
-            return self.open_rename(cx);
+            return self.open_rename(None, cx);
         }
 
         // Esc：先收掉文件行的右键菜单。
@@ -5694,8 +5803,14 @@ impl Fcmp {
             }
         }
         match keystroke.key.as_str() {
-            "enter" => self.start_scan(cx),
+            "enter" => {
+                // 路径框里回车＝直接开始比较（不再需要「比较」按钮）。
+                self.path_all = false;
+                self.editing = None;
+                self.start_scan(cx);
+            }
             "escape" => {
+                self.path_all = false;
                 if self.preview.is_some() {
                     self.preview = None;
                 } else if self.editing.is_some() {
@@ -5708,7 +5823,22 @@ impl Fcmp {
             }
             "backspace" => {
                 if let Some(side) = self.editing {
-                    self.path_mut(side).pop();
+                    if self.path_all {
+                        // 整条被选中时退格＝清空，和普通输入框一致。
+                        self.path_mut(side).clear();
+                        self.path_all = false;
+                    } else {
+                        self.path_mut(side).pop();
+                    }
+                    cx.notify();
+                }
+            }
+            "delete" => {
+                if let Some(side) = self.editing
+                    && self.path_all
+                {
+                    self.path_mut(side).clear();
+                    self.path_all = false;
                     cx.notify();
                 }
             }
@@ -5718,16 +5848,65 @@ impl Fcmp {
                         Side::Left => Side::Right,
                         Side::Right => Side::Left,
                     });
+                    self.path_all = true;
                     window.focus(&self.focus);
                     cx.notify();
                 }
             }
             _ => {
-                let (Some(side), Some(text)) = (self.editing, keystroke.key_char.clone()) else {
+                let Some(side) = self.editing else {
                     return;
                 };
-                if text.is_empty() || keystroke.modifiers.control || keystroke.modifiers.platform {
+                // Ctrl+V 粘贴：GPUI 没有自带输入框，这里自己接剪贴板。
+                if keystroke.modifiers.control || keystroke.modifiers.platform {
+                    match keystroke.key.as_str() {
+                        "v" => {
+                            if let Some(item) = cx.read_from_clipboard()
+                                && let Some(text) = item.text()
+                            {
+                                let one_line = text
+                                    .replace("\r\n", "")
+                                    .replace(['\r', '\n'], "")
+                                    .trim()
+                                    .to_string();
+                                if !one_line.is_empty() {
+                                    if self.path_all {
+                                        self.path_mut(side).clear();
+                                        self.path_all = false;
+                                    }
+                                    self.path_mut(side).push_str(&one_line);
+                                    self.status = "路径已粘贴 · 回车开始比较".into();
+                                    cx.notify();
+                                }
+                            }
+                        }
+                        "a" => {
+                            self.path_all = true;
+                            cx.notify();
+                        }
+                        "c" | "x" => {
+                            let text = self.path_mut(side).clone();
+                            if !text.is_empty() {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                                if keystroke.key == "x" {
+                                    self.path_mut(side).clear();
+                                }
+                                cx.notify();
+                            }
+                        }
+                        _ => {}
+                    }
                     return;
+                }
+                let Some(text) = keystroke.key_char.clone() else {
+                    return;
+                };
+                if text.is_empty() {
+                    return;
+                }
+                if self.path_all {
+                    self.path_mut(side).clear();
+                    self.path_all = false;
                 }
                 self.path_mut(side).push_str(&text);
                 cx.notify();
@@ -6035,22 +6214,28 @@ impl Fcmp {
         };
         let active = self.editing == Some(side);
         let empty = value.trim().is_empty();
-        let shown = if empty {
-            format!("{label}：点击后输入路径")
+        let selected = active && self.path_all;
+        // 编辑时显示完整路径（不再截尾巴），平时才截断成尾巴，省宽度。
+        let shown = if selected {
+            value.clone()
+        } else if empty {
+            format!("{label}：点击后输入、粘贴路径，回车比较")
         } else {
-            // 框宽固定，长路径只留尾巴，避免省略号把最关键的末级目录吃掉。
             tail_path(&value, PATH_FIELD_CHARS)
         };
         let can_up = parent_of_dir(&value).is_some();
-        let color = if empty { DIM } else { FG };
+        let color = if empty && !active { DIM } else { FG };
 
         div()
             .flex()
+            .flex_1()
+            .min_w_0()
             .items_center()
-            .flex_shrink_0()
             .child(
                 div()
                     .flex()
+                    .flex_1()
+                    .min_w_0()
                     .items_center()
                     .gap_1()
                     .child(
@@ -6060,17 +6245,24 @@ impl Fcmp {
                             } else {
                                 "right-field"
                             })
-                            // 固定宽度：两个框永远一样宽，不随窗口伸缩跳来跳去；
-                            // 窗口被拉得特别窄时允许压到 240，免得把「比较」挤出屏幕。
-                            .w(px(PATH_FIELD_W))
-                            .max_w(px(PATH_FIELD_W))
-                            .min_w(px(240.0))
+                            // 自适应宽度：左右两组各占半栏，两框永远一样宽，
+                            // 长路径靠字符截断，不靠省略号吃掉末级目录。
+                            .flex_1()
+                            .min_w_0()
                             .px_2()
                             .py_1()
                             .rounded_md()
                             .border_1()
                             .border_color(rgb(if active { ACCENT } else { BORDER }))
-                            .bg(rgb(if active { FIELD_ACTIVE } else { FIELD }))
+                            // 点进来就是「整条选中」：直接 Ctrl+V 粘贴新路径，
+                            // 或者打字替换，然后回车开始比较。
+                            .bg(rgb(if selected {
+                                0x2b4a7a
+                            } else if active {
+                                FIELD_ACTIVE
+                            } else {
+                                FIELD
+                            }))
                             .text_sm()
                             .text_color(rgb(color))
                             .overflow_hidden()
@@ -6081,6 +6273,8 @@ impl Fcmp {
                                 MouseButton::Left,
                                 cx.listener(move |this, _event, window, cx| {
                                     this.editing = Some(side);
+                                    this.path_all = true;
+                                    this.filtering = false;
                                     window.focus(&this.focus);
                                     cx.notify();
                                 }),
@@ -6129,7 +6323,7 @@ impl Fcmp {
             .into_any_element()
     }
 
-    /// 第一行：左右两条路径。动作都在下面那条工具栏里，这一行只说「比较什么」。
+    /// 第一行：左右两条路径，各占一半；「比较 / 交换」挪到下面那条工具栏的最右端。
     fn toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex()
@@ -6141,52 +6335,14 @@ impl Fcmp {
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(
+                // 严格 50/50：两组都 flex_1 + basis 0，中间只隔 gap，没有多余的占位块。
                 div()
                     .flex()
-                    .gap_2()
+                    .w_full()
+                    .gap_3()
                     .items_center()
                     .child(self.path_field(Side::Left, "左侧", cx))
-                    .child(self.path_field(Side::Right, "右侧", cx))
-                    // 两个框宽度固定，余下的空间推给右端的「比较 / 交换」。
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("compare")
-                            .flex_shrink_0()
-                            .px_3()
-                            .h(px(28.0))
-                            .flex()
-                            .items_center()
-                            .rounded_md()
-                            .bg(rgb(if self.busy { FIELD } else { ACCENT }))
-                            .text_sm()
-                            .text_color(rgb(FG))
-                            .cursor_pointer()
-                            .hover(|style| style.opacity(0.9))
-                            .child(if self.busy { "扫描中…" } else { "比较" })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _event, _window, cx| {
-                                    this.start_scan(cx);
-                                }),
-                            ),
-                    )
-                    .child(glyph_button(
-                        "icons/swap.svg",
-                        "swap",
-                        "交换左右",
-                        false,
-                        true,
-                        |this, cx| {
-                            std::mem::swap(&mut this.left_path, &mut this.right_path);
-                            if this.session.is_some() {
-                                this.start_scan(cx);
-                            } else {
-                                cx.notify();
-                            }
-                        },
-                        cx,
-                    )),
+                    .child(self.path_field(Side::Right, "右侧", cx)),
             )
             .into_any_element()
     }
@@ -6203,9 +6359,7 @@ impl Fcmp {
             .flex_shrink_0()
             .border_b_1()
             .border_color(rgb(BORDER))
-            .bg(rgb(0x181b21))
-            .child(self.view_switch(cx))
-            .child(sep());
+            .bg(rgb(0x181b21));
         bar = match self.view {
             View::Dir => bar.child(self.dir_toolbar(cx)),
             View::File => bar.child(self.file_toolbar(cx)),
@@ -6226,79 +6380,6 @@ impl Fcmp {
                     .child(self.status.clone()),
             )
             .into_any_element()
-    }
-
-    /// 视图切换（目录 / 文件），塞在工具栏最左边。三方合并已按用户要求从界面拿掉，
-    /// 合并引擎和 CLI 的 `--merge` 还在，界面里不再给入口。
-    fn view_switch(&self, cx: &mut Context<Self>) -> AnyElement {
-        let has_file = self.file.is_some();
-        let mut row = div().flex().items_center().gap_1().flex_shrink_0();
-        for (view, icon, tip, enabled) in [
-            (View::Dir, "icons/folder.svg", "目录比较", true),
-            (View::File, "icons/file.svg", "文件比较", has_file),
-        ] {
-            row = row.child(glyph_button(
-                icon,
-                match view {
-                    View::Dir => "view-dir",
-                    View::File => "view-file",
-                    View::Merge => "view-merge",
-                },
-                tip,
-                self.view == view,
-                enabled,
-                move |this, cx| {
-                    this.view = view;
-                    this.merge_focus = None;
-                    cx.notify();
-                },
-                cx,
-            ));
-        }
-        row.into_any_element()
-    }
-
-    /// 内容档位三选一：快速（只读元数据）/ 二进制（逐块读、可提前退出）/ CRC（可缓存）。
-    /// 点一下切过去并立刻按新档重扫——便宜的先跑，贵的按需再上。
-    fn content_picker(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut row = div().flex().items_center().gap_1().flex_shrink_0();
-        for (mode, id) in [
-            (ContentMode::Quick, "dir-content-quick"),
-            (ContentMode::Binary, "dir-content-binary"),
-            (ContentMode::Crc, "dir-content-crc"),
-            (ContentMode::Sha, "dir-content-sha"),
-        ] {
-            let active = self.content == mode;
-            row = row.child(
-                div()
-                    .id(id)
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .px_2()
-                    .h(px(26.0))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if active { ACCENT } else { BORDER }))
-                    .bg(rgb(if active { FIELD_ACTIVE } else { FIELD }))
-                    .text_xs()
-                    .text_color(rgb(if active { FG } else { DIM }))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child(SharedString::from(mode.label()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event, _window, cx| {
-                            if this.content == mode {
-                                return;
-                            }
-                            this.content = mode;
-                            this.start_scan(cx);
-                        }),
-                    ),
-            );
-        }
-        row.into_any_element()
     }
 
     /// 目录视图的按钮组：只出按钮，底色和分隔交给 main_toolbar 排。
@@ -6355,8 +6436,8 @@ impl Fcmp {
         bar = bar
             .child(self.filter_box(cx))
             .child(sep())
-            // 内容档位三选一：快速（不读盘）/ 二进制（提前退出）/ CRC（可缓存）。
-            .child(self.content_picker(cx))
+            // 「快速 / 二进制 / CRC / SHA」四个按钮撤掉了：扫描按漏斗顺序自己走，
+            // 不用人来选档位（r36）。
             // 扫描 / 校验在后台跑，「停止」随时中止；已经扫出来的行留着继续看。
             .when(self.busy, |bar| {
                 bar.child(glyph_button(
@@ -6422,15 +6503,10 @@ impl Fcmp {
                 "col-crc",
                 self.show_crc,
                 |this, cx| {
+                    // 校验值在扫描时顺手算好了（逐块比的同时喂 CRC32），
+                    // 这里只负责显示/隐藏这一列，不再触发重扫。
                     this.show_crc = !this.show_crc;
-                    if this.show_crc && !matches!(this.content, ContentMode::Crc | ContentMode::Sha)
-                    {
-                        // 这一列要有值，得先按带校验值的档位校一遍（CRC 就够，SHA 更严）。
-                        this.content = ContentMode::Crc;
-                        this.start_scan(cx);
-                    } else {
-                        cx.notify();
-                    }
+                    cx.notify();
                 },
                 cx,
             ));
@@ -6483,7 +6559,7 @@ impl Fcmp {
                 "新建文件夹",
                 false,
                 true,
-                |this, cx| this.open_new_folder(cx),
+                |this, cx| this.open_new_folder(None, cx),
                 cx,
             ))
             .child(glyph_button(
@@ -6492,7 +6568,7 @@ impl Fcmp {
                 "重命名",
                 false,
                 self.selected.is_some(),
-                |this, cx| this.open_rename(cx),
+                |this, cx| this.open_rename(None, cx),
                 cx,
             ))
             .child(glyph_button(
@@ -7552,25 +7628,25 @@ impl Fcmp {
                         .whitespace_nowrap()
                         .child(title),
                 );
-            if self.tabs.len() > 1 {
-                chip = chip.child(
-                    div()
-                        .id(("cmp-tab-close", index))
-                        .flex_shrink_0()
-                        .px_1()
-                        .rounded_sm()
-                        .text_color(rgb(DIM))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
-                        .child("×")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
-                                this.close_tab(index, cx);
-                            }),
-                        ),
-                );
-            }
+            // 除了常驻的「主页」，每个比较标签都能关——只剩一个也照样关，
+            // 关完就回主页（r36）。
+            chip = chip.child(
+                div()
+                    .id(("cmp-tab-close", index))
+                    .flex_shrink_0()
+                    .px_1()
+                    .rounded_sm()
+                    .text_color(rgb(DIM))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                    .child("×")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.close_tab(index, cx);
+                        }),
+                    ),
+            );
             bar = bar.child(chip);
         }
 
@@ -8032,28 +8108,78 @@ impl Fcmp {
         } else {
             "打开比较"
         };
-        let mut items: Vec<AnyElement> = vec![item(open_label, MenuAction::Open)];
-        if !menu.is_dir {
-            items.push(item("预览内容", MenuAction::Preview));
+        let side_name = if menu.side == Side::Left {
+            "左侧"
+        } else {
+            "右侧"
+        };
+        let other_name = if menu.side == Side::Left {
+            "右侧"
+        } else {
+            "左侧"
+        };
+        let mut items: Vec<AnyElement> = Vec::new();
+        if menu.present {
+            items.push(item(open_label, MenuAction::Open));
+            if !menu.is_dir {
+                items.push(item("预览内容", MenuAction::Preview));
+            }
+            items.push(sep());
+            // 只有「从这一侧送到对侧」：点在左边就复制到右侧，点在右边就复制到左侧，
+            // 不会再出现「复制到左侧」而左侧其实什么都没有这种鬼话。
+            if menu.side == Side::Left {
+                items.push(item("复制到右侧", MenuAction::CopyToRight));
+                items.push(item("移动到右侧", MenuAction::MoveToRight));
+            } else {
+                items.push(item("复制到左侧", MenuAction::CopyToLeft));
+                items.push(item("移动到左侧", MenuAction::MoveToLeft));
+            }
+            items.push(sep());
+            items.push(item(
+                &format!("删除{side_name}这份（可撤销）"),
+                MenuAction::Delete,
+            ));
+            items.push(item(
+                &format!("把{side_name}这份删到回收站"),
+                MenuAction::Recycle,
+            ));
+            items.push(item(&format!("重命名{side_name}这份…"), MenuAction::Rename));
+            if menu.is_dir {
+                items.push(item(
+                    &format!("在{side_name}这里新建文件夹…"),
+                    MenuAction::NewFolder,
+                ));
+            }
+            items.push(sep());
+            items.push(item("复制路径", MenuAction::CopyPath));
+            items.push(item("在资源管理器中显示", MenuAction::Reveal));
+        } else {
+            // 点的是空的那一半：只能把对侧的东西搬过来，或者在这边新建。
+            if menu.side == Side::Left {
+                items.push(item(
+                    &format!("把{other_name}这份复制到这里"),
+                    MenuAction::CopyToLeft,
+                ));
+                items.push(item(
+                    &format!("把{other_name}这份移动到这里"),
+                    MenuAction::MoveToLeft,
+                ));
+            } else {
+                items.push(item(
+                    &format!("把{other_name}这份复制到这里"),
+                    MenuAction::CopyToRight,
+                ));
+                items.push(item(
+                    &format!("把{other_name}这份移动到这里"),
+                    MenuAction::MoveToRight,
+                ));
+            }
+            items.push(sep());
+            items.push(item(
+                &format!("在{side_name}这里新建文件夹…"),
+                MenuAction::NewFolder,
+            ));
         }
-        items.push(sep());
-        if menu.in_left {
-            items.push(item("复制到右侧", MenuAction::CopyToRight));
-            items.push(item("移动到右侧", MenuAction::MoveToRight));
-        }
-        if menu.in_right {
-            items.push(item("复制到左侧", MenuAction::CopyToLeft));
-            items.push(item("移动到左侧", MenuAction::MoveToLeft));
-        }
-        items.push(item("删除（可撤销）", MenuAction::Delete));
-        items.push(item("删除到回收站", MenuAction::Recycle));
-        items.push(item("重命名…", MenuAction::Rename));
-        if menu.is_dir {
-            items.push(item("在此新建文件夹…", MenuAction::NewFolder));
-        }
-        items.push(sep());
-        items.push(item("复制路径", MenuAction::CopyPath));
-        items.push(item("在资源管理器中显示", MenuAction::Reveal));
         items.push(sep());
         let this_abs = self
             .abs_path(&menu.rel)
@@ -8254,74 +8380,100 @@ impl Fcmp {
 
     /// 顶部标签栏：目录 / 文件，用标签切换主区域。
     /// 目录视图：左右两栏对齐的表格（名称 / 大小 / 修改时间 ×2）。
-    fn dir_table(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn dir_table(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let show_ext = self.show_ext;
         let show_crc = self.show_crc;
+        // 两个半栏的宽度都由窗口宽度直接算出来（不是靠 flex 分配，也不随内容伸缩）：
+        // 中线严格落在窗口正中，左右第 n 列关于中线镜像。
+        let half_w = ((f32::from(window.viewport_size().width) - 1.0) / 2.0).max(320.0);
+        debug_event(&format!(
+            "dir_layout viewport={} half={half_w}",
+            f32::from(window.viewport_size().width)
+        ));
+        // 每一列的 x 偏移都算成一个常量，行和表头都用同一组数、并且绝对定位摆放：
+        // 不再让 flex 去「协商」宽度，两半栏就是同一套坐标镜像过去的，绝不可能错开。
+        // 半栏里「非名字」部分的总宽度：状态列 + 类型图标列 + 大小 + 修改时间（+ 可选扩展名/CRC），
+        // 每段之间 8px 间隔，两端各留 2px。名字列拿走剩下的宽度。
+        let mut fixed =
+            2.0 + COL_STATUS + 8.0 + COL_TYPE + 8.0 + 8.0 + COL_SIZE + 8.0 + COL_TIME + 8.0;
+        if show_ext {
+            fixed += 8.0 + COL_EXT;
+        }
+        if show_crc {
+            fixed += 8.0 + COL_CRC;
+        }
+        let name_w = (half_w - fixed).max(90.0);
+        let x_status = 2.0;
+        let x_slot = x_status + COL_STATUS + 8.0; // 状态 + 间隔
+        let slot_w = COL_TYPE + 8.0 + name_w;
+        let mut x_size = x_slot + slot_w + 8.0;
+        let x_ext = if show_ext {
+            let x = x_size;
+            x_size += COL_EXT + 8.0;
+            Some(x)
+        } else {
+            None
+        };
+        let x_time = x_size + COL_SIZE + 8.0;
+        let x_crc = if show_crc {
+            Some(x_time + COL_TIME + 8.0)
+        } else {
+            None
+        };
         // 表头与数据行用同一套列宽：左半栏、右半栏各一份，互相对齐。
         let header_half = |title: &str| -> AnyElement {
             let mut half = div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .pl(px(2.0))
-                .pr_2()
-                .py_1()
+                .relative()
+                .w(px(half_w))
+                .h(px(26.0))
+                .flex_shrink_0()
+                .overflow_hidden()
                 .text_xs()
-                .text_color(rgb(DIM))
-                .child(div().w(px(COL_TYPE)).flex_shrink_0())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(SharedString::from(format!("{title} · 名称"))),
-                );
-            if show_ext {
-                half = half.child(
-                    div()
-                        .w(px(COL_EXT))
-                        .flex_shrink_0()
-                        .text_right()
-                        .child("扩展名"),
-                );
-            }
+                .text_color(rgb(DIM));
+            let at = |x: f32, w: f32, text: &str, right: bool| -> AnyElement {
+                let mut cell = div()
+                    .absolute()
+                    .left(px(x))
+                    .top_0()
+                    .bottom_0()
+                    .w(px(w))
+                    .overflow_hidden()
+                    .whitespace_nowrap();
+                if right {
+                    cell = cell.text_right();
+                }
+                cell.child(SharedString::from(text.to_string()))
+                    .into_any_element()
+            };
             half = half
-                .child(
-                    div()
-                        .w(px(COL_SIZE))
-                        .flex_shrink_0()
-                        .text_right()
-                        .child("大小"),
-                )
-                .child(
-                    div()
-                        .w(px(COL_TIME))
-                        .flex_shrink_0()
-                        .text_right()
-                        .child("修改时间"),
-                );
-            if show_crc {
-                half = half.child(
-                    div()
-                        .w(px(COL_CRC))
-                        .flex_shrink_0()
-                        .text_right()
-                        .child("CRC"),
-                );
+                .child(at(x_slot, slot_w, &format!("{title} · 名称"), false))
+                .child(at(x_size, COL_SIZE, "大小", true))
+                .child(at(x_time, COL_TIME, "修改时间", true));
+            if let Some(x) = x_ext {
+                half = half.child(at(x, COL_EXT, "扩展名", true));
+            }
+            if let Some(x) = x_crc {
+                let sig = if self.content == ContentMode::Sha {
+                    "SHA-8"
+                } else {
+                    "CRC"
+                };
+                half = half.child(at(x, COL_CRC, sig, true));
             }
             half.into_any_element()
         };
 
         let header = div()
             .flex()
+            .items_start()
+            .w(px(half_w * 2.0 + 1.0))
             .items_center()
             .border_b_1()
             .border_color(rgb(BORDER))
             .bg(rgb(PANEL))
-            .child(div().w(px(COL_STATUS)).flex_shrink_0())
             .child(header_half("左侧"))
             .child(div().w(px(1.0)).h(px(26.0)).bg(rgb(BORDER)))
+            // 右半栏同样留出状态列，两边的列位置才会关于中线镜像。
             .child(header_half("右侧"))
             .into_any_element();
 
@@ -8349,7 +8501,9 @@ impl Fcmp {
                         let selected = this.selected.as_deref() == Some(row.rel.as_str());
                         let marked =
                             this.multi.len() > 1 && this.multi.iter().any(|one| one == &row.rel);
-                        items.push(tree_row(ix, &row, selected, marked, show_ext, show_crc, cx));
+                        items.push(tree_row(
+                            ix, &row, selected, marked, show_ext, show_crc, half_w, name_w, cx,
+                        ));
                     }
                     items
                 }),
@@ -8380,7 +8534,9 @@ impl Fcmp {
     }
 
     /// 文件视图：按文件类型分派（文本 / Word、表格、图片、二进制），带返回目录的按钮。
-    fn file_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn file_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // 文本比较同样用两个等宽半栏（按窗口宽度算死），中线落在窗口正中。
+        let half_w = ((f32::from(window.viewport_size().width) - 1.0) / 2.0).max(320.0);
         let body = match &self.file {
             None => div()
                 .p_4()
@@ -8431,7 +8587,7 @@ impl Fcmp {
                                                 _ => None,
                                             })
                                         {
-                                            let row = this.diff_row(ix, pos, line, cx);
+                                            let row = this.diff_row(ix, pos, line, half_w, cx);
                                             items.push(row);
                                         }
                                     }
@@ -9428,6 +9584,7 @@ fn dir_type_block(row: &TreeRow, slot: usize, icon: &'static str, mark_color: u3
 
 /// 目录视图的一行：左栏一格 + 右栏一格，两侧列宽一致
 /// （展开图标 / 类型图标 / 名称 / 扩展名 / 大小 / 修改时间 / CRC）。
+#[allow(clippy::too_many_arguments)]
 fn tree_row(
     index: usize,
     row: &TreeRow,
@@ -9435,6 +9592,8 @@ fn tree_row(
     marked: bool,
     show_ext: bool,
     show_crc: bool,
+    half_w: f32,
+    name_w: f32,
     cx: &mut Context<Fcmp>,
 ) -> AnyElement {
     let glyph = match row.verdict {
@@ -9450,7 +9609,7 @@ fn tree_row(
     } else {
         color
     };
-    let indent = px(2.0 + row.depth as f32 * ROW_INDENT);
+    let indent = px(row.depth as f32 * ROW_INDENT);
     let name = SharedString::from(if row.is_dir && !row.open && row.children > 0 {
         format!("{} （{} 项）", row.name, row.children)
     } else {
@@ -9486,86 +9645,125 @@ fn tree_row(
             .map(fc_core::fsutil::fmt_mtime)
             .unwrap_or_default(),
     );
-    // 「摘要」列：CRC 档显示 CRC32，SHA 档显示 SHA-256 的前 8 位。
+    // 「摘要」列：CRC 档显示 CRC32，SHA 档显示 SHA-256 的前 8 位；没算出来的
+    // 行（快速 / 二进制档、只在一侧、目录）统一写一个「—」，不留空白。
     let left_sig = SharedString::from(match (&row.left_sha, row.left_crc) {
         (Some(sha), _) => sha.clone(),
         (None, Some(crc)) => format!("{crc:08X}"),
-        (None, None) => String::new(),
+        (None, None) => {
+            if row.is_dir {
+                String::new()
+            } else {
+                "—".to_string()
+            }
+        }
     });
     let right_sig = SharedString::from(match (&row.right_sha, row.right_crc) {
         (Some(sha), _) => sha.clone(),
         (None, Some(crc)) => format!("{crc:08X}"),
-        (None, None) => String::new(),
+        (None, None) => {
+            if row.is_dir {
+                String::new()
+            } else {
+                "—".to_string()
+            }
+        }
     });
 
+    // 「图标 + 名称」这一格的宽度：表头里是「类型列 + 间隔 + 名字列」，行里是同宽一格，
+    // 每一列都用固定偏移绝对定位（和表头同一组常量）：层级缩进、某一侧没有文件，
+    // 都不会再把后面的列推歪，两半栏就是同一套坐标镜像过去的。
+    let x_status = 2.0;
+    let x_slot = x_status + COL_STATUS + 8.0;
+    let slot_w = COL_TYPE + 8.0 + name_w;
+    let mut x_size = x_slot + slot_w + 8.0;
+    let x_ext = if show_ext {
+        let x = x_size;
+        x_size += COL_EXT + 8.0;
+        Some(x)
+    } else {
+        None
+    };
+    let x_time = x_size + COL_SIZE + 8.0;
+    let x_crc = if show_crc {
+        Some(x_time + COL_TIME + 8.0)
+    } else {
+        None
+    };
     let cell = |present: bool,
+                status: &'static str,
                 block: AnyElement,
                 size: &SharedString,
                 mtime: &SharedString,
                 crc: &SharedString|
      -> AnyElement {
-        if !present {
-            return div().flex_1().min_w_0().into_any_element();
-        }
         let mut half = div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .pl(indent)
-            .pr_2()
-            .child(block)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(rgb(color))
-                    .child(name.clone()),
-            );
-        if show_ext {
+            .relative()
+            .w(px(half_w))
+            .h_full()
+            .flex_shrink_0()
+            .overflow_hidden();
+        half = half.child(
+            div()
+                .absolute()
+                .left(px(x_status))
+                .top_0()
+                .bottom_0()
+                .w(px(COL_STATUS))
+                .flex()
+                .items_center()
+                .text_color(rgb(mark_color))
+                .child(status),
+        );
+        if present {
             half = half.child(
                 div()
-                    .w(px(COL_EXT))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(ext.clone()),
+                    .absolute()
+                    .left(px(x_slot))
+                    .top_0()
+                    .bottom_0()
+                    .w(px(slot_w))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl(indent)
+                    .overflow_hidden()
+                    .child(block)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(rgb(color))
+                            .child(name.clone()),
+                    ),
             );
+        }
+        let num = |x: f32, w: f32, text: &SharedString| -> AnyElement {
+            div()
+                .absolute()
+                .left(px(x))
+                .top_0()
+                .bottom_0()
+                .w(px(w))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_right()
+                .text_xs()
+                .text_color(rgb(DIM))
+                .child(text.clone())
+                .into_any_element()
+        };
+        if let Some(x) = x_ext {
+            half = half.child(num(x, COL_EXT, &ext));
         }
         half = half
-            .child(
-                div()
-                    .w(px(COL_SIZE))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(size.clone()),
-            )
-            .child(
-                div()
-                    .w(px(COL_TIME))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(mtime.clone()),
-            );
-        if show_crc {
-            half = half.child(
-                div()
-                    .w(px(COL_CRC))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(crc.clone()),
-            );
+            .child(num(x_size, COL_SIZE, size))
+            .child(num(x_time, COL_TIME, mtime));
+        if let Some(x) = x_crc {
+            half = half.child(num(x, COL_CRC, crc));
         }
         half.into_any_element()
     };
@@ -9573,31 +9771,34 @@ fn tree_row(
     div()
         .id(("row", index))
         .flex()
-        .w_full()
+        .w(px(half_w * 2.0 + 1.0))
+        .h(px(24.0))
         .items_center()
-        .py_1p5()
         .text_sm()
         .cursor_pointer()
         .when(selected, |style| style.bg(rgb(0x25314a)))
         .when(marked && !selected, |style| style.bg(rgb(0x1e2a3d)))
         .hover(|style| style.bg(rgb(0x1f242d)))
-        .child(
-            div()
-                .w(px(COL_STATUS))
-                .flex_shrink_0()
-                .text_color(rgb(mark_color))
-                .child(glyph),
-        )
         .child(cell(
             row.verdict != Verdict::RightOnly,
+            if row.verdict == Verdict::RightOnly {
+                ""
+            } else {
+                glyph
+            },
             dir_type_block(row, index * 2, icon, mark_color),
             &left_size,
             &left_time,
             &left_sig,
         ))
-        .child(div().w(px(1.0)).h(px(22.0)).bg(rgb(BORDER)))
+        .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(BORDER)))
         .child(cell(
             row.verdict != Verdict::LeftOnly,
+            if row.verdict == Verdict::LeftOnly {
+                ""
+            } else {
+                glyph
+            },
             dir_type_block(row, index * 2 + 1, icon, mark_color),
             &right_size,
             &right_time,
@@ -9617,10 +9818,13 @@ fn tree_row(
         )
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
-                debug_event(&format!("row {index} right down at {x},{y}"));
-                this.open_menu(index, x, y, cx);
+                // 右键点在左半栏还是右半栏，决定菜单作用于哪一侧的文件系统。
+                let half = f32::from(window.viewport_size().width) / 2.0;
+                let side = if x < half { Side::Left } else { Side::Right };
+                debug_event(&format!("row {index} right down at {x},{y} side={side:?}"));
+                this.open_menu(index, side, x, y, cx);
             }),
         )
         .into_any_element()
@@ -9633,17 +9837,20 @@ impl Fcmp {
         diff_ix: usize,
         pos: usize,
         line: &model::DiffLine,
+        half_w: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = self.current_lang();
         let syntax = self.syntax;
         let numbers = self.show_numbers;
 
-        let (left_bg, right_bg, symbol, fg) = match line.kind {
-            LineKind::Same => (None, None, " ", FG),
-            LineKind::Removed => (Some(0x3a2024), None, "-", 0xffb3b3),
-            LineKind::Added => (None, Some(0x1f3324), "+", 0xb4e3b4),
-            LineKind::Note => (Some(0x24292f), Some(0x24292f), "·", DIM),
+        // 不再画「+ / -」号：相同的行两侧都画、天然对齐；只在一侧的行另一侧留空。
+        // 谁多了、谁少了，看哪一栏是空的就够了。
+        let (left_bg, right_bg, fg) = match line.kind {
+            LineKind::Same => (None, None, FG),
+            LineKind::Removed => (Some(0x3a2024), None, 0xffb3b3),
+            LineKind::Added => (None, Some(0x1f3324), 0xb4e3b4),
+            LineKind::Note => (Some(0x24292f), Some(0x24292f), DIM),
         };
         let changed_bg = match line.kind {
             LineKind::Removed => 0x7a3138,
@@ -9673,7 +9880,12 @@ impl Fcmp {
 
         let cell = |side: Side, no: Option<usize>, bg: Option<u32>, fallback: &str| -> AnyElement {
             let Some(no) = no else {
-                let mut blank = div().flex().flex_1().min_w_0().items_center().py_0p5();
+                let mut blank = div()
+                    .w(px(half_w))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .py_0p5();
                 if let Some(bg) = bg {
                     blank = blank.bg(rgb(bg));
                 }
@@ -9736,8 +9948,9 @@ impl Fcmp {
             };
 
             let mut cell = div()
+                .w(px(half_w))
+                .flex_shrink_0()
                 .flex()
-                .flex_1()
                 .min_w_0()
                 .items_center()
                 .gap_2()
@@ -9762,23 +9975,15 @@ impl Fcmp {
                         .child(SharedString::from(no.to_string())),
                 );
             }
-            cell = cell
-                .child(
-                    div()
-                        .w(px(8.0))
-                        .flex_shrink_0()
-                        .text_color(rgb(fg))
-                        .child(symbol),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .overflow_hidden()
-                        .child(body),
-                );
+            cell = cell.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(body),
+            );
             if let Some(bg) = bg {
                 cell = cell.bg(rgb(bg));
             }
@@ -9805,7 +10010,7 @@ impl Fcmp {
         div()
             .id(SharedString::from(id))
             .flex()
-            .w_full()
+            .w(px(half_w * 2.0 + 1.0))
             .items_center()
             .child(cell(Side::Left, line.left_no, left_bg, left_text))
             .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(BORDER)))
@@ -9834,7 +10039,7 @@ impl Fcmp {
 }
 
 impl Render for Fcmp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::env::temp_dir().join("fcmp-icons.flag").exists() {
             return icon_grid();
         }
@@ -9902,8 +10107,8 @@ impl Render for Fcmp {
                         .min_w_0()
                         .overflow_hidden()
                         .child(match self.view {
-                            View::Dir => self.dir_table(cx),
-                            View::File => self.file_view(cx),
+                            View::Dir => self.dir_table(window, cx),
+                            View::File => self.file_view(window, cx),
                             View::Merge => self.merge_view(cx),
                         }),
                 );
@@ -9914,6 +10119,9 @@ impl Render for Fcmp {
         }
         if self.prompt.is_some() {
             root = root.child(self.prompt_overlay(cx));
+        }
+        if self.filtering {
+            root = root.child(self.filter_overlay(cx));
         }
         if self.line_menu.is_some() {
             root = root.child(self.line_menu_overlay(cx));

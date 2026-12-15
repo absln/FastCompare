@@ -171,19 +171,19 @@ fn deep_check_reads_each_file_once_and_caches_the_verdict() {
 
     let mut s = open(&left, &right, DirOptions::plain());
     assert!(s.content_check());
-    // 只有 a / b 需要逐字节读；c 一眼就能凭大小判掉。
-    assert_eq!(s.content_read(), 2);
+    // 三对都进了判定集：a / b 要逐个块读，c 只凭大小就判掉了（不读盘）。
+    assert_eq!(s.content_read(), 3);
 
     let page = root(&mut s);
     assert_eq!(by_name(&page, "a.bin").status, Status::Different);
     assert_eq!(by_name(&page, "b.bin").status, Status::Same);
     assert_eq!(by_name(&page, "c.bin").status, Status::Different);
 
-    // 再读几遍同一层：结论不变，也不会重新读盘（计数停在 2）。
+    // 再读几遍同一层：结论不变，也不会重新判定 / 重新读盘（计数停在 3）。
     for _ in 0..3 {
         let page = root(&mut s);
         assert_eq!(by_name(&page, "a.bin").status, Status::Different);
-        assert_eq!(s.content_read(), 2);
+        assert_eq!(s.content_read(), 3);
     }
 
     let stats = s.stats();
