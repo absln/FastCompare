@@ -790,6 +790,21 @@ impl DirSession {
         self.index_directories();
     }
 
+    /// 手动复核一对文件之后写结论（O9）。
+    ///
+    /// 和 `verify_contents` 的区别：那个按档位批量校验「还没结论的文件」，这个
+    /// 是用户右键点哪一对就只判哪一对，判完立刻重算目录结论——复制过来的文件
+    /// 时间戳变了但内容一样，复核完这一行就不再算差异。
+    pub fn set_content(&mut self, rel: &str, same: bool) {
+        self.content.insert(rel.to_string(), same);
+        self.index_directories();
+    }
+
+    /// 这一对文件当前记着的内容结论；没有结论（从没校验过）就是 `None`。
+    pub fn content_of(&self, rel: &str) -> Option<bool> {
+        self.content.get(rel).copied()
+    }
+
     /// 把所有「大小相同、还没校验过」的文件两两读一遍，结果记进 `content`。
     ///
     /// 这是唯一会读文件内容的入口，调用方要保证它在后台线程上跑（界面在

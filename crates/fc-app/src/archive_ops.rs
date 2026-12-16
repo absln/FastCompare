@@ -24,6 +24,7 @@ pub fn format_label(base: &Path) -> &'static str {
         Some(ArchiveFormat::Zip) => "zip",
         Some(ArchiveFormat::Rar) => "rar",
         Some(ArchiveFormat::SevenZ) => "7z",
+        Some(ArchiveFormat::Tar) => "tar",
         None => "目录",
     }
 }

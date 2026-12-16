@@ -335,11 +335,11 @@ fn broken_archive_format_is_reported() {
 }
 
 #[test]
-fn tar_is_still_refused_with_a_clear_message() {
+fn a_broken_tar_reports_a_readable_error() {
     let dir = tempfile::TempDir::new().unwrap();
     let fake = dir.path().join("x.tar");
     fs::write(&fake, b"not really tar").unwrap();
     let err = compare_dirs(&fake, &fake, &DirOptions::plain()).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-    assert!(err.to_string().contains("zip / rar / 7z"));
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("tar"), "{err}");
 }

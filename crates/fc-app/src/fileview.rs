@@ -67,9 +67,16 @@ impl HexSource {
 
 pub enum FileView {
     /// 逐行对齐：纯文本、Word 正文都走这一条。
-    Lines { kind: &'static str, diff: FileDiff },
+    /// `cols` 是最长一行的显示宽度（汉字算两格），文件视图据此决定要不要横向移动。
+    Lines {
+        kind: &'static str,
+        diff: FileDiff,
+        cols: usize,
+    },
     /// 表格：单元格级差异。
     Sheet(SheetDiff),
+    /// 表格真网格（R3）：按列画格子，列宽可拖、单元格可选可复制、横向滚动独立。
+    Grid(GridData),
     /// 图片：左右各自显示原图，附尺寸与体积。
     Image { left: ImageSide, right: ImageSide },
     /// 二进制：十六进制并排。
@@ -78,11 +85,218 @@ pub enum FileView {
     Note(String),
 }
 
+/// 把「手动对齐」的结论应用到已建好的视图上（O10）。只有逐行视图才有行可对齐，
+/// 表格 / 图片 / 十六进制原样返回。返回实际生效的对数。
+pub fn apply_pins(view: &mut FileView, pins: &[(usize, usize)]) -> usize {
+    match view {
+        FileView::Lines { diff, cols, .. } => {
+            let moved = crate::model::apply_pins(diff, pins);
+            if moved > 0 {
+                *cols = longest_cols(diff);
+            }
+            moved
+        }
+        _ => 0,
+    }
+}
+
+/// 最长一行的显示宽度：中文 / 全角算两格，其余算一格。
+pub fn longest_cols(diff: &FileDiff) -> usize {
+    diff.lines
+        .iter()
+        .map(|line| {
+            line.text
+                .chars()
+                .map(|ch| if (ch as u32) >= 0x1100 { 2 } else { 1 })
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn lines_view(kind: &'static str, diff: FileDiff) -> FileView {
+    let cols = longest_cols(&diff);
+    FileView::Lines { kind, diff, cols }
+}
+
+/// 真网格视图的数据（R3）：结构化单元格 + 摘要。列宽 / 选中 / 滚动归界面管。
+pub struct GridData {
+    pub grid: fc_core::table::Grid,
+    pub summary: String,
+}
+
+/// 表格对齐设置（O5）：主键列（0 起）、数值容差，以及 xlsx 看第几张工作表（0 起）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableMode {
+    pub key: usize,
+    pub tolerance: f64,
+    pub sheet: usize,
+}
+
+/// 读一张表：xlsx / xlsm 走 office 解出的网格，其余按分隔符文本解析。
+///
+/// 返回 `(表, 工作表名, 是否按名字找的)`。多工作表时先按 `prefer` 里的表名配对
+/// （R2-3：左 `Orders` 对右 `订单` 这种改名场景，按位置会串行），找不到才退回
+/// 第 `index` 张；CSV 没有工作表名，名字留空。
+fn load_table(
+    path: &Path,
+    index: usize,
+    prefer: Option<&str>,
+) -> Option<(fc_core::table::Table, String, bool)> {
+    let is_excel = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "xlsx" | "xlsm"));
+    if is_excel {
+        let sheets = fc_core::office::sheet_tables(path).ok()?;
+        if sheets.is_empty() {
+            return None;
+        }
+        let by_name = prefer.and_then(|want| {
+            sheets
+                .iter()
+                .position(|(name, _)| name.trim() == want.trim())
+        });
+        let (at, matched) = match by_name {
+            Some(at) => (at, true),
+            None => (index.min(sheets.len() - 1), prefer.is_none()),
+        };
+        let (name, mut table) = sheets.into_iter().nth(at)?;
+        table.has_header = true;
+        return Some((table, name, matched));
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    Some((fc_core::table::parse_text(&text, true), String::new(), true))
+}
+
+/// 「怎么对的」这一段摘要：工作表名、主键、容差、顺序不同的行数。
+fn table_summary(
+    left_sheet: &str,
+    right_sheet: &str,
+    right_matched: bool,
+    mode: &TableMode,
+    diff: &fc_core::table::TableDiff,
+) -> String {
+    let where_ = if left_sheet.is_empty() && right_sheet.is_empty() {
+        String::new()
+    } else if right_matched {
+        // 配对成功：写清「左边第几张、两边各叫什么」，改过名也能对上就对得上。
+        format!(
+            "工作表第 {} 张 {left_sheet} ↔ {right_sheet} · ",
+            mode.sheet + 1
+        )
+    } else {
+        // 按名字没配上，退回同位置——得说清楚，否则用户以为自己在看同一张表。
+        format!(
+            "右表没有「{left_sheet}」，按第 {} 张 {right_sheet} 比 · ",
+            mode.sheet + 1
+        )
+    };
+    format!(
+        "{where_}按主键第 {} 列对齐 · 相同 {} / 不同 {} / 仅左 {} / 仅右 {}{} · {}",
+        mode.key + 1,
+        diff.same,
+        diff.different,
+        diff.left_only,
+        diff.right_only,
+        if diff.moved > 0 {
+            format!("（{} 行顺序不同）", diff.moved)
+        } else {
+            String::new()
+        },
+        if mode.tolerance > 0.0 {
+            format!("数值容差 {}", mode.tolerance)
+        } else {
+            "数值必须完全相等".to_string()
+        }
+    )
+}
+
+/// 两张表（CSV / TSV / xlsx）先按主键把行配对，再换成两条等长文本走逐行比较：
+// 同一个键的行落在同一行，顺序不同也对得上；行里哪几列不一样由行内高亮指出。
+/// 主键对不上的行只出现在一侧，和普通文本比较的「只左 / 只右」一样显示。
+pub fn table_view(
+    left: &Path,
+    right: &Path,
+    mode: &TableMode,
+    align: Align,
+    opts: &fc_core::DiffOptions,
+) -> FileView {
+    let Some((left_table, left_sheet, _)) = load_table(left, mode.sheet, None) else {
+        return FileView::Note("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）".to_string());
+    };
+    // 右表按表名配左表（R2-3）：两边工作表改过名也能对上；找不到同名表才退回同位置。
+    let prefer = (!left_sheet.is_empty()).then_some(left_sheet.as_str());
+    let Some((right_table, right_sheet, right_matched)) = load_table(right, mode.sheet, prefer)
+    else {
+        return FileView::Note("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）".to_string());
+    };
+    let table_opts = fc_core::table::TableOptions {
+        key: Some(mode.key),
+        tolerance: mode.tolerance,
+        has_header: true,
+        ignore_case: opts.ignore_case,
+    };
+    let table_diff = fc_core::table::compare(&left_table, &right_table, &table_opts);
+    let (left_aligned, right_aligned) =
+        fc_core::table::aligned_texts(&left_table, &right_table, &table_diff);
+    let split = |text: &str| -> Vec<String> {
+        text.strip_suffix('\n')
+            .unwrap_or(text)
+            .split('\n')
+            .map(|line| line.to_string())
+            .collect()
+    };
+    let left_lines = split(&left_aligned);
+    let right_lines = split(&right_aligned);
+    let truncated = left_lines.len() > crate::model::ALIGN_LIMIT
+        || right_lines.len() > crate::model::ALIGN_LIMIT;
+    let mut view = lines_view(
+        "表格",
+        diff_from_lines(left_lines, right_lines, truncated, align, opts),
+    );
+    if let FileView::Lines { diff, .. } = &mut view {
+        diff.summary = table_summary(&left_sheet, &right_sheet, right_matched, mode, &table_diff);
+    }
+    view
+}
+
+/// 真网格（R3）：同一套配对与容差语义，但把单元格原样交给界面按列画，
+/// 不再拼成「补空格的文本行」——30 列以上列宽可拖、格子可选可复制。
+pub fn table_grid(
+    left: &Path,
+    right: &Path,
+    mode: &TableMode,
+    opts: &fc_core::DiffOptions,
+) -> FileView {
+    let Some((left_table, left_sheet, _)) = load_table(left, mode.sheet, None) else {
+        return FileView::Note("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）".to_string());
+    };
+    let prefer = (!left_sheet.is_empty()).then_some(left_sheet.as_str());
+    let Some((right_table, right_sheet, right_matched)) = load_table(right, mode.sheet, prefer)
+    else {
+        return FileView::Note("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）".to_string());
+    };
+    let table_opts = fc_core::table::TableOptions {
+        key: Some(mode.key),
+        tolerance: mode.tolerance,
+        has_header: true,
+        ignore_case: opts.ignore_case,
+    };
+    let table_diff = fc_core::table::compare(&left_table, &right_table, &table_opts);
+    let summary = table_summary(&left_sheet, &right_sheet, right_matched, mode, &table_diff);
+    FileView::Grid(GridData {
+        grid: fc_core::table::grid(&left_table, &right_table, &table_diff),
+        summary,
+    })
+}
+
 impl FileView {
     pub fn kind_label(&self) -> &'static str {
         match self {
             FileView::Lines { kind, .. } => kind,
             FileView::Sheet(_) => "表格",
+            FileView::Grid(_) => "表格",
             FileView::Image { .. } => "图片",
             FileView::Hex(_) => "二进制",
             FileView::Note(_) => "提示",
@@ -92,6 +306,7 @@ impl FileView {
     pub fn summary(&self) -> String {
         match self {
             FileView::Lines { diff, .. } => diff.summary.clone(),
+            FileView::Grid(data) => data.summary.clone(),
             FileView::Sheet(sheet) => format!(
                 "{} 个工作表 · 不同 {}，仅左 {}，仅右 {}，相同 {}{}",
                 sheet.sheets.len(),
@@ -212,9 +427,11 @@ pub fn build_edited_sides(
     right: SideInput,
     overrides: &crate::edit::Overrides,
     align: Align,
+    opts: &fc_core::DiffOptions,
+    html_text: bool,
 ) -> FileView {
     if overrides.is_empty() {
-        return build_sides(left, right, align);
+        return build_sides(left, right, align, opts, html_text);
     }
     let lines = |input: &SideInput| -> Option<Vec<String>> {
         let bytes = input.bytes()?;
@@ -227,22 +444,28 @@ pub fn build_edited_sides(
     };
     let (Some(left_lines), Some(right_lines)) = (lines(&left), lines(&right)) else {
         // 有一侧不是文本：改动没法套，退回原样比较。
-        return build_sides(left, right, align);
+        return build_sides(left, right, align, opts, html_text);
     };
     let left_lines = crate::edit::apply(left_lines, &overrides.left);
     let right_lines = crate::edit::apply(right_lines, &overrides.right);
     let truncated = left_lines.len() > crate::model::ALIGN_LIMIT
         || right_lines.len() > crate::model::ALIGN_LIMIT;
-    FileView::Lines {
-        kind: "文本",
-        diff: diff_from_lines(left_lines, right_lines, truncated, align),
-    }
+    lines_view(
+        "文本",
+        diff_from_lines(left_lines, right_lines, truncated, align, opts),
+    )
 }
 
 /// 两侧都从磁盘来就直接走 `build`；只要有一侧在归档里，就按字节取出来再比较。
-pub fn build_sides(left: SideInput, right: SideInput, align: Align) -> FileView {
+pub fn build_sides(
+    left: SideInput,
+    right: SideInput,
+    align: Align,
+    opts: &fc_core::DiffOptions,
+    html_text: bool,
+) -> FileView {
     if let (SideInput::Local(left), SideInput::Local(right)) = (&left, &right) {
-        return build(left, right, align);
+        return build(left, right, align, opts, html_text);
     }
 
     let left_bytes = left.bytes();
@@ -279,14 +502,20 @@ pub fn build_sides(left: SideInput, right: SideInput, align: Align) -> FileView 
     let right_lines = right_lines.unwrap_or_default();
     let truncated = left_lines.len() > crate::model::ALIGN_LIMIT
         || right_lines.len() > crate::model::ALIGN_LIMIT;
-    FileView::Lines {
-        kind: "归档内文本",
-        diff: diff_from_lines(left_lines, right_lines, truncated, align),
-    }
+    lines_view(
+        "归档内文本",
+        diff_from_lines(left_lines, right_lines, truncated, align, opts),
+    )
 }
 
 /// 组合出要显示的文件视图。所有重活都在 `fc-core`，这里只做分派。
-pub fn build(left: &Path, right: &Path, align: Align) -> FileView {
+pub fn build(
+    left: &Path,
+    right: &Path,
+    align: Align,
+    opts: &fc_core::DiffOptions,
+    html_text: bool,
+) -> FileView {
     let left_ok = left.is_file();
     let right_ok = right.is_file();
 
@@ -317,10 +546,46 @@ pub fn build(left: &Path, right: &Path, align: Align) -> FileView {
         let right_lines = read(right, right_ok);
         let truncated = left_lines.len() > crate::model::ALIGN_LIMIT
             || right_lines.len() > crate::model::ALIGN_LIMIT;
-        return FileView::Lines {
-            kind: "Word 文档",
-            diff: diff_from_lines(left_lines, right_lines, truncated, align),
+        return lines_view(
+            fc_core::formats::label_of(left, "Word 文档"),
+            diff_from_lines(left_lines, right_lines, truncated, align, opts),
+        );
+    }
+
+    // HTML 转文本（O6）：开了这个开关就把页面内容摊平成一行一行再比。
+    // 不涉及 PDF —— 没有能离线用的解析依赖，PDF 仍旧当二进制看（文档里写明了）。
+    let looks_html = |path: &Path, ok: bool| {
+        ok && fc_core::formats::view_of(path) == fc_core::formats::View::Html
+    };
+    if html_text && (looks_html(left, left_ok) || looks_html(right, right_ok)) {
+        let read = |path: &Path, ok: bool| -> Vec<String> {
+            if !ok {
+                return Vec::new();
+            }
+            let as_text = |text: String| -> Vec<String> {
+                fc_core::htmltext::to_text(&text)
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            };
+            match fc_core::TextFile::open(path) {
+                Ok(file) => {
+                    let joined: Vec<String> = (0..file.line_count())
+                        .map(|ix| file.line(ix).to_string())
+                        .collect();
+                    as_text(joined.join("\n"))
+                }
+                Err(err) => vec![format!("读取失败：{err}")],
+            }
         };
+        let left_lines = read(left, left_ok);
+        let right_lines = read(right, right_ok);
+        let truncated = left_lines.len() > crate::model::ALIGN_LIMIT
+            || right_lines.len() > crate::model::ALIGN_LIMIT;
+        return lines_view(
+            "HTML 文本",
+            diff_from_lines(left_lines, right_lines, truncated, align, opts),
+        );
     }
 
     // 表格：单元格 + 合并区域两级差异。
@@ -331,7 +596,6 @@ pub fn build(left: &Path, right: &Path, align: Align) -> FileView {
             Err(err) => FileView::Note(format!("表格读取失败：{err}")),
         };
     }
-
     // 上 GB 的文件：只看开头一段，先按开头判断是不是文本，别整份读进内存。
     let big = |path: &Path, ok: bool| {
         ok && std::fs::metadata(path)
@@ -341,10 +605,7 @@ pub fn build(left: &Path, right: &Path, align: Align) -> FileView {
     if big(left, left_ok) || big(right, right_ok) {
         let text = (!left_ok || head_is_text(left)) && (!right_ok || head_is_text(right));
         if text {
-            return FileView::Lines {
-                kind: "文本（大文件）",
-                diff: diff_head(left, right, align),
-            };
+            return lines_view("文本（大文件）", diff_head(left, right, align, opts));
         }
         return hex_view(HexSource::Files(left.to_path_buf(), right.to_path_buf()));
     }
@@ -352,10 +613,7 @@ pub fn build(left: &Path, right: &Path, align: Align) -> FileView {
     // 两边都是文本（或一侧缺失）：逐行对齐。
     let both_text = (!left_ok || is_text(left)) && (!right_ok || is_text(right));
     if both_text {
-        return FileView::Lines {
-            kind: "文本",
-            diff: build_diff(left, right, align),
-        };
+        return lines_view("文本", build_diff(left, right, align, opts));
     }
 
     // 剩下的是二进制：十六进制并排。
@@ -394,8 +652,14 @@ mod tests {
     fn text_files_take_the_line_view() {
         let left = temp("a.txt", b"one\ntwo\n");
         let right = temp("b.txt", b"one\nTWO\n");
-        match build(&left, &right, Align::Standard) {
-            FileView::Lines { kind, diff } => {
+        match build(
+            &left,
+            &right,
+            Align::Standard,
+            &fc_core::DiffOptions::default(),
+            false,
+        ) {
+            FileView::Lines { kind, diff, .. } => {
                 assert_eq!(kind, "文本");
                 // 改动的行按「删旧 + 增新」对齐，行数不一定等于文件行数。
                 assert!(diff.lines.len() >= 2, "got {}", diff.lines.len());
@@ -405,10 +669,256 @@ mod tests {
     }
 
     #[test]
+    fn table_view_pairs_rows_by_key_and_honours_tolerance() {
+        // 行顺序不同、数值差在容差内：按主键对齐后应当一行不差（O5）。
+        let left = temp(
+            "t1.csv",
+            b"id,name,amount\n1,A,10.00\n2,B,20.00\n3,C,30.00\n",
+        );
+        let right = temp(
+            "t2.csv",
+            b"id,name,amount\n3,C,30.004\n1,A,10.001\n2,B,20.00\n",
+        );
+        let view = table_view(
+            &left,
+            &right,
+            &TableMode {
+                key: 0,
+                tolerance: 0.01,
+                sheet: 0,
+            },
+            Align::Standard,
+            &fc_core::DiffOptions::default(),
+        );
+        match view {
+            FileView::Lines { kind, diff, .. } => {
+                assert_eq!(kind, "表格");
+                assert!(
+                    diff.summary.contains("按主键第 1 列对齐"),
+                    "摘要要说清怎么对的：{}",
+                    diff.summary
+                );
+                assert!(
+                    diff.summary.contains("不同 0"),
+                    "顺序不同 + 容差内不该算差异：{}",
+                    diff.summary
+                );
+                // 对齐后三行左右完全一样，没有任何改动行。
+                assert!(
+                    diff.lines
+                        .iter()
+                        .all(|line| line.kind == crate::model::LineKind::Same),
+                    "{:?}",
+                    diff.lines
+                        .iter()
+                        .map(|line| (line.kind, line.text.clone()))
+                        .collect::<Vec<_>>()
+                );
+            }
+            other => panic!("expected lines, got {}", other.kind_label()),
+        }
+    }
+
+    #[test]
+    fn table_view_keeps_a_real_cell_change_visible() {
+        let left = temp("u1.csv", b"id,v\n1,A\n");
+        let right = temp("u2.csv", b"id,v\n1,B\n");
+        let view = table_view(
+            &left,
+            &right,
+            &TableMode {
+                key: 0,
+                tolerance: 0.0,
+                sheet: 0,
+            },
+            Align::Standard,
+            &fc_core::DiffOptions::default(),
+        );
+        match view {
+            FileView::Lines { diff, .. } => {
+                assert!(
+                    diff.lines
+                        .iter()
+                        .any(|line| line.kind != crate::model::LineKind::Same),
+                    "改了一格必须看得见"
+                );
+            }
+            other => panic!("expected lines, got {}", other.kind_label()),
+        }
+    }
+
+    #[test]
+    fn table_view_reads_the_sheet_you_pick() {
+        // 两张工作表：第 1 张两边一样，第 2 张不同。选第 2 张才该看到差异（表 2/3 切换）。
+        let sheet = |value: u32| {
+            format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>{value}</v></c></row></sheetData></worksheet>"#
+            )
+        };
+        let write = |path: &Path, second: u32| {
+            let file = std::fs::File::create(path).expect("xlsx");
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            let entries: Vec<(&str, String)> = vec![
+                ("[Content_Types].xml", "<Types/>".to_string()),
+                (
+                    "xl/workbook.xml",
+                    r#"<workbook><sheets><sheet name="One" sheetId="1" r:id="rId1"/><sheet name="Two" sheetId="2" r:id="rId2"/></sheets></workbook>"#.to_string(),
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>"#.to_string(),
+                ),
+                ("xl/worksheets/sheet1.xml", sheet(7)),
+                ("xl/worksheets/sheet2.xml", sheet(second)),
+            ];
+            for (name, body) in entries {
+                zip.start_file(name, options).expect("entry");
+                zip.write_all(body.as_bytes()).expect("write entry");
+            }
+            zip.finish().expect("finish");
+        };
+        let left =
+            std::env::temp_dir().join(format!("fcmp-view-sheet-a-{}.xlsx", std::process::id()));
+        let right =
+            std::env::temp_dir().join(format!("fcmp-view-sheet-b-{}.xlsx", std::process::id()));
+        write(&left, 1);
+        write(&right, 2);
+
+        let mode = |sheet: usize| TableMode {
+            key: 0,
+            tolerance: 0.0,
+            sheet,
+        };
+        let first = table_view(
+            &left,
+            &right,
+            &mode(0),
+            Align::Standard,
+            &fc_core::DiffOptions::default(),
+        );
+        let second = table_view(
+            &left,
+            &right,
+            &mode(1),
+            Align::Standard,
+            &fc_core::DiffOptions::default(),
+        );
+        match (first, second) {
+            (FileView::Lines { diff: one, .. }, FileView::Lines { diff: two, .. }) => {
+                assert!(
+                    one.lines
+                        .iter()
+                        .all(|line| line.kind == crate::model::LineKind::Same),
+                    "第 1 张两边一样：{:?}",
+                    one.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+                );
+                assert!(
+                    two.lines
+                        .iter()
+                        .any(|line| line.kind != crate::model::LineKind::Same),
+                    "第 2 张必须看得见差异"
+                );
+                assert!(
+                    two.summary.contains("工作表第 2 张 Two ↔ Two"),
+                    "摘要要说清看的是第几张：{}",
+                    two.summary
+                );
+            }
+            _ => panic!("expected table line views"),
+        }
+    }
+
+    /// 两张工作簿的工作表**顺序不一样**：必须按表名配对（R2-3），而不是按位置硬套，
+    /// 否则左右看到的根本不是同一张表；右表缺同名表时要在摘要里说明。
+    #[test]
+    fn sheets_pair_by_name_not_by_position() {
+        let sheet_xml = |value: u32| {
+            format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>{value}</v></c></row></sheetData></worksheet>"#
+            )
+        };
+        let write = |path: &Path, names: &[(&str, u32)]| {
+            let file = std::fs::File::create(path).expect("xlsx");
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            let mut book = String::from("<workbook><sheets>");
+            let mut rels = String::from("<Relationships>");
+            for (ix, (name, _)) in names.iter().enumerate() {
+                let id = ix + 1;
+                book.push_str(&format!(
+                    r#"<sheet name="{name}" sheetId="{id}" r:id="rId{id}"/>"#
+                ));
+                rels.push_str(&format!(
+                    r#"<Relationship Id="rId{id}" Target="worksheets/sheet{id}.xml"/>"#
+                ));
+            }
+            book.push_str("</sheets></workbook>");
+            rels.push_str("</Relationships>");
+            for (name, body) in [
+                ("[Content_Types].xml", "<Types/>".to_string()),
+                ("xl/workbook.xml", book),
+                ("xl/_rels/workbook.xml.rels", rels),
+            ] {
+                zip.start_file(name, options).expect("entry");
+                zip.write_all(body.as_bytes()).expect("write entry");
+            }
+            for (ix, (_, value)) in names.iter().enumerate() {
+                zip.start_file(format!("xl/worksheets/sheet{}.xml", ix + 1), options)
+                    .expect("entry");
+                zip.write_all(sheet_xml(*value).as_bytes()).expect("write");
+            }
+            zip.finish().expect("finish");
+        };
+        let pid = std::process::id();
+        let left = std::env::temp_dir().join(format!("fcmp-pair-l-{pid}.xlsx"));
+        let right = std::env::temp_dir().join(format!("fcmp-pair-r-{pid}.xlsx"));
+        let renamed = std::env::temp_dir().join(format!("fcmp-pair-x-{pid}.xlsx"));
+        write(&left, &[("One", 7), ("Two", 9)]);
+        // 右表顺序反了，但「One」这一张内容也和左边不同（8 ≠ 7）。
+        write(&right, &[("Two", 9), ("One", 8)]);
+        // 第三本干脆没有「One」：只能退回按位置，并在摘要里说清楚。
+        write(&renamed, &[("Beta", 7), ("Gamma", 9)]);
+        let mode = TableMode {
+            key: 0,
+            tolerance: 0.0,
+            sheet: 0,
+        };
+        let opts = fc_core::DiffOptions::default();
+        let FileView::Lines { diff, .. } = table_view(&left, &right, &mode, Align::Standard, &opts)
+        else {
+            panic!("expected lines");
+        };
+        assert!(diff.summary.contains("One ↔ One"), "{}", diff.summary);
+        assert!(
+            diff.lines
+                .iter()
+                .any(|line| line.kind != crate::model::LineKind::Same),
+            "One 里 7 对 8 必须看得见差异"
+        );
+        let FileView::Lines { diff, .. } =
+            table_view(&left, &renamed, &mode, Align::Standard, &opts)
+        else {
+            panic!("expected lines");
+        };
+        assert!(
+            diff.summary.contains("右表没有「One」"),
+            "缺表要说明白：{}",
+            diff.summary
+        );
+    }
+
+    #[test]
     fn binary_files_take_the_hex_view() {
         let left = temp("a.bin", &[0u8, 1, 2, 3, 0, 255, 0, 7]);
         let right = temp("b.bin", &[0u8, 1, 2, 3, 0, 254, 0, 7]);
-        match build(&left, &right, Align::Standard) {
+        match build(
+            &left,
+            &right,
+            Align::Standard,
+            &fc_core::DiffOptions::default(),
+            false,
+        ) {
             FileView::Hex(hex) => {
                 assert!(!hex.summary.identical);
                 assert!(!hex.rows.is_empty());
@@ -418,11 +928,47 @@ mod tests {
     }
 
     #[test]
+    fn table_grid_keeps_cells_apart_and_marks_the_changed_column() {
+        // R3：网格不补空格，一格就是一格；改过的列在 diff_cols 里。
+        let left = temp("g1.csv", b"id,name,amount\n1,A,10\n");
+        let right = temp("g2.csv", b"id,name,amount\n1,A,12\n");
+        match table_grid(
+            &left,
+            &right,
+            &TableMode {
+                key: 0,
+                tolerance: 0.0,
+                sheet: 0,
+            },
+            &fc_core::DiffOptions::default(),
+        ) {
+            FileView::Grid(data) => {
+                assert_eq!(data.grid.columns, 3);
+                assert_eq!(data.grid.header, vec!["id", "name", "amount"]);
+                // 表头折成一行，不再占一行数据。
+                assert_eq!(data.grid.rows.len(), 1);
+                assert_eq!(data.grid.cell(0, 1, true), "A");
+                assert_eq!(data.grid.cell(0, 2, false), "12");
+                assert_eq!(data.grid.rows[0].diff_cols, vec![2]);
+                assert!(data.grid.rows[0].differs());
+                assert!(data.summary.contains("按主键第 1 列对齐"));
+            }
+            other => panic!("expected grid, got {}", other.kind_label()),
+        }
+    }
+
+    #[test]
     fn a_missing_side_still_shows_something() {
         let left = temp("only.txt", b"hello\n");
         let right = std::env::temp_dir().join("fcmp-view-does-not-exist.txt");
         let _ = std::fs::remove_file(&right);
-        let view = build(&left, &right, Align::Standard);
+        let view = build(
+            &left,
+            &right,
+            Align::Standard,
+            &fc_core::DiffOptions::default(),
+            false,
+        );
         assert_eq!(view.kind_label(), "文本");
         assert!(view.summary().contains("仅左侧"));
     }

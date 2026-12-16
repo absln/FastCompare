@@ -45,7 +45,38 @@ fn whitespace_policies() {
             ..Default::default()
         },
     );
-    assert_eq!(trailing.stats.hunks, 0);
+    assert_eq!(trailing.stats.hunks, 1, "只差尾空白的行算一处次要差异");
+    assert_eq!(trailing.stats.minor, 1);
+    assert_eq!(trailing.stats.added, 0);
+    assert!(trailing.hunks.iter().any(|h| h.tag == Tag::Minor));
+}
+
+#[test]
+fn minor_differences_are_tagged_not_dropped() {
+    let left = ["code", "  indented"];
+    let right = ["code", "indented"];
+    let diff = diff_slices(
+        &left,
+        &right,
+        &DiffOptions {
+            ws: WsPolicy::All,
+            ..Default::default()
+        },
+    );
+    assert_eq!(diff.stats.minor, 1);
+    assert_eq!(diff.stats.added, 0);
+    assert_eq!(diff.stats.removed, 0);
+    assert_eq!(
+        diff.hunks.iter().filter(|h| h.tag == Tag::Minor).count(),
+        1,
+        "次要差异单独成段，界面才能用浅色画"
+    );
+    assert!(
+        diff.hunks
+            .iter()
+            .any(|h| h.tag == Tag::Equal && h.left_len == 1),
+        "原文一样的行仍然要留在相同段里"
+    );
 }
 
 #[test]
@@ -58,19 +89,17 @@ fn ignore_case_option() {
             .hunks,
         1
     );
-    assert_eq!(
-        diff_slices(
-            &left,
-            &right,
-            &DiffOptions {
-                ignore_case: true,
-                ..Default::default()
-            }
-        )
-        .stats
-        .hunks,
-        0
+    let ignored = diff_slices(
+        &left,
+        &right,
+        &DiffOptions {
+            ignore_case: true,
+            ..Default::default()
+        },
     );
+    assert_eq!(ignored.stats.minor, 1, "只差大小写的行是次要差异");
+    assert_eq!(ignored.stats.added, 0);
+    assert_eq!(ignored.stats.removed, 0);
 }
 
 #[test]
@@ -175,11 +204,42 @@ fn trimming_respects_whitespace_options() {
             ..Default::default()
         },
     );
-    assert_eq!(clean.stats.hunks, 0);
+    assert_eq!(clean.stats.minor, 1, "忽略空白后这一行只是次要差异");
+    assert_eq!(clean.stats.added, 0);
     assert_eq!(
         diff_slices(&left, &right, &DiffOptions::default())
             .stats
             .hunks,
         1
     );
+}
+
+#[test]
+fn a_missing_final_newline_is_its_own_difference() {
+    let with = write("with.txt", b"a\nb\nc\n");
+    let without = write("without.txt", b"a\nb\nc");
+    let left = TextFile::open(&with).unwrap();
+    let right = TextFile::open(&without).unwrap();
+
+    // 逐行一样，行数一样 —— 差别只在最后一个字节。
+    let diff = fc_core::diff::diff_files(&left, &right, &DiffOptions::default());
+    assert_eq!(diff.stats.hunks, 0);
+    assert!(left.ends_with_newline() && !right.ends_with_newline());
+
+    let report = fc_core::text_report(&left, &right, &DiffOptions::default());
+    assert!(report.final_newline.differs());
+    assert!(report.final_newline.left);
+    assert!(!report.final_newline.right);
+    assert_eq!(report.final_newline.label(), "末尾换行 左有 · 右无");
+}
+
+#[test]
+fn same_ending_on_both_sides_is_not_flagged() {
+    let a = write("a.txt", b"x\ny\n");
+    let b = write("b.txt", b"x\ny\n");
+    let left = TextFile::open(&a).unwrap();
+    let right = TextFile::open(&b).unwrap();
+    let report = fc_core::text_report(&left, &right, &DiffOptions::default());
+    assert!(!report.final_newline.differs());
+    assert_eq!(report.final_newline.label(), "末尾换行 左有 · 右有");
 }

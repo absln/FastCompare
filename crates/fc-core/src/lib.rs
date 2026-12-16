@@ -18,16 +18,19 @@ pub mod diff;
 pub mod dircmp;
 pub mod dirdiff;
 pub mod error;
+pub mod formats;
 pub mod fsutil;
 pub mod hexdiff;
+pub mod htmltext;
 pub mod image_diff;
 pub mod image_info;
 pub mod inline;
-pub mod merge;
 pub mod office;
 pub mod ops;
 pub mod preview;
 pub mod streamdiff;
+pub mod table;
+pub mod tarsource;
 pub mod textfile;
 
 use std::path::Path;
@@ -46,7 +49,6 @@ pub use error::{Error, Result};
 pub use hexdiff::{DiffRuns, HexCell, HexRow, HexSummary};
 pub use image_info::{is_image, ImageInfo};
 pub use inline::{inline_segments, Segment};
-pub use merge::{merge, merge_files, render, MergeBlock, MergeKind, MergeResult};
 pub use office::{docx_lines, docx_text, xlsx_diff, CellDelta, CellKind, MergeDelta, SheetDiff};
 pub use ops::{copy as copy_entry, delete as delete_entry, move_entry, OpResult};
 pub use preview::{preview, Preview};
@@ -83,6 +85,40 @@ impl FileInfo {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct FinalNewline {
+    pub left: bool,
+    pub right: bool,
+}
+
+impl FinalNewline {
+    pub fn of(left: &TextFile, right: &TextFile) -> Self {
+        Self {
+            left: left.ends_with_newline(),
+            right: right.ends_with_newline(),
+        }
+    }
+
+    /// 流式比较没有 `TextFile`，直接看两个文件的最后一个字节。
+    pub fn of_paths(left: &Path, right: &Path) -> Self {
+        Self {
+            left: textfile::ends_with_newline_on_disk(left),
+            right: textfile::ends_with_newline_on_disk(right),
+        }
+    }
+
+    /// 两侧的行内容全同、只有「末尾有没有换行」不同——这类差异以前被吞成「完全相同」。
+    pub fn differs(&self) -> bool {
+        self.left != self.right
+    }
+
+    /// 「左有 · 右无」这种给人看的说法。
+    pub fn label(&self) -> String {
+        let word = |has: bool| if has { "有" } else { "无" };
+        format!("末尾换行 左{} · 右{}", word(self.left), word(self.right))
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TextReport {
     pub mode: &'static str,
@@ -90,6 +126,7 @@ pub struct TextReport {
     pub right: FileInfo,
     pub stats: Stats,
     pub hunks: Vec<Hunk>,
+    pub final_newline: FinalNewline,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,6 +144,7 @@ pub fn text_report(left: &TextFile, right: &TextFile, opts: &DiffOptions) -> Tex
         right: FileInfo::of(right),
         stats: diff.stats,
         hunks: diff.hunks,
+        final_newline: FinalNewline::of(left, right),
     }
 }
 

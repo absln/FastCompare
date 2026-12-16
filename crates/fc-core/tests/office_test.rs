@@ -225,3 +225,96 @@ fn xlsx_edited_cell_is_reported_as_different() {
     assert_eq!(edited.left.as_deref(), Some("42"));
     assert_eq!(edited.right.as_deref(), Some("43"));
 }
+
+/// xlsx 也能走「按主键配行 + 数值容差」这条表格通道（界面里点「表格对齐」走的就是它）。
+#[test]
+fn xlsx_rows_pair_by_key_with_tolerance() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("k-left.xlsx");
+    let right = temp.path().join("k-right.xlsx");
+    // 第 1 行是表头，第 2、3 行是数据；右侧把行顺序换了，金额差 0.004。
+    // 用原始 sheet XML 写，这样金额能带小数（`xlsx()` 辅助函数只收整数）。
+    let head = r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row>"#;
+    xlsx_sheet(
+        &left,
+        &format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{head}<row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>10</v></c></row><row r="3"><c r="A3"><v>2</v></c><c r="B3"><v>20</v></c></row></sheetData></worksheet>"#
+        ),
+    );
+    xlsx_sheet(
+        &right,
+        &format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{head}<row r="2"><c r="A2"><v>2</v></c><c r="B2"><v>20</v></c></row><row r="3"><c r="A3"><v>1</v></c><c r="B3"><v>10.004</v></c></row></sheetData></worksheet>"#
+        ),
+    );
+
+    let mut sheets = fc_core::office::sheet_tables(&left).unwrap();
+    assert_eq!(sheets[0].0, "Sheet1");
+    let left_table = sheets.remove(0).1;
+    let right_table = fc_core::office::sheet_tables(&right).unwrap().remove(0).1;
+    assert_eq!(left_table.rows.len(), 3, "表头 + 两行数据");
+
+    let exact = fc_core::table::compare(
+        &left_table,
+        &right_table,
+        &fc_core::table::TableOptions {
+            key: Some(0),
+            tolerance: 0.0,
+            has_header: true,
+            ignore_case: false,
+        },
+    );
+    assert_eq!(exact.same, 1, "键 2 那一行完全一样");
+    assert_eq!(exact.different, 1, "10 与 10.004 在容差 0 下算不同");
+    assert_eq!(exact.moved, 1, "右侧把第 2 行排到了第 1 行前面");
+
+    let loose = fc_core::table::compare(
+        &left_table,
+        &right_table,
+        &fc_core::table::TableOptions {
+            key: Some(0),
+            tolerance: 0.01,
+            has_header: true,
+            ignore_case: false,
+        },
+    );
+    assert_eq!(loose.same, 2, "容差 0.01 下两行都算相同");
+    assert_eq!(loose.different, 0);
+    assert_eq!(loose.within_tolerance, 1, "只有金额那一格是靠容差过的");
+}
+
+/// 多工作表：名单按工作簿顺序给，`sheet_tables` 一张不漏（界面据此做「表 2/3」切换）。
+#[test]
+fn every_sheet_is_listed_and_readable() {
+    let temp = tempfile::tempdir().unwrap();
+    let book = temp.path().join("two-sheets.xlsx");
+    let plain = |value: u32| {
+        format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>{value}</v></c></row></sheetData></worksheet>"#
+        )
+    };
+    write_zip(
+        &book,
+        &[
+            ("[Content_Types].xml", "<Types/>"),
+            (
+                "xl/workbook.xml",
+                r#"<workbook><sheets><sheet name="Orders" sheetId="1" r:id="rId1"/><sheet name="汇总" sheetId="2" r:id="rId2"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", &plain(1)),
+            ("xl/worksheets/sheet2.xml", &plain(2)),
+        ],
+    );
+
+    let names = fc_core::office::sheet_names(&book).unwrap();
+    assert_eq!(names, vec!["Orders", "汇总"], "按工作簿顺序，含中文表名");
+
+    let sheets = fc_core::office::sheet_tables(&book).unwrap();
+    assert_eq!(sheets.len(), 2);
+    assert_eq!(sheets[1].0, "汇总");
+    assert_eq!(sheets[1].1.rows[0][0], "2", "第二张表读的是自己的单元格");
+}

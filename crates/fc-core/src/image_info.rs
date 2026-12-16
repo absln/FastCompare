@@ -50,15 +50,7 @@ pub struct ImageInfo {
 
 /// Extensions we are willing to open in the picture view.
 pub fn is_image(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "tif" | "tiff"
-    )
+    crate::formats::view_of(path) == crate::formats::View::Image
 }
 
 pub fn info(path: &Path) -> std::io::Result<ImageInfo> {

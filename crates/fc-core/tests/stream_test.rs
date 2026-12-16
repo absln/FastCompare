@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 
 use fc_core::diff::{diff_files, DiffOptions, WsPolicy};
-use fc_core::streamdiff::{diff_scans, probe, LineReader, Pair, Scan};
+use fc_core::streamdiff::{diff_scans, probe, LineReader, Pair, Probe, Scan};
 use fc_core::TextFile;
 
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
@@ -48,22 +48,28 @@ fn assert_same(left: &Path, right: &Path, opts: &DiffOptions) {
     }
 }
 
-fn corpus(name: &str) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../corpus")
-        .join(name)
-}
-
 #[test]
-fn matches_the_mapped_path_on_the_corpus() {
+fn matches_the_mapped_path_with_inline_and_line_changes() {
+    // Self-contained fixtures: a few modified lines, an inserted line, and
+    // multibyte text — the shapes that exercise both comparison pipelines.
+    let dir = tempfile::tempdir().unwrap();
+    let left = write(
+        dir.path(),
+        "left.txt",
+        b"alpha\nbeta\n// \xe4\xb8\xad\xe6\x96\x87\ngamma\ndelta\n",
+    );
+    let right = write(
+        dir.path(),
+        "right.txt",
+        b"alpha\nBETA\n// \xe4\xb8\xad\xe6\x96\x87\ngamma\ninserted\ndelta\n",
+    );
     let plain = DiffOptions::default();
-    assert_same(&corpus("simple_a.txt"), &corpus("simple_b.txt"), &plain);
-    assert_same(&corpus("demo_a.txt"), &corpus("demo_b.txt"), &plain);
-    assert_same(&corpus("simple_a.txt"), &corpus("simple_a.txt"), &plain);
+    assert_same(&left, &right, &plain);
+    assert_same(&left, &left, &plain);
 }
 
 #[test]
-fn matches_the_mapped_path_with_whitespace_options() {
+fn whitespace_options_go_through_the_mapped_path() {
     let dir = tempfile::tempdir().unwrap();
     let left = write(
         dir.path(),
@@ -72,13 +78,29 @@ fn matches_the_mapped_path_with_whitespace_options() {
     );
     let right = write(dir.path(), "right.txt", b"alpha\nbeta\t\n gamma\n\ndelta\n");
 
-    for ws in [WsPolicy::None, WsPolicy::Trailing, WsPolicy::All] {
+    // 流式扫描只留归一化后的哈希，认不出「只差空白」的次要差异，因此开归一化
+    // 选项时主动退回映射路径：两条路必须给出同一份段。
+    for ws in [WsPolicy::Trailing, WsPolicy::All] {
         let opts = DiffOptions {
             ws,
             ..DiffOptions::default()
         };
-        assert_same(&left, &right, &opts);
+        assert!(
+            matches!(probe(&left, &opts).unwrap(), Probe::Fallback),
+            "{ws:?} 应当退回映射路径"
+        );
     }
+    let all = DiffOptions {
+        ws: WsPolicy::All,
+        ..DiffOptions::default()
+    };
+    let mapped = diff_files(&mapped(&left), &mapped(&right), &all);
+    assert_eq!(mapped.stats.added, 0, "忽略全部空白后不该算新增");
+    assert_eq!(mapped.stats.removed, 0, "忽略全部空白后不该算删除");
+    assert!(mapped.stats.minor > 0, "只差空白的行要记成次要差异");
+
+    let plain = DiffOptions::default();
+    assert_same(&left, &right, &plain);
 }
 
 #[test]

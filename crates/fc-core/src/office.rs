@@ -46,16 +46,17 @@ fn read_entry_opt(archive: &mut ZipArchive<BufReader<File>>, name: &str) -> Opti
     Some(text)
 }
 
-/// True when the extension says this is a Word document we can read.
+/// True when the format table says this is a Word document we can read.
 pub fn is_docx(path: &Path) -> bool {
-    ext_eq(path, "docx")
+    crate::formats::view_of(path) == crate::formats::View::Word
 }
 
-/// True when the extension says this is a workbook we can read.
+/// True when the format table says this is a workbook we can read.
 pub fn is_xlsx(path: &Path) -> bool {
-    ext_eq(path, "xlsx")
+    crate::formats::view_of(path) == crate::formats::View::Sheet
 }
 
+#[allow(dead_code)]
 fn ext_eq(path: &Path, want: &str) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -377,6 +378,29 @@ fn sheets(path: &Path) -> std::io::Result<Vec<Sheet>> {
         });
     }
     Ok(out)
+}
+
+/// 工作簿里的工作表名，按工作簿顺序。只读 `workbook.xml` 与 rels，不碰单元格——
+/// 界面在多工作表时用它画「表 2/3」这类切换条，代价只有一次 zip 目录扫描。
+pub fn sheet_names(path: &Path) -> std::io::Result<Vec<String>> {
+    let mut archive = open_zip(path)?;
+    Ok(sheet_plan(&mut archive)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// 工作簿里每个工作表摊成网格（O5 用）：`(工作表名, 表格)`。
+/// 表格按地址铺成行列，空行空列在末尾去掉；第一行当表头。
+pub fn sheet_tables(path: &Path) -> std::io::Result<Vec<(String, crate::table::Table)>> {
+    let sheets = sheets(path)?;
+    Ok(sheets
+        .into_iter()
+        .map(|sheet| {
+            let table = crate::table::from_cells(&sheet.cells, true);
+            (sheet.name, table)
+        })
+        .collect())
 }
 
 fn shared_strings(archive: &mut ZipArchive<BufReader<File>>) -> Vec<String> {

@@ -156,6 +156,31 @@ fn same_size_but_different_bytes_is_only_caught_with_content_check() {
 }
 
 #[test]
+fn manual_verdict_clears_a_timestamp_only_difference() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let left = temp.path().join("l");
+    let right = temp.path().join("r");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    // 同大小、内容不同：二进制档会把它判成差异。
+    fs::write(left.join("copy.bin"), b"abcd").unwrap();
+    fs::write(right.join("copy.bin"), b"abce").unwrap();
+
+    let mut s = open(&left, &right, DirOptions::plain());
+    let page = root(&mut s);
+    assert_eq!(by_name(&page, "copy.bin").status, Status::Different);
+    assert_eq!(s.content_of("copy.bin"), Some(false));
+
+    // 手工复核给出相反结论（比如外面已经确认过这两份等价）→ 这一行立刻变同，统计同步。
+    s.set_content("copy.bin", true);
+    let page = root(&mut s);
+    assert_eq!(by_name(&page, "copy.bin").status, Status::Same);
+    assert_eq!(s.content_of("copy.bin"), Some(true));
+    assert_eq!(s.stats().different, 0);
+    assert_eq!(s.stats().same, 1);
+}
+
+#[test]
 fn deep_check_reads_each_file_once_and_caches_the_verdict() {
     let temp = tempfile::TempDir::new().unwrap();
     let left = temp.path().join("l");

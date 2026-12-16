@@ -173,6 +173,21 @@ pub fn recycle(base: &Path, rel: &str) -> std::io::Result<OpResult> {
 
 /// Copy one entry (and its subtree) onto the other side, overwriting it.
 pub fn copy(from: &Path, to: &Path, rel: &str) -> std::io::Result<OpResult> {
+    copy_until(from, to, rel, &|| false)
+}
+
+/// Same as [`copy`], but `stop` is asked between chunks: once it answers
+/// `true` the copy gives up, deletes the half-written file and reports
+/// [`std::io::ErrorKind::Interrupted`] – no truncated file is left behind.
+///
+/// A 2 GB file copied in one `fs::copy` call is uninterruptible, which is why
+/// the GUI's "cancel" looked dead until this existed.
+pub fn copy_until(
+    from: &Path,
+    to: &Path,
+    rel: &str,
+    stop: &dyn Fn() -> bool,
+) -> std::io::Result<OpResult> {
     safe_rel(rel)?;
     require_dir(from, "源")?;
     require_dir(to, "目标")?;
@@ -182,9 +197,9 @@ pub fn copy(from: &Path, to: &Path, rel: &str) -> std::io::Result<OpResult> {
     let target = to.join(rel);
     let mut result = OpResult::default();
     if fs::symlink_metadata(&source)?.is_dir() {
-        copy_tree(&source, &target, &mut result)?;
+        copy_tree(&source, &target, &mut result, stop)?;
     } else {
-        copy_file(&source, &target, &mut result)?;
+        copy_file(&source, &target, &mut result, stop)?;
     }
     Ok(result)
 }
@@ -205,35 +220,63 @@ pub(crate) fn copy_tree(
     source: &Path,
     target: &Path,
     result: &mut OpResult,
+    stop: &dyn Fn() -> bool,
 ) -> std::io::Result<()> {
     if !target.exists() {
         fs::create_dir_all(target)?;
         result.created_dirs += 1;
     }
     for entry in fs::read_dir(source)? {
+        if stop() {
+            return Err(canceled());
+        }
         let entry = entry?;
         let name = entry.file_name();
         let child_target = target.join(&name);
         if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &child_target, result)?;
+            copy_tree(&entry.path(), &child_target, result, stop)?;
         } else {
-            copy_file(&entry.path(), &child_target, result)?;
+            copy_file(&entry.path(), &child_target, result, stop)?;
         }
     }
     Ok(())
+}
+
+fn canceled() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "已取消")
 }
 
 pub(crate) fn copy_file(
     source: &Path,
     target: &Path,
     result: &mut OpResult,
+    stop: &dyn Fn() -> bool,
 ) -> std::io::Result<()> {
     if let Some(parent) = target.parent() {
         if !parent.exists() {
             fs::create_dir_all(parent)?;
         }
     }
-    let bytes = fs::copy(source, target)?;
+    // 1 MB 一块：既不至于把大文件复制变成大量小 syscall，也能让「取消」
+    // 在两三毫秒内被听见。
+    let mut input = fs::File::open(source)?;
+    let mut output = fs::File::create(target)?;
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut bytes = 0u64;
+    loop {
+        if stop() {
+            drop(output);
+            let _ = fs::remove_file(target);
+            return Err(canceled());
+        }
+        let read = std::io::Read::read(&mut input, &mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        std::io::Write::write_all(&mut output, &buffer[..read])?;
+        bytes += read as u64;
+    }
+    drop(output);
     result.copied_files += 1;
     result.bytes += bytes;
 

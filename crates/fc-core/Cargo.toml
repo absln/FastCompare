@@ -21,6 +21,9 @@ zip = { version = "2", default-features = false, features = ["deflate", "deflate
 sevenz-rust = "0.6.1"
 rar-reader = "0.1.0"
 rar-rs = "0.19.2"
+# tar / tar.gz：tar 头部由 tarsource.rs 自己读写（`tar` crate 的可选 xattr 依赖
+# 会经 core-foundation 与 gpui 的固定版本打架），这里只需要 gzip 的纯 Rust 后端。
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tempfile = "3"
 filetime = "0.2"
 trash = "5"
@@ -32,3 +35,4 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 [dev-dependencies]
 tempfile = "3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

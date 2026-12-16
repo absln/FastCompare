@@ -29,18 +29,28 @@ pub enum WsPolicy {
 #[serde(rename_all = "snake_case")]
 pub enum Tag {
     Equal,
+    /// 归一化（忽略空白 / 大小写）之后相同、原文不同的行：次要差异。
+    /// 只有开了归一化选项才会出现，`Equal` 段因此被拆开。
+    Minor,
     Insert,
     Delete,
     Replace,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct Hunk {
     pub tag: Tag,
     pub left_start: usize,
     pub left_len: usize,
     pub right_start: usize,
     pub right_len: usize,
+}
+
+impl Tag {
+    /// 真正的内容改动：增 / 删 / 改。`Equal` 与 `Minor` 都不是。
+    pub fn is_change(self) -> bool {
+        !matches!(self, Tag::Equal | Tag::Minor)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -53,6 +63,8 @@ pub struct Stats {
     pub changed: usize,
     /// Non-equal hunks.
     pub hunks: usize,
+    /// 「次要差异」行数：忽略空白/大小写之后相同、原文不同的行。
+    pub minor: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -133,9 +145,16 @@ pub fn diff_slices(left: &[&str], right: &[&str], opts: &DiffOptions) -> DiffRes
                 right_len: right.len(),
             });
         }
+        let mut stats = Stats::default();
+        if !opts.plain() {
+            let (split, minor_lines, minor_hunks) = split_minor(hunks, left, right);
+            hunks = split;
+            stats.minor = minor_lines;
+            stats.hunks = minor_hunks;
+        }
         return DiffResult {
             hunks,
-            stats: Stats::default(),
+            stats,
             left_lines: left.len(),
             right_lines: right.len(),
         };
@@ -172,12 +191,84 @@ pub fn diff_slices(left: &[&str], right: &[&str], opts: &DiffOptions) -> DiffRes
         });
     }
 
+    let mut stats = inner.stats;
+    if !opts.plain() {
+        // 归一化把「只差空白/大小写」的行也算成相同了。逐行回看原文，把它们
+        // 标成次要差异，界面与报告才能分开着色；统计里 hunk 数照旧计入。
+        let (split, minor_lines, minor_hunks) = split_minor(hunks, left, right);
+        hunks = split;
+        stats.minor = minor_lines;
+        stats.hunks += minor_hunks;
+    }
+
     DiffResult {
         hunks,
-        stats: inner.stats,
+        stats,
         left_lines: left.len(),
         right_lines: right.len(),
     }
+}
+
+/// 把 `Equal` 段里原文其实不同的行切成 `Minor` 段。左右长度不等时只配对到
+/// 较短的一侧，多出来的行保持 `Equal`。
+fn split_minor(hunks: Vec<Hunk>, left: &[&str], right: &[&str]) -> (Vec<Hunk>, usize, usize) {
+    let mut out = Vec::with_capacity(hunks.len());
+    let mut minor_lines = 0usize;
+    let mut minor_hunks = 0usize;
+
+    for hunk in hunks {
+        if hunk.tag != Tag::Equal {
+            out.push(hunk);
+            continue;
+        }
+        let paired = hunk.left_len.min(hunk.right_len);
+        let mut emitted = 0usize;
+        let mut run: Option<usize> = None;
+        for offset in 0..=paired {
+            let differs = offset < paired
+                && left[hunk.left_start + offset] != right[hunk.right_start + offset];
+            match (differs, run) {
+                (true, None) => run = Some(offset),
+                (false, Some(start)) => {
+                    push_equal_tail(&mut out, &hunk, emitted, start);
+                    out.push(Hunk {
+                        tag: Tag::Minor,
+                        left_start: hunk.left_start + start,
+                        left_len: offset - start,
+                        right_start: hunk.right_start + start,
+                        right_len: offset - start,
+                    });
+                    minor_lines += offset - start;
+                    minor_hunks += 1;
+                    emitted = offset;
+                    run = None;
+                }
+                _ => {}
+            }
+        }
+        push_equal_tail(&mut out, &hunk, emitted, hunk.left_len.max(hunk.right_len));
+    }
+
+    (out, minor_lines, minor_hunks)
+}
+
+/// 把 `hunk` 里 `[from, to)` 这一段作为 `Equal` 追加上去（两侧各自截到自身长度）。
+fn push_equal_tail(out: &mut Vec<Hunk>, hunk: &Hunk, from: usize, to: usize) {
+    if to <= from {
+        return;
+    }
+    let left_len = hunk.left_len.saturating_sub(from).min(to - from);
+    let right_len = hunk.right_len.saturating_sub(from).min(to - from);
+    if left_len == 0 && right_len == 0 {
+        return;
+    }
+    out.push(Hunk {
+        tag: Tag::Equal,
+        left_start: hunk.left_start + from,
+        left_len,
+        right_start: hunk.right_start + from,
+        right_len,
+    });
 }
 
 fn same_line(left: &str, right: &str, opts: &DiffOptions) -> bool {
@@ -348,6 +439,12 @@ impl<'a> Keys<'a> {
         };
         (s, e.saturating_sub(s))
     }
+}
+
+/// 归一化后的一行：忽略空白 / 大小写之后的内容。界面用它配对行，
+/// 原文不同而归一化相同的两行就是「次要差异」。
+pub fn normalized_line<'a>(line: &'a str, opts: &DiffOptions) -> Cow<'a, str> {
+    normalize(line, opts)
 }
 
 fn normalize<'a>(line: &'a str, opts: &DiffOptions) -> Cow<'a, str> {

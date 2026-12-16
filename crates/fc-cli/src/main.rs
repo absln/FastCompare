@@ -5,7 +5,7 @@ use clap::{Parser, ValueEnum};
 use fc_core::diff::{diff_files, DiffOptions, DiffResult, Tag, WsPolicy};
 use fc_core::hexdiff::{self, HexCell};
 use fc_core::streamdiff::{self, LineReader, Pair, Scan};
-use fc_core::{binary, DirStatus, Error, FileInfo, Mode, TextFile, TextReport};
+use fc_core::{binary, DirStatus, Error, FileInfo, FinalNewline, Mode, TextFile, TextReport};
 #[derive(Parser, Debug)]
 #[command(
     name = "fcmp",
@@ -42,6 +42,10 @@ struct Cli {
     #[arg(long)]
     json: bool,
 
+    /// Report format: text (default), json, html, csv
+    #[arg(long, value_enum, default_value = "text")]
+    report: ReportArg,
+
     /// Only print the summary line
     #[arg(long)]
     stats_only: bool,
@@ -59,17 +63,21 @@ struct Cli {
     #[arg(long)]
     dir: bool,
 
-    /// Three-way merge: LEFT and RIGHT share BASE as their common ancestor
+    /// Compare as tables (CSV / TSV / xlsx): rows pair by key column, not by position
     #[arg(long)]
-    merge: bool,
+    table: bool,
 
-    /// Common ancestor for --merge
-    #[arg(long, value_name = "BASE")]
-    base: Option<PathBuf>,
+    /// Key column for `--table`: 1-based column number (matches the spreadsheet's column letters)
+    #[arg(long, default_value_t = 1)]
+    key: usize,
 
-    /// With --merge: write the merged text here instead of stdout
-    #[arg(long, short = 'o', value_name = "FILE")]
-    output: Option<PathBuf>,
+    /// Numeric tolerance for `--table`: values within this are treated as equal
+    #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
+    tolerance: f64,
+
+    /// The first table row is not a header (no column mapping by name)
+    #[arg(long)]
+    no_header: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -77,6 +85,25 @@ enum ModeArg {
     Auto,
     Text,
     Bin,
+}
+
+/// 输出格式。`--json` 是历史开关，优先级高于 `--report`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ReportArg {
+    Text,
+    Json,
+    Html,
+    Csv,
+}
+
+impl Cli {
+    fn format(&self) -> ReportArg {
+        if self.json {
+            ReportArg::Json
+        } else {
+            self.report
+        }
+    }
 }
 
 impl From<ModeArg> for Mode {
@@ -118,11 +145,11 @@ fn main() -> ExitCode {
 
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    if cli.merge {
-        return merge_report(&cli);
-    }
     if cli.dir {
         return dir_report(&cli);
+    }
+    if cli.table {
+        return table_report(&cli);
     }
     let opts = DiffOptions {
         ws: cli.whitespace.into(),
@@ -167,34 +194,52 @@ fn text_report(
     opts: &DiffOptions,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let diff = diff_files(left, right, opts);
+    let ending = FinalNewline::of(left, right);
+    let format = cli.format();
 
-    if cli.json {
-        let report = TextReport {
-            mode: "text",
-            left: FileInfo::of(left),
-            right: FileInfo::of(right),
-            stats: diff.stats,
-            hunks: diff.hunks.clone(),
-        };
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else if !cli.stats_only {
-        let mut left_lines = Mapped(left);
-        let mut right_lines = Mapped(right);
-        print_unified(
-            &mut left_lines,
-            &mut right_lines,
-            &left.path.display().to_string(),
-            &right.path.display().to_string(),
-            &diff,
-            cli.context,
-        )?;
+    match format {
+        ReportArg::Json => {
+            let report = TextReport {
+                mode: "text",
+                left: FileInfo::of(left),
+                right: FileInfo::of(right),
+                stats: diff.stats,
+                hunks: diff.hunks.clone(),
+                final_newline: ending,
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        ReportArg::Text => {
+            if !cli.stats_only {
+                let mut left_lines = Mapped(left);
+                let mut right_lines = Mapped(right);
+                print_unified(
+                    &mut left_lines,
+                    &mut right_lines,
+                    &left.path.display().to_string(),
+                    &right.path.display().to_string(),
+                    &diff,
+                    cli.context,
+                )?;
+            }
+            print_summary(&diff, ending);
+        }
+        ReportArg::Html | ReportArg::Csv => {
+            let mut left_lines = Mapped(left);
+            let mut right_lines = Mapped(right);
+            emit_table(
+                format,
+                &mut left_lines,
+                &mut right_lines,
+                &left.path.display().to_string(),
+                &right.path.display().to_string(),
+                &diff,
+                cli.context,
+            )?;
+        }
     }
 
-    if !cli.json {
-        print_summary(&diff);
-    }
-
-    Ok(exit_code(diff.stats.hunks))
+    Ok(exit_code(diff.stats.hunks, ending.differs()))
 }
 
 /// Same report, but the lines are pulled back out of the files on demand
@@ -205,34 +250,52 @@ fn text_report_streamed(
     right: &Scan,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let diff = streamdiff::diff_scans(left, right);
+    let ending = FinalNewline::of_paths(&left.path, &right.path);
+    let format = cli.format();
 
-    if cli.json {
-        let report = TextReport {
-            mode: "text",
-            left: left.info(),
-            right: right.info(),
-            stats: diff.stats,
-            hunks: diff.hunks.clone(),
-        };
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else if !cli.stats_only {
-        let mut left_lines = Streamed(LineReader::new(left)?);
-        let mut right_lines = Streamed(LineReader::new(right)?);
-        print_unified(
-            &mut left_lines,
-            &mut right_lines,
-            &left.path.display().to_string(),
-            &right.path.display().to_string(),
-            &diff,
-            cli.context,
-        )?;
+    match format {
+        ReportArg::Json => {
+            let report = TextReport {
+                mode: "text",
+                left: left.info(),
+                right: right.info(),
+                stats: diff.stats,
+                hunks: diff.hunks.clone(),
+                final_newline: ending,
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        ReportArg::Text => {
+            if !cli.stats_only {
+                let mut left_lines = Streamed(LineReader::new(left)?);
+                let mut right_lines = Streamed(LineReader::new(right)?);
+                print_unified(
+                    &mut left_lines,
+                    &mut right_lines,
+                    &left.path.display().to_string(),
+                    &right.path.display().to_string(),
+                    &diff,
+                    cli.context,
+                )?;
+            }
+            print_summary(&diff, ending);
+        }
+        ReportArg::Html | ReportArg::Csv => {
+            let mut left_lines = Streamed(LineReader::new(left)?);
+            let mut right_lines = Streamed(LineReader::new(right)?);
+            emit_table(
+                format,
+                &mut left_lines,
+                &mut right_lines,
+                &left.path.display().to_string(),
+                &right.path.display().to_string(),
+                &diff,
+                cli.context,
+            )?;
+        }
     }
 
-    if !cli.json {
-        print_summary(&diff);
-    }
-
-    Ok(exit_code(diff.stats.hunks))
+    Ok(exit_code(diff.stats.hunks, ending.differs()))
 }
 
 /// Where a printed line comes from: a mapped file or a checkpointed re-read.
@@ -280,8 +343,8 @@ fn print_unified(
     for (index, hunk) in diff.hunks.iter().enumerate() {
         match hunk.tag {
             Tag::Equal => {
-                let prev_change = index > 0 && diff.hunks[index - 1].tag != Tag::Equal;
-                let next_change = index + 1 < count && diff.hunks[index + 1].tag != Tag::Equal;
+                let prev_change = index > 0 && diff.hunks[index - 1].tag.is_change();
+                let next_change = index + 1 < count && diff.hunks[index + 1].tag.is_change();
                 let len = hunk.left_len;
 
                 if prev_change && next_change && len > context * 2 {
@@ -292,6 +355,13 @@ fn print_unified(
                     print_context(left, hunk.left_start, context)?;
                 } else if next_change {
                     print_context(left, hunk.left_start + len.saturating_sub(context), context)?;
+                }
+            }
+            Tag::Minor => {
+                // 次要差异：忽略空白/大小写之后其实相同，用 `~` 标出来，不假装成
+                // 逐行增删。
+                for offset in 0..hunk.left_len {
+                    println!("~{}", left.line(hunk.left_start + offset)?);
                 }
             }
             _ => {
@@ -323,61 +393,373 @@ fn print_context(file: &mut dyn Lines, start: usize, count: usize) -> fc_core::R
     Ok(())
 }
 
-fn print_summary(diff: &DiffResult) {
+fn print_summary(diff: &DiffResult, ending: FinalNewline) {
+    // 「只差末尾换行」以前会被读成「完全相同」——字节数不同、目录视图也判它不同，
+    // 只有文件视图这么说，所以这里必须单独说清楚。
+    let tail = if ending.differs() {
+        Some(format!(
+            "末尾换行：左 {} / 右 {}",
+            yes_no(ending.left),
+            yes_no(ending.right)
+        ))
+    } else {
+        None
+    };
     if diff.stats.hunks == 0 {
-        println!("\nfiles are identical");
+        match tail {
+            Some(tail) => println!("\nfiles differ only in the final newline ({tail})"),
+            None => println!("\nfiles are identical"),
+        }
     } else {
         println!(
             "\n{} insertion(s)(+), {} deletion(s)(-), {} changed block(s)",
             diff.stats.added, diff.stats.removed, diff.stats.changed
         );
+        if let Some(tail) = tail {
+            println!("also: {tail}");
+        }
     }
+}
+
+fn yes_no(has: bool) -> &'static str {
+    if has {
+        "有"
+    } else {
+        "无"
+    }
+}
+
+// ---- HTML / CSV 输出 -------------------------------------------------------
+//
+// 纯渲染层：hunk 数据与终端摘要同源（同一份 `DiffResult`），不碰差分引擎。
+
+#[allow(clippy::too_many_arguments)]
+fn emit_table(
+    format: ReportArg,
+    left: &mut dyn Lines,
+    right: &mut dyn Lines,
+    left_label: &str,
+    right_label: &str,
+    diff: &DiffResult,
+    context: usize,
+) -> fc_core::Result<()> {
+    if format == ReportArg::Csv {
+        let mut out = String::from("side,line,text\n");
+        for hunk in &diff.hunks {
+            if hunk.tag == Tag::Equal {
+                continue;
+            }
+            for offset in 0..hunk.left_len {
+                let text = left.line(hunk.left_start + offset)?;
+                csv_row(&mut out, "left", hunk.left_start + offset + 1, &text);
+            }
+            for offset in 0..hunk.right_len {
+                let text = right.line(hunk.right_start + offset)?;
+                csv_row(&mut out, "right", hunk.right_start + offset + 1, &text);
+            }
+        }
+        print!("{out}");
+        return Ok(());
+    }
+
+    let mut out = html_head(left_label, right_label);
+    render_html_diff(&mut out, left, right, diff, context)?;
+    out.push_str("</table>\n</body>\n</html>\n");
+    print!("{out}");
+    Ok(())
+}
+
+/// 把一份文件差异画成四列表（不带 `<table>` 头尾），单文件报告和目录报告里的
+/// 「跳到这个文件的差异」共用这一段。
+fn render_html_diff(
+    out: &mut String,
+    left: &mut dyn Lines,
+    right: &mut dyn Lines,
+    diff: &DiffResult,
+    context: usize,
+) -> fc_core::Result<()> {
+    let count = diff.hunks.len();
+    for (index, hunk) in diff.hunks.iter().enumerate() {
+        match hunk.tag {
+            Tag::Equal => {
+                let prev_change = index > 0 && diff.hunks[index - 1].tag.is_change();
+                let next_change = index + 1 < count && diff.hunks[index + 1].tag.is_change();
+                let len = hunk.left_len;
+                if prev_change && next_change && len > context * 2 {
+                    html_context(out, left, hunk.left_start, context)?;
+                    html_gap(out, len - context * 2);
+                    html_context(out, left, hunk.left_start + len - context, context)?;
+                } else if prev_change {
+                    html_context(out, left, hunk.left_start, context)?;
+                } else if next_change {
+                    html_context(
+                        out,
+                        left,
+                        hunk.left_start + len.saturating_sub(context),
+                        context,
+                    )?;
+                }
+            }
+            Tag::Minor => {
+                for offset in 0..hunk.left_len {
+                    let text = left.line(hunk.left_start + offset)?;
+                    let other = right.line(hunk.right_start + offset)?;
+                    html_row(
+                        out,
+                        "minor",
+                        Some(hunk.left_start + offset + 1),
+                        Some(&text),
+                        Some(hunk.right_start + offset + 1),
+                        Some(&other),
+                    );
+                }
+            }
+            _ => {
+                html_hunk(
+                    out,
+                    hunk.left_start,
+                    hunk.left_len,
+                    hunk.right_start,
+                    hunk.right_len,
+                );
+                for offset in 0..hunk.left_len.max(hunk.right_len) {
+                    let lno = (offset < hunk.left_len).then_some(hunk.left_start + offset + 1);
+                    let rno = (offset < hunk.right_len).then_some(hunk.right_start + offset + 1);
+                    let ltext = match lno {
+                        Some(_) => Some(left.line(hunk.left_start + offset)?),
+                        None => None,
+                    };
+                    let rtext = match rno {
+                        Some(_) => Some(right.line(hunk.right_start + offset)?),
+                        None => None,
+                    };
+                    html_row(out, "diff", lno, ltext.as_deref(), rno, rtext.as_deref());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn html_context(
+    out: &mut String,
+    left: &mut dyn Lines,
+    start: usize,
+    count: usize,
+) -> fc_core::Result<()> {
+    let end = (start + count).min(left.count());
+    for index in start..end {
+        let text = left.line(index)?;
+        html_row(
+            out,
+            "same",
+            Some(index + 1),
+            Some(&text),
+            Some(index + 1),
+            Some(&text),
+        );
+    }
+    Ok(())
+}
+
+fn html_row(
+    out: &mut String,
+    class: &str,
+    lno: Option<usize>,
+    ltext: Option<&str>,
+    rno: Option<usize>,
+    rtext: Option<&str>,
+) {
+    out.push_str("<tr class=\"");
+    out.push_str(class);
+    out.push_str("\"><td class=\"no\">");
+    if let Some(n) = lno {
+        out.push_str(&n.to_string());
+    }
+    out.push_str("</td><td class=\"code\">");
+    if let Some(text) = ltext {
+        out.push_str(&html_escape(text.trim_end_matches(['\r', '\n'])));
+    }
+    out.push_str("</td><td class=\"no\">");
+    if let Some(n) = rno {
+        out.push_str(&n.to_string());
+    }
+    out.push_str("</td><td class=\"code\">");
+    if let Some(text) = rtext {
+        out.push_str(&html_escape(text.trim_end_matches(['\r', '\n'])));
+    }
+    out.push_str("</td></tr>\n");
+}
+
+fn html_hunk(out: &mut String, lstart: usize, llen: usize, rstart: usize, rlen: usize) {
+    out.push_str(&format!(
+        "<tr class=\"hunk\"><td colspan=\"4\">@@ -{},{} +{},{} @@</td></tr>\n",
+        lstart + 1,
+        llen,
+        rstart + 1,
+        rlen
+    ));
+}
+
+fn html_gap(out: &mut String, lines: usize) {
+    out.push_str(&format!(
+        "<tr class=\"gap\"><td colspan=\"4\">… {lines} 行相同 …</td></tr>\n"
+    ));
+}
+
+fn html_head(left: &str, right: &str) -> String {
+    format!(
+        concat!(
+            "<!doctype html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n",
+            "<title>fcmp 比较报告</title>\n<style>\n",
+            "body{{background:#14161a;color:#e6e8eb;font:13px/1.5 'Cascadia Mono',Consolas,monospace;margin:24px}}\n",
+            "h1{{font-size:16px;font-weight:600;margin:0 0 12px}}\n",
+            ".labels{{color:#8b93a1;margin:0 0 16px}}\n",
+            ".labels span+span:before{{content:'  ⇄  ';color:#3d7eff}}\n",
+            "table{{border-collapse:collapse;width:100%;table-layout:fixed}}\n",
+            "td{{padding:1px 8px;vertical-align:top;white-space:pre-wrap;word-break:break-all}}\n",
+            "td.no{{width:64px;text-align:right;color:#5d6674;user-select:none}}\n",
+            "tr.diff td.code{{background:#2a1f16}}\n",
+            "tr.minor td.code{{background:#1b2330;color:#8296b4}}\n",
+            "tr.same td.code{{color:#8b93a1}}\n",
+            "tr.hunk td{{background:#22262e;color:#3d7eff;padding:2px 8px;font-weight:600}}\n",
+            "tr.gap td{{color:#5d6674;background:#191c22;padding:2px 8px}}\n",
+            "tr.more td{{color:#5d6674;padding:2px 8px}}\n",
+            "a{{color:#7ea6ff;text-decoration:none}}\n",
+            "a:hover{{text-decoration:underline}}\n",
+            "h2{{font-size:13px;font-weight:600;margin:20px 0 6px;padding-top:8px;border-top:1px solid #2a2e36}}\n",
+            "h2:target{{color:#7ea6ff}}\n",
+            "</style>\n</head>\n<body>\n<h1>fcmp 比较报告</h1>\n",
+            "<p class=\"labels\"><span>{}</span><span>{}</span></p>\n<table>\n"
+        ),
+        html_escape(left),
+        html_escape(right),
+    )
+}
+
+fn csv_row(out: &mut String, side: &str, line: usize, text: &str) {
+    out.push_str(side);
+    out.push(',');
+    out.push_str(&line.to_string());
+    out.push_str(",\"");
+    for ch in text.trim_end_matches(['\r', '\n']).chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push_str("\"\n");
+}
+
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn binary_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let summary = binary::compare(&cli.left, &cli.right)?;
 
-    if cli.json {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-    } else if !cli.stats_only {
-        println!("--- {}", cli.left.display());
-        println!("+++ {}", cli.right.display());
-        println!("left size : {} bytes", summary.left_size);
-        println!("right size: {} bytes", summary.right_size);
-        match summary.first_diff {
-            None => println!("no differing byte"),
-            Some(offset) => println!("first difference at byte offset {offset}"),
-        }
-        println!(
-            "differing bytes: {} across {} block(s) of 64 bytes",
-            summary.diff_bytes, summary.diff_blocks
-        );
-    }
-
-    // 和文本侧对齐：--stats-only 也要给一行结论，不能什么都不打。
-    if cli.stats_only {
-        match summary.first_diff {
-            None => println!("identical, {} bytes", summary.left_size),
-            Some(offset) => println!(
-                "differ, first difference at byte offset {offset}, {} differing byte(s) across {} block(s)",
-                summary.diff_bytes, summary.diff_blocks
-            ),
-        }
-    }
-
-    if !cli.stats_only {
-        println!(
-            "\n{}",
-            if summary.identical {
-                "files are identical"
-            } else {
-                "files differ"
+    match cli.format() {
+        ReportArg::Json => println!("{}", serde_json::to_string_pretty(&summary)?),
+        ReportArg::Csv => {
+            println!("field,value");
+            println!("left,{}", csv_quote(&cli.left.display().to_string()));
+            println!("right,{}", csv_quote(&cli.right.display().to_string()));
+            println!("left_size,{}", summary.left_size);
+            println!("right_size,{}", summary.right_size);
+            println!("identical,{}", summary.identical);
+            println!("diff_bytes,{}", summary.diff_bytes);
+            println!("diff_blocks,{}", summary.diff_blocks);
+            match summary.first_diff {
+                None => println!("first_diff,"),
+                Some(offset) => println!("first_diff,{offset}"),
             }
-        );
-    }
+        }
+        ReportArg::Html => {
+            let mut out = html_head(
+                &cli.left.display().to_string(),
+                &cli.right.display().to_string(),
+            );
+            out.push_str("<tr class=\"hunk\"><td colspan=\"4\">二进制比较</td></tr>\n");
+            let rows = [
+                ("左侧大小", format!("{} 字节", summary.left_size)),
+                ("右侧大小", format!("{} 字节", summary.right_size)),
+                (
+                    "结论",
+                    if summary.identical {
+                        "相同"
+                    } else {
+                        "不同"
+                    }
+                    .to_string(),
+                ),
+                (
+                    "首个差异偏移",
+                    match summary.first_diff {
+                        None => "—".to_string(),
+                        Some(offset) => offset.to_string(),
+                    },
+                ),
+                (
+                    "差异字节",
+                    format!("{} 字节 / {} 块", summary.diff_bytes, summary.diff_blocks),
+                ),
+            ];
+            for (label, value) in rows {
+                html_row(&mut out, "same", None, Some(label), None, Some(&value));
+            }
+            out.push_str("</table>\n</body>\n</html>\n");
+            print!("{out}");
+        }
+        ReportArg::Text => {
+            if !cli.stats_only {
+                println!("--- {}", cli.left.display());
+                println!("+++ {}", cli.right.display());
+                println!("left size : {} bytes", summary.left_size);
+                println!("right size: {} bytes", summary.right_size);
+                match summary.first_diff {
+                    None => println!("no differing byte"),
+                    Some(offset) => println!("first difference at byte offset {offset}"),
+                }
+                println!(
+                    "differing bytes: {} across {} block(s) of 64 bytes",
+                    summary.diff_bytes, summary.diff_blocks
+                );
+            }
 
-    if cli.hex && !cli.stats_only {
-        print_hex_windows(&cli.left, &cli.right)?;
+            // 和文本侧对齐：--stats-only 也要给一行结论，不能什么都不打。
+            if cli.stats_only {
+                match summary.first_diff {
+                    None => println!("identical, {} bytes", summary.left_size),
+                    Some(offset) => println!(
+                        "differ, first difference at byte offset {offset}, {} differing byte(s) across {} block(s)",
+                        summary.diff_bytes, summary.diff_blocks
+                    ),
+                }
+            } else {
+                println!(
+                    "\n{}",
+                    if summary.identical {
+                        "files are identical"
+                    } else {
+                        "files differ"
+                    }
+                );
+            }
+
+            if cli.hex && !cli.stats_only {
+                print_hex_windows(&cli.left, &cli.right)?;
+            }
+        }
     }
 
     Ok(if summary.identical {
@@ -449,41 +831,429 @@ fn hex_line(cells: &[HexCell], offset: u64) -> String {
     out
 }
 
+/// 目录报告里「点这个文件跳到差异」的目标：生成一节差异表，返回锚点 id。
+/// 二进制 / 太大 / 读不出来只写一句实话，不硬凑内容。
+fn file_section(
+    out: &mut String,
+    left_root: &Path,
+    right_root: &Path,
+    rel: &str,
+    ix: usize,
+) -> Option<String> {
+    const MAX_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_LINES: usize = 20_000;
+
+    let anchor = format!("f{ix}");
+    let too_big = |path: &Path| {
+        std::fs::metadata(path)
+            .map(|meta| meta.len() > MAX_BYTES)
+            .unwrap_or(false)
+    };
+    let lpath = left_root.join(rel);
+    let rpath = right_root.join(rel);
+
+    out.push_str(&format!(
+        "<h2 id=\"{anchor}\">{}</h2>\n<p class=\"labels\"><a href=\"#top\">↑ 回到目录</a></p>\n",
+        html_escape(rel)
+    ));
+    if too_big(&lpath) || too_big(&rpath) {
+        out.push_str("<p class=\"labels\">文件超过 2 MiB，这一节不展开差异。</p>\n");
+        return Some(anchor);
+    }
+    let (Ok(left), Ok(right)) = (
+        fc_core::TextFile::open(&lpath),
+        fc_core::TextFile::open(&rpath),
+    ) else {
+        out.push_str("<p class=\"labels\">不是文本（或读不出来），这一节不展开差异。</p>\n");
+        return Some(anchor);
+    };
+    if left.line_count() > MAX_LINES || right.line_count() > MAX_LINES {
+        out.push_str("<p class=\"labels\">行数超过 2 万，这一节省掉差异明细。</p>\n");
+        return Some(anchor);
+    }
+
+    let diff = diff_files(&left, &right, &DiffOptions::default());
+    let mut left_lines = Mapped(&left);
+    let mut right_lines = Mapped(&right);
+    out.push_str("<table>\n");
+    if render_html_diff(out, &mut left_lines, &mut right_lines, &diff, 2).is_err() {
+        out.push_str("<tr><td colspan=\"4\">渲染这一节失败</td></tr>\n");
+    }
+    out.push_str("</table>\n");
+    Some(anchor)
+}
+
+/// 表格比较（O5）：CSV / TSV / xlsx 按主键的行对齐。页面上的每一行都说明
+/// 「左第几行 ↔ 右第几行、主键是什么、哪几列不一样、差多少」。
+fn table_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let opts = table_options(cli);
+    let (left_names, left_tables) = load_tables(&cli.left, opts.has_header)?;
+    let (right_names, right_tables) = load_tables(&cli.right, opts.has_header)?;
+
+    // 工作表按名字配：左表全走一遍，右表多出来的工作表单独列出「右表独有」。
+    let mut sections: Vec<(String, fc_core::table::TableDiff)> = Vec::new();
+    for (name, left) in left_names.iter().zip(&left_tables) {
+        let right = right_names
+            .iter()
+            .position(|other| other == name)
+            .map(|ix| &right_tables[ix]);
+        match right {
+            Some(right) => {
+                sections.push((name.clone(), fc_core::table::compare(left, right, &opts)))
+            }
+            None => {
+                let empty = fc_core::table::Table {
+                    rows: Vec::new(),
+                    has_header: left.has_header,
+                };
+                sections.push((name.clone(), fc_core::table::compare(left, &empty, &opts)));
+            }
+        }
+    }
+    for (name, right) in right_names.iter().zip(&right_tables) {
+        if !left_names.iter().any(|other| other == name) {
+            let empty = fc_core::table::Table {
+                rows: Vec::new(),
+                has_header: right.has_header,
+            };
+            sections.push((name.clone(), fc_core::table::compare(&empty, right, &opts)));
+        }
+    }
+
+    let differ: usize = sections
+        .iter()
+        .map(|(_, diff)| diff.different + diff.left_only + diff.right_only)
+        .sum();
+
+    match cli.format() {
+        ReportArg::Json => {
+            let sheets: Vec<serde_json::Value> = sections
+                .iter()
+                .map(|(name, diff)| {
+                    let rows: Vec<serde_json::Value> = diff
+                        .rows
+                        .iter()
+                        .filter(|row| row.kind != fc_core::table::RowKind::Same)
+                        .map(|row| {
+                            let cells: Vec<serde_json::Value> = row
+                                .cells
+                                .iter()
+                                .map(|cell| {
+                                    serde_json::json!({
+                                        "column": cell.label,
+                                        "left": cell.left,
+                                        "right": cell.right,
+                                        "kind": match cell.kind {
+                                            fc_core::table::CellKind::Same => "same",
+                                            fc_core::table::CellKind::WithinTolerance => "within-tolerance",
+                                            fc_core::table::CellKind::Different => "different",
+                                            fc_core::table::CellKind::LeftOnly => "left-only",
+                                            fc_core::table::CellKind::RightOnly => "right-only",
+                                        },
+                                    })
+                                })
+                                .collect();
+                            serde_json::json!({
+                                "left_row": row.left_row.map(|row| row + 1),
+                                "right_row": row.right_row.map(|row| row + 1),
+                                "key": row.key,
+                                "kind": match row.kind {
+                                    fc_core::table::RowKind::Same => "same",
+                                    fc_core::table::RowKind::Different => "different",
+                                    fc_core::table::RowKind::LeftOnly => "left-only",
+                                    fc_core::table::RowKind::RightOnly => "right-only",
+                                },
+                                "note": row.note,
+                                "cells": cells,
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "sheet": name,
+                        "same": diff.same,
+                        "different": diff.different,
+                        "left_only": diff.left_only,
+                        "right_only": diff.right_only,
+                        "moved": diff.moved,
+                        "within_tolerance": diff.within_tolerance,
+                        "rows": rows,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "left": cli.left.to_string_lossy(),
+                    "right": cli.right.to_string_lossy(),
+                    "key": opts.key.map(|key| key + 1),
+                    "tolerance": opts.tolerance,
+                    "sheets": sheets,
+                }))?
+            );
+        }
+        _ => {
+            let mut out = String::new();
+            out.push_str(&format!(
+                "表格比较：{} ↔ {}\n",
+                cli.left.display(),
+                cli.right.display()
+            ));
+            out.push_str(&table_settings_line(&opts));
+            for (name, diff) in &sections {
+                out.push('\n');
+                // 分隔符文本表没有工作表名：用文件名当标题。
+                let title = if name.is_empty() {
+                    cli.left
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                } else {
+                    name.clone()
+                };
+                out.push_str(&table_section_text(&title, diff));
+            }
+            if differ == 0 {
+                out.push_str("\n结论：表格内容一致（按主键对齐后逐格相同）\n");
+            }
+            print!("{out}");
+        }
+    }
+
+    Ok(if differ == 0 {
+        ExitCode::from(0)
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn table_options(cli: &Cli) -> fc_core::table::TableOptions {
+    fc_core::table::TableOptions {
+        // `--key` 从 1 数（跟 Excel 的列号一致），内部按 0 数。
+        key: Some(cli.key.saturating_sub(1)),
+        tolerance: cli.tolerance.abs(),
+        has_header: !cli.no_header,
+        ignore_case: cli.ignore_case,
+    }
+}
+
+fn table_settings_line(opts: &fc_core::table::TableOptions) -> String {
+    let key = opts
+        .key
+        .map(|key| format!("第 {} 列", key + 1))
+        .unwrap_or_else(|| "按行位置".to_string());
+    let tolerance = if opts.tolerance > 0.0 {
+        format!("，数值容差 {}", opts.tolerance)
+    } else {
+        String::new()
+    };
+    let header = if opts.has_header {
+        "，按表头映射列"
+    } else {
+        "，按列位置映射"
+    };
+    format!("对齐：{key}{tolerance}{header}\n")
+}
+
+fn table_section_text(name: &str, diff: &fc_core::table::TableDiff) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "[{name}] 行：相同 {} / 不同 {} / 只有左侧 {} / 只有右侧 {}",
+        diff.same, diff.different, diff.left_only, diff.right_only
+    ));
+    if diff.moved > 0 {
+        out.push_str(&format!("（其中 {} 行顺序不同）", diff.moved));
+    }
+    if diff.within_tolerance > 0 {
+        out.push_str(&format!("，{} 格在容差内", diff.within_tolerance));
+    }
+    out.push('\n');
+
+    for row in &diff.rows {
+        let place = match (row.left_row, row.right_row) {
+            (Some(left), Some(right)) => format!("左第 {} 行 ↔ 右第 {} 行", left + 1, right + 1),
+            (Some(left), None) => format!("左第 {} 行 · 右侧没有", left + 1),
+            (None, Some(right)) => format!("右第 {} 行 · 左侧没有", right + 1),
+            (None, None) => continue,
+        };
+        match row.kind {
+            fc_core::table::RowKind::Same => {
+                // 只有「容差内」的行值得提一句：用户要知道差了多少。
+                let soft: Vec<&fc_core::table::CellDiff> = row
+                    .cells
+                    .iter()
+                    .filter(|cell| cell.kind == fc_core::table::CellKind::WithinTolerance)
+                    .collect();
+                if soft.is_empty() {
+                    continue;
+                }
+                let detail: Vec<String> = soft
+                    .iter()
+                    .map(|cell| format!("{}: {} → {}", cell.label, cell.left, cell.right))
+                    .collect();
+                out.push_str(&format!(
+                    "  ~ {place}（容差内，算相同）{}\n",
+                    detail.join("；")
+                ));
+            }
+            fc_core::table::RowKind::Different => {
+                let key = if row.key.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", row.key)
+                };
+                out.push_str(&format!("  - {place}{key}\n"));
+                for cell in &row.cells {
+                    let mark = match cell.kind {
+                        fc_core::table::CellKind::WithinTolerance => "（容差内）",
+                        fc_core::table::CellKind::LeftOnly => "（右侧没有这一列）",
+                        fc_core::table::CellKind::RightOnly => "（左侧没有这一列）",
+                        _ => "",
+                    };
+                    out.push_str(&format!(
+                        "      列「{}」: {} → {}{mark}\n",
+                        cell.label, cell.left, cell.right
+                    ));
+                }
+            }
+            fc_core::table::RowKind::LeftOnly | fc_core::table::RowKind::RightOnly => {
+                out.push_str(&format!("  + {place}：{}\n", row.note));
+            }
+        }
+    }
+    out
+}
+
+/// 读一张表：xlsx 读工作簿里的每个工作表，其余当分隔符文本（CSV / TSV）。
+fn load_tables(
+    path: &std::path::Path,
+    has_header: bool,
+) -> Result<(Vec<String>, Vec<fc_core::table::Table>), Box<dyn std::error::Error>> {
+    let is_xlsx = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx") || ext.eq_ignore_ascii_case("xlsm"));
+    if is_xlsx {
+        let sheets = fc_core::office::sheet_tables(path)?;
+        let names = sheets.iter().map(|(name, _)| name.clone()).collect();
+        let tables = sheets
+            .into_iter()
+            .map(|(_, mut table)| {
+                table.has_header = has_header;
+                table
+            })
+            .collect();
+        return Ok((names, tables));
+    }
+    let text = std::fs::read_to_string(path)?;
+    Ok((
+        vec![String::new()],
+        vec![fc_core::table::parse_text(&text, has_header)],
+    ))
+}
+
 fn dir_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let report = fc_core::compare_dirs(&cli.left, &cli.right, &fc_core::DirOptions::plain())?;
 
-    if cli.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        println!("--- {}", report.left_label);
-        println!("+++ {}", report.right_label);
-        if !cli.stats_only {
+    match cli.format() {
+        ReportArg::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        ReportArg::Csv => {
+            let mut out = String::from("rel,status,depth,is_dir\n");
             for entry in &report.entries {
-                let mark = match entry.status {
-                    DirStatus::Same => "=",
-                    DirStatus::LeftOnly => "-",
-                    DirStatus::RightOnly => "+",
-                    DirStatus::Different => "~",
-                };
-                println!(
-                    "{}{} {}{}",
-                    "  ".repeat(entry.depth.saturating_sub(1)),
-                    mark,
-                    entry.rel,
-                    if entry.is_dir { "/" } else { "" }
-                );
+                out.push_str(&csv_quote(&entry.rel));
+                out.push(',');
+                out.push_str(status_word(entry.status));
+                out.push(',');
+                out.push_str(&entry.depth.to_string());
+                out.push(',');
+                out.push_str(if entry.is_dir { "true" } else { "false" });
+                out.push('\n');
             }
+            print!("{out}");
         }
-        println!(
-            "\n{} same, {} different, {} left only, {} right only ({} ms)",
-            report.stats.same,
-            report.stats.different,
-            report.stats.left_only,
-            report.stats.right_only,
-            report.elapsed_ms
-        );
-        if report.truncated {
-            println!("entries truncated at the safety limit");
+        ReportArg::Html => {
+            let mut out = html_head(&report.left_label, &report.right_label);
+            out.push_str("<a id=\"top\"></a>\n");
+            // 目录行由引擎递归摊平（`compare_dirs` 自带子目录条目与 depth）；
+            // 差异文件的目录行带锚点，表格后面跟这个文件的差异表（O11）。
+            let mut sections = String::new();
+            let mut linked = 0usize;
+            out.push_str("<tr class=\"hunk\"><td colspan=\"4\">目录比较</td></tr>\n");
+            for (ix, entry) in report.entries.iter().enumerate() {
+                let class = if entry.status == DirStatus::Same {
+                    "same"
+                } else {
+                    "diff"
+                };
+                let name = if entry.is_dir {
+                    format!("{}/", entry.rel)
+                } else {
+                    entry.rel.clone()
+                };
+                let label = format!("{}{}", "  ".repeat(entry.depth), name);
+                let mut name_html = html_escape(&label);
+                if !entry.is_dir && entry.status == DirStatus::Different {
+                    if let Some(anchor) =
+                        file_section(&mut sections, &cli.left, &cli.right, &entry.rel, ix)
+                    {
+                        name_html = format!("<a href=\"#{anchor}\">{name_html}</a>");
+                        linked += 1;
+                    }
+                }
+                out.push_str(&format!(
+                    "<tr class=\"{class}\"><td class=\"no\"></td><td class=\"code\">{}</td>\
+                     <td class=\"no\">{}</td><td class=\"code\">{name_html}</td></tr>\n",
+                    html_escape(status_word(entry.status)),
+                    entry.depth
+                ));
+            }
+            html_gap(
+                &mut out,
+                report.stats.same
+                    + report.stats.different
+                    + report.stats.left_only
+                    + report.stats.right_only,
+            );
+            out.push_str("</table>\n");
+            if linked > 0 {
+                out.push_str(&format!(
+                    "<p class=\"labels\">已链接 {linked} 个差异文件的详细差异，点目录行里的名字跳过去。</p>\n"
+                ));
+            }
+            out.push_str(&sections);
+            out.push_str("</body>\n</html>\n");
+            print!("{out}");
+        }
+        ReportArg::Text => {
+            println!("--- {}", report.left_label);
+            println!("+++ {}", report.right_label);
+            if !cli.stats_only {
+                for entry in &report.entries {
+                    let mark = match entry.status {
+                        DirStatus::Same => "=",
+                        DirStatus::LeftOnly => "-",
+                        DirStatus::RightOnly => "+",
+                        DirStatus::Different => "~",
+                    };
+                    println!(
+                        "{}{} {}{}",
+                        "  ".repeat(entry.depth.saturating_sub(1)),
+                        mark,
+                        entry.rel,
+                        if entry.is_dir { "/" } else { "" }
+                    );
+                }
+            }
+            println!(
+                "\n{} same, {} different, {} left only, {} right only ({} ms)",
+                report.stats.same,
+                report.stats.different,
+                report.stats.left_only,
+                report.stats.right_only,
+                report.elapsed_ms
+            );
+            if report.truncated {
+                println!("entries truncated at the safety limit");
+            }
         }
     }
 
@@ -495,67 +1265,29 @@ fn dir_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     })
 }
 
-/// `--merge`: LEFT and RIGHT are two versions of BASE. Non-overlapping edits
-/// are applied, overlapping ones stay as conflict blocks.
-fn merge_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let base_path = match &cli.base {
-        Some(path) => path,
-        None => return Err("--merge 需要 --base <基准文件>".into()),
-    };
-
-    let base = TextFile::open(base_path)?;
-    let left = TextFile::open(&cli.left)?;
-    let right = TextFile::open(&cli.right)?;
-    let result = fc_core::merge::merge(&base, &left, &right);
-    let text = fc_core::merge::render(&result, &[]);
-
-    if let Some(path) = &cli.output {
-        std::fs::write(path, text.as_bytes())?;
-    }
-
-    if cli.json {
-        let body = serde_json::json!({
-            "clean": result.clean(),
-            "conflicts": result.conflicts,
-            "left_changes": result.left_changes,
-            "right_changes": result.right_changes,
-            "base": FileInfo::of(&base),
-            "left": FileInfo::of(&left),
-            "right": FileInfo::of(&right),
-            "merged": text,
-            "blocks": result.blocks,
-        });
-        println!("{}", serde_json::to_string_pretty(&body)?);
-    } else {
-        if cli.output.is_none() && !cli.stats_only {
-            print!("{text}");
+fn csv_quote(text: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+        if ch == '"' {
+            out.push('"');
         }
-        let target = match &cli.output {
-            Some(path) => format!("，已写入 {}", path.display()),
-            None => String::new(),
-        };
-        if result.clean() {
-            println!(
-                "\n干净合并：左 {} 处改动、右 {} 处改动，无冲突{}",
-                result.left_changes, result.right_changes, target
-            );
-        } else {
-            println!(
-                "\n{} 处冲突：左 {} 处改动、右 {} 处改动，冲突处已标上 <<<<<<< / ======= / >>>>>>>{}",
-                result.conflicts, result.left_changes, result.right_changes, target
-            );
-        }
+        out.push(ch);
     }
-
-    Ok(if result.clean() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    })
+    out.push('"');
+    out
 }
 
-fn exit_code(hunks: usize) -> ExitCode {
-    if hunks == 0 {
+fn status_word(status: DirStatus) -> &'static str {
+    match status {
+        DirStatus::Same => "same",
+        DirStatus::LeftOnly => "left_only",
+        DirStatus::RightOnly => "right_only",
+        DirStatus::Different => "different",
+    }
+}
+
+fn exit_code(hunks: usize, ending_differs: bool) -> ExitCode {
+    if hunks == 0 && !ending_differs {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)

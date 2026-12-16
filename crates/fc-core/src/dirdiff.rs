@@ -255,33 +255,27 @@ fn to_millis(time: std::time::SystemTime) -> Option<i64> {
 }
 
 /// Open a path as a source: folders stay folders, archives are parsed as trees.
+/// 「哪些扩展名算容器」由 `formats` 那张表说，这里只决定用哪个读取器。
 pub fn open_source(path: &Path) -> std::io::Result<Box<dyn Source>> {
     if path.is_dir() {
         return Ok(Box::new(LocalSource::new(path)));
     }
-    match path
+    if !crate::formats::is_archive(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} 既不是目录，也不是可识别的归档", path.display()),
+        ));
+    }
+    let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "zip" | "jar" | "war" | "apk" | "docx" | "xlsx" | "pptx" => {
-            Ok(Box::new(ZipSource::open(path)?))
-        }
+        .to_ascii_lowercase();
+    match ext.as_str() {
         "rar" => open_rar(path),
         "7z" => open_sevenz(path),
-        "tar" | "gz" | "tgz" | "bz2" | "xz" => Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!(
-                "{}：暂不支持该归档格式（zip / rar / 7z 可直接当目录比较）",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ),
-        )),
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{} 既不是目录，也不是可识别的归档", path.display()),
-        )),
+        "tar" | "tgz" | "gz" => Ok(crate::tarsource::open(path)?),
+        _ => Ok(Box::new(ZipSource::open(path)?)),
     }
 }
 

@@ -11,3 +11,6 @@ dist/
 # tooling output
 *.log
 bench-out/
+
+# 协作工具的本地记忆与缓存，不进仓库
+.workbuddy/

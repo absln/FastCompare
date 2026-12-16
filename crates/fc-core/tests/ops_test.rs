@@ -1,6 +1,6 @@
 use std::fs;
 
-use fc_core::ops::{copy, create_dir, delete, move_entry, recycle, rename};
+use fc_core::ops::{copy, copy_until, create_dir, delete, move_entry, recycle, rename};
 
 fn setup() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
@@ -54,6 +54,33 @@ fn copy_moves_a_subtree_between_sides() {
     assert_eq!(fs::read(right.join("pkg/sub/b.txt")).unwrap(), b"b\n");
     // Source stays where it was.
     assert!(left.join("pkg/a.txt").exists());
+}
+
+#[test]
+fn copy_until_stops_between_chunks_and_leaves_no_half_file() {
+    let (_dir, left, right) = setup();
+    // 3 MB 的来源文件：分块复制至少要问好几次 stop，才可能在中间被打断。
+    let big = vec![7u8; 3 * 1024 * 1024];
+    fs::write(left.join("big.bin"), &big).unwrap();
+
+    // 第一块之后就叫停，模拟用户点「取消」。
+    let asked = std::cell::Cell::new(0u32);
+    let stop = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 1
+    };
+    let err = copy_until(&left, &right, "big.bin", &stop).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    assert!(
+        !right.join("big.bin").exists(),
+        "半成品必须删掉，否则下一次比较会看到个截断的 2 GB 文件"
+    );
+
+    // 不叫停时整份都到，字节数对得上。
+    let full = copy_until(&left, &right, "big.bin", &|| false).unwrap();
+    assert_eq!(full.copied_files, 1);
+    assert_eq!(full.bytes, big.len() as u64);
+    assert_eq!(fs::read(right.join("big.bin")).unwrap().len(), big.len());
 }
 
 #[test]

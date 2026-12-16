@@ -133,7 +133,10 @@ pub fn probe(path: &Path, opts: &DiffOptions) -> Result<Probe> {
         // Legacy encoding: chardetng needs the whole file to guess.
         return Ok(Probe::Fallback);
     }
-    if opts.ignore_case || opts.ignore_blank {
+    // 次要差异要判断「归一化相同、原文不同」，而流式扫描只留了归一化后的
+    // 哈希，分不出原文差别。开了归一化选项就交给映射路径，保证两条路
+    // 给出完全一样的段（含 Minor），不出现「CLI 流式没有次要差异、界面有」。
+    if opts.ignore_case || opts.ignore_blank || opts.ws != WsPolicy::None {
         return Ok(Probe::Fallback);
     }
 

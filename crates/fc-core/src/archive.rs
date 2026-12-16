@@ -23,6 +23,7 @@ pub enum ArchiveFormat {
     Zip,
     Rar,
     SevenZ,
+    Tar,
 }
 
 /// One step of a long archive rewrite. `done` counts finished members and
@@ -39,7 +40,7 @@ pub struct ArchiveProgress {
 /// rewrite before the sibling temp file replaces the original.
 pub type ArchiveProgressFn<'a> = dyn FnMut(ArchiveProgress) -> bool + 'a;
 
-fn archive_step(
+pub(crate) fn archive_step(
     progress: &mut ArchiveProgressFn<'_>,
     done: usize,
     total: usize,
@@ -61,6 +62,14 @@ fn archive_step(
 
 /// Detect the writer for a tree archive by extension.
 pub fn archive_format(path: &Path) -> Option<ArchiveFormat> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.ends_with(".tar") || name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        return Some(ArchiveFormat::Tar);
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -399,9 +408,12 @@ pub fn update_archive_entries_with_dirs(
         Some(ArchiveFormat::Zip) => update_zip_entries_full(path, writes, dirs, remove, progress),
         Some(ArchiveFormat::Rar) => update_rar_entries(path, writes, dirs, remove, progress),
         Some(ArchiveFormat::SevenZ) => update_sevenz_entries(path, writes, dirs, remove, progress),
+        Some(ArchiveFormat::Tar) => {
+            crate::tarsource::update_entries_with_dirs(path, writes, dirs, remove, progress)
+        }
         None => Err(archive_error(
             path,
-            "只支持写入 zip / rar / 7z 归档".to_string(),
+            "只支持写入 zip / rar / 7z / tar 归档".to_string(),
         )),
     }
 }
@@ -526,7 +538,7 @@ fn sibling_temp(path: &Path) -> std::io::Result<tempfile::TempPath> {
     Ok(temp.into_temp_path())
 }
 
-fn persist_temp(temp: tempfile::TempPath, path: &Path) -> std::io::Result<()> {
+pub(crate) fn persist_temp(temp: tempfile::TempPath, path: &Path) -> std::io::Result<()> {
     let temp_path = temp.to_path_buf();
     let backup = sidecar_path(path, "bak")?;
     // Windows will not rename over an existing file. Move the old archive

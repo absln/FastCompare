@@ -8,6 +8,63 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// 一次比较用的规则（O12）：忽略选项、对齐算法、分段上下文、过滤。
+/// 挂到会话条目和标签页上，打开时恢复；新建比较沿用当前默认值。
+/// 字段全部 `serde(default)`：旧 `session.json` 没有这一项时照常读，按默认规则比较。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rules {
+    #[serde(default)]
+    pub ignore_ws: bool,
+    #[serde(default)]
+    pub ignore_case: bool,
+    #[serde(default)]
+    pub ignore_minor: bool,
+    /// 对齐算法：`standard` / `myers` / `patience`，空 = 标准。
+    #[serde(default)]
+    pub align: String,
+    #[serde(default = "default_context")]
+    pub context: usize,
+    #[serde(default)]
+    pub filter: String,
+    /// 过滤是「只看匹配」还是「排除匹配」（gitignore 读法）。
+    #[serde(default)]
+    pub filter_include: bool,
+    /// 表格对齐开着没有（CSV / TSV / xlsx 按主键配对行）。
+    #[serde(default)]
+    pub table: bool,
+    /// 表格主键列，1 起（跟 Excel 列号一致）。
+    #[serde(default = "default_table_key")]
+    pub table_key: usize,
+    /// 数值容差：`|左 - 右| <= table_tolerance` 判为相同。
+    #[serde(default)]
+    pub table_tolerance: f64,
+    /// 目录列表是不是扁平视图（所有文件按相对路径铺成一列）。
+    #[serde(default)]
+    pub flat: bool,
+}
+
+fn default_table_key() -> usize {
+    1
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Rules {
+            ignore_ws: false,
+            ignore_case: false,
+            ignore_minor: false,
+            align: String::new(),
+            context: default_context(),
+            filter: String::new(),
+            filter_include: false,
+            table: false,
+            table_key: default_table_key(),
+            table_tolerance: 0.0,
+            flat: false,
+        }
+    }
+}
+
 /// 一条保存下来的会话。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
@@ -25,6 +82,9 @@ pub struct Session {
     /// 置顶：星标过的会话排在列表最前面。
     #[serde(default)]
     pub pinned: bool,
+    /// 这条会话自己的比较规则（O12）。`None` = 老的会话文件，没记过，打开时沿用当前设置。
+    #[serde(default)]
+    pub rules: Option<Rules>,
 }
 
 impl Session {
@@ -62,6 +122,18 @@ pub struct TabRec {
     pub selected: String,
     #[serde(default)]
     pub expanded: Vec<String>,
+    /// 手动对齐过的行对 `(左行下标, 右行下标)`，重启后照样钉着（O10）。
+    #[serde(default)]
+    pub pins: Vec<(usize, usize)>,
+    /// 这个标签页自己的比较规则（O12），切回来照旧。
+    #[serde(default)]
+    pub rules: Option<Rules>,
+    /// 网格列宽（R3）：表格视图里拖过列宽就记在这，切标签 / 重启都还是这套宽度。
+    #[serde(default)]
+    pub grid_cols: Vec<f32>,
+    /// 这套列宽属于哪份文件（相对路径）。空 = 还没量过，下次打开按内容重量。
+    #[serde(default)]
+    pub grid_cols_rel: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,6 +156,20 @@ pub struct Saved {
     /// 主题：`light` 或空（暗色）。换主题后下次启动照旧。
     #[serde(default)]
     pub theme: String,
+    /// 过滤框里的规则原样存下来，重启后照旧生效（空 = 不过滤）。
+    #[serde(default)]
+    pub filter: String,
+    /// 过滤框的用法：`true` = 只看匹配（白名单）；`false` = 排除匹配（gitignore 读法）。
+    #[serde(default)]
+    pub filter_include: bool,
+    /// 分段显示时差异块前后留几行相同行（3 / 5 / 10 / 0）。旧文件没有这一项时按 3 算
+    /// —— `0` 本身是合法值（不留上下文），不能用 `Default` 区分。
+    #[serde(default = "default_context")]
+    pub context: usize,
+}
+
+fn default_context() -> usize {
+    3
 }
 
 impl Saved {
@@ -152,10 +238,31 @@ impl Saved {
             .find(|item| item.left == left && item.right == right)
     }
 
+    /// 把某一对路径的比较规则记到它的会话条目上（O12）。没有这条会话就什么都不做
+    /// ——自动会话是「比较一完成」才建的，建的时候会把当时的规则一起带上。
+    pub fn set_rules(&mut self, left: &str, right: &str, rules: Rules) {
+        if let Some(item) = self
+            .sessions
+            .iter_mut()
+            .find(|item| item.left == left && item.right == right)
+        {
+            item.rules = Some(rules);
+        }
+    }
+
+    /// 某一对路径上次用的规则；没记录过返回 `None`（老会话 / 没比较过）。
+    pub fn rules_of(&self, left: &str, right: &str) -> Option<Rules> {
+        self.sessions
+            .iter()
+            .find(|item| item.left == left && item.right == right)
+            .and_then(|item| item.rules.clone())
+    }
+
     /// 自动记一条会话（比较一完成就调）：同一对路径只把 `updated` 推到现在，
     /// 名字和星标一律不动；没见过的路径对新建一条，名字留空（标题按文件夹名自动生成）。
+    /// 规则每次一起写进去：换过忽略选项 / 过滤之后，重启就按最后这套规则来（O12）。
     /// 返回是否新建。
-    pub fn touch_pair(&mut self, left: &str, right: &str, updated: i64) -> bool {
+    pub fn touch_pair(&mut self, left: &str, right: &str, updated: i64, rules: Rules) -> bool {
         let seen = self
             .sessions
             .iter_mut()
@@ -163,6 +270,7 @@ impl Saved {
         let created = match seen {
             Some(item) => {
                 item.updated = updated;
+                item.rules = Some(rules);
                 false
             }
             None => {
@@ -175,6 +283,7 @@ impl Saved {
                         right: right.to_string(),
                         updated,
                         pinned: false,
+                        rules: Some(rules),
                     },
                 );
                 true
@@ -214,8 +323,14 @@ pub fn save(saved: &Saved) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(text) = serde_json::to_string_pretty(saved) {
-        let _ = std::fs::write(path, text);
+    let Ok(text) = serde_json::to_string_pretty(saved) else {
+        return;
+    };
+    // 先写同目录的临时文件再改名（同卷 rename 是原子的）：写到一半被任务管理器
+    // 杀掉或断电，留下的要么是旧的完整文件，要么是新的完整文件，不会出现半截 JSON。
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
     }
 }
 
@@ -247,7 +362,82 @@ mod tests {
             right: right.to_string(),
             updated,
             pinned: false,
+            rules: None,
         }
+    }
+
+    #[test]
+    fn each_session_keeps_its_own_rules() {
+        // 两对同类目录用不同规则：各自记各自的，谁也不覆盖谁（O12 验收）。
+        let mut saved = Saved::default();
+        let a = Rules {
+            ignore_ws: true,
+            filter: "*.bak".to_string(),
+            ..Rules::default()
+        };
+        let b = Rules {
+            ignore_case: true,
+            context: 0,
+            filter_include: true,
+            filter: "*.rs".to_string(),
+            ..Rules::default()
+        };
+        saved.touch_pair("C:\\a1", "C:\\a2", 10, a.clone());
+        saved.touch_pair("C:\\b1", "C:\\b2", 11, b.clone());
+        assert_eq!(saved.rules_of("C:\\a1", "C:\\a2"), Some(a.clone()));
+        assert_eq!(saved.rules_of("C:\\b1", "C:\\b2"), Some(b.clone()));
+
+        // 只改其中一对，另一对不动。
+        let c = Rules {
+            ignore_minor: true,
+            align: "patience".to_string(),
+            ..Rules::default()
+        };
+        saved.set_rules("C:\\a1", "C:\\a2", c.clone());
+        assert_eq!(saved.rules_of("C:\\a1", "C:\\a2"), Some(c.clone()));
+        assert_eq!(saved.rules_of("C:\\b1", "C:\\b2"), Some(b.clone()));
+
+        // 重启：整份落盘再读回来，规则还在（忽略选项 / 过滤 / 上下文 / 对齐算法）。
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(back.rules_of("C:\\a1", "C:\\a2"), Some(c));
+        assert_eq!(back.rules_of("C:\\b1", "C:\\b2"), Some(b));
+        // 没记过的路径对：没有规则，打开时沿用当前设置。
+        assert_eq!(back.rules_of("C:\\x", "C:\\y"), None);
+    }
+
+    #[test]
+    fn old_session_files_without_rules_still_load() {
+        // 老的 session.json 没有 `rules` 这一项：照样读得进来，规则是 `None`。
+        let text = r#"{"sessions":[{"id":"s1","left":"C:\\a","right":"C:\\b","updated":5}],"tabs":[{"left":"C:\\a","right":"C:\\b"}]}"#;
+        let saved: Saved = serde_json::from_str(text).unwrap();
+        assert_eq!(saved.sessions[0].rules, None);
+        assert_eq!(saved.sessions[0].left, "C:\\a");
+        assert!(saved.tabs[0].rules.is_none());
+    }
+
+    #[test]
+    fn table_settings_travel_with_the_session() {
+        // 表格对齐的主键与容差也挂在会话规则上：换标签 / 重开 / 重启都还原。
+        let mut saved = Saved::default();
+        let rules = Rules {
+            table: true,
+            table_key: 3,
+            table_tolerance: 0.01,
+            ..Rules::default()
+        };
+        saved.touch_pair("C:\\x", "C:\\y", 1, rules);
+        let back: Saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        let got = back.rules_of("C:\\x", "C:\\y").unwrap();
+        assert!(got.table, "表格对齐应当是开着的");
+        assert_eq!(got.table_key, 3, "主键列 1 起");
+        assert!((got.table_tolerance - 0.01).abs() < f64::EPSILON);
+
+        // 老的规则 JSON 没有这三个字段：默认没开、主键第 1 列、容差 0。
+        let old: Rules = serde_json::from_str(r#"{"ignore_ws":true}"#).unwrap();
+        assert!(old.ignore_ws);
+        assert!(!old.table);
+        assert_eq!(old.table_key, 1);
+        assert_eq!(old.table_tolerance, 0.0);
     }
 
     #[test]
@@ -261,10 +451,20 @@ mod tests {
                 right: "C:\\b".to_string(),
                 selected: "sub\\x.txt".to_string(),
                 expanded: vec!["sub".to_string(), "sub\\deep".to_string()],
+                pins: vec![(3, 7)],
+                rules: Some(Rules {
+                    ignore_case: true,
+                    ..Rules::default()
+                }),
+                grid_cols: vec![120.0, 80.0],
+                grid_cols_rel: "sub\\x.txt".to_string(),
             }],
             tab: 0,
             sessions: vec![session("s1", "C:\\a", "C:\\b", 5)],
             theme: "light".to_string(),
+            filter: "*.bak /build".to_string(),
+            filter_include: true,
+            context: 5,
         };
         let text = serde_json::to_string(&saved).unwrap();
         let back: Saved = serde_json::from_str(&text).unwrap();
@@ -274,6 +474,14 @@ mod tests {
         assert_eq!(back.sessions[0].id, "s1");
         assert_eq!(back.tabs.len(), 1);
         assert_eq!(back.tabs[0].expanded, vec!["sub", "sub\\deep"]);
+        assert_eq!(back.tabs[0].pins, vec![(3, 7)], "手动对齐跟着标签走");
+        assert!(
+            back.tabs[0].rules.as_ref().is_some_and(|r| r.ignore_case),
+            "标签页自己的规则也一起落盘"
+        );
+        assert_eq!(back.filter, "*.bak /build", "过滤规则跟着会话走");
+        assert!(back.filter_include, "过滤用法也跟着会话走");
+        assert_eq!(back.context, 5, "分段上下文行数也跟着会话走");
     }
 
     #[test]
@@ -284,6 +492,9 @@ mod tests {
         assert!(back.sessions.is_empty());
         assert!(back.tabs.is_empty(), "旧文件没有标签页记录");
         assert_eq!(back.tab, 0);
+        assert!(back.filter.is_empty(), "旧文件没有过滤规则");
+        assert!(!back.filter_include, "旧文件默认排除匹配");
+        assert_eq!(back.context, 3, "旧文件没有上下文档位，按默认 3 行");
     }
 
     #[test]
@@ -395,7 +606,10 @@ mod tests {
     #[test]
     fn touch_pair_adds_once_and_keeps_name_and_pin() {
         let mut saved = Saved::default();
-        assert!(saved.touch_pair("C:\\a", "C:\\b", 10), "第一次是新建");
+        assert!(
+            saved.touch_pair("C:\\a", "C:\\b", 10, Rules::default()),
+            "第一次是新建"
+        );
         assert_eq!(saved.sessions.len(), 1);
         assert_eq!(saved.sessions[0].title(), "a ↔ b", "没名字时按文件夹名");
 
@@ -404,7 +618,7 @@ mod tests {
         saved.toggle_pin(&id);
 
         assert!(
-            !saved.touch_pair("C:\\a", "C:\\b", 99),
+            !saved.touch_pair("C:\\a", "C:\\b", 99, Rules::default()),
             "同一对路径不再新建"
         );
         assert_eq!(saved.sessions.len(), 1);
@@ -413,7 +627,10 @@ mod tests {
         assert!(saved.sessions[0].pinned, "自动保存不动星标");
         assert_eq!(saved.sessions[0].updated, 99, "只把时间推到现在");
 
-        assert!(saved.touch_pair("C:\\a", "C:\\c", 50), "换一侧就是另一条");
+        assert!(
+            saved.touch_pair("C:\\a", "C:\\c", 50, Rules::default()),
+            "换一侧就是另一条"
+        );
         assert_eq!(saved.sessions.len(), 2);
         assert_eq!(saved.sessions[0].right, "C:\\b", "置顶的仍排最前");
     }

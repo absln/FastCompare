@@ -103,25 +103,21 @@ impl Lang {
 }
 
 /// 按扩展名挑语言；认不出来就当纯文本（也许只开行内高亮）。
+/// 扩展名和语言的对应关系只在 `fc_core::formats` 那张表里写一份。
 pub fn lang_of(path: &Path) -> Lang {
-    let ext = path
-        .extension()
-        .map(|ext| ext.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "rs" => Lang::Rust,
-        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "m" | "mm" | "java" | "cs" | "go" | "kt"
-        | "swift" | "scala" | "dart" => Lang::C,
-        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "vue" => Lang::Js,
-        "py" | "pyi" => Lang::Python,
-        "sh" | "bash" | "zsh" | "ps1" | "psm1" | "bat" | "cmd" => Lang::Shell,
-        "json" | "jsonc" | "json5" => Lang::Json,
-        "toml" => Lang::Toml,
-        "yml" | "yaml" => Lang::Yaml,
-        "html" | "htm" | "xml" | "xhtml" | "svg" | "vue.html" => Lang::Html,
-        "css" | "scss" | "less" => Lang::Css,
-        "md" | "markdown" | "mdx" => Lang::Markdown,
-        "sql" => Lang::Sql,
+    match fc_core::formats::syntax_of(path) {
+        Some("rust") => Lang::Rust,
+        Some("c") => Lang::C,
+        Some("js") => Lang::Js,
+        Some("python") => Lang::Python,
+        Some("shell") => Lang::Shell,
+        Some("json") => Lang::Json,
+        Some("toml") => Lang::Toml,
+        Some("yaml") => Lang::Yaml,
+        Some("html") => Lang::Html,
+        Some("css") => Lang::Css,
+        Some("markdown") => Lang::Markdown,
+        Some("sql") => Lang::Sql,
         _ => Lang::Plain,
     }
 }

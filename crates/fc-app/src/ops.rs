@@ -127,11 +127,6 @@ impl Ops {
         !self.redo.is_empty()
     }
 
-    /// 行改动落盘时的备份目录（和复制 / 删除共用 `%TEMP%\fcmp-undo`）。
-    pub fn backup_root(&self) -> PathBuf {
-        self.backup_root.clone()
-    }
-
     /// 复制：from 侧目录 + rel → to 侧目录 + rel。
     pub fn copy(
         &mut self,
@@ -159,6 +154,9 @@ impl Ops {
     }
 
     /// 移动：先复制到对侧，确认成功后再删除源。
+    /// 批量搬运现在走后台线程（`fc_core::ops` 直调 + 回来 [`Ops::record_move`] 记账），
+    /// 这个同步版留着给单元测试和「一次只搬一项」的路径。
+    #[allow(dead_code)]
     pub fn move_entry(&mut self, from: &Path, to: &Path, rel: &str) -> Result<String, String> {
         let result = fc_core::ops::move_entry(from, to, rel).map_err(|err| err.to_string())?;
         self.record(Step {
@@ -196,6 +194,48 @@ impl Ops {
             },
         });
         Ok(format!("已删除 {rel}（可撤销）"))
+    }
+
+    /// 后台线程动手之前先预占一个备份槽（删除的撤销靠它把旧内容搬回来）。
+    pub fn reserve_slot(&mut self, rel: &str) -> PathBuf {
+        self.slot(rel)
+    }
+
+    /// 文件已经在外面搬好了：只把它记进账本，撤销 / 重做照常。
+    /// 批量搬运在后台线程里跑（R2-4），回来这里补记，账本顺序仍是用户点下去的顺序。
+    pub fn record_copy(&mut self, from: &Path, to: &Path, rel: &str, verb: &str) {
+        self.record(Step {
+            label: format!("{verb} {rel}"),
+            action: Action::Copy {
+                from: PathBuf::from(from),
+                to: PathBuf::from(to),
+                rel: rel.to_string(),
+            },
+        });
+    }
+
+    /// 同上，移动。
+    pub fn record_move(&mut self, from: &Path, to: &Path, rel: &str) {
+        self.record(Step {
+            label: format!("移动 {rel}"),
+            action: Action::Move {
+                from: PathBuf::from(from),
+                to: PathBuf::from(to),
+                rel: rel.to_string(),
+            },
+        });
+    }
+
+    /// 同上，删除（`backup` 是动手前预占的槽，里面已经放好旧内容）。
+    pub fn record_delete(&mut self, backup: PathBuf, base: &Path, rel: &str) {
+        self.record(Step {
+            label: format!("删除 {rel}"),
+            action: Action::Delete {
+                backup,
+                base: PathBuf::from(base),
+                rel: rel.to_string(),
+            },
+        });
     }
 
     /// 新建目录：`parent` 是相对路径（空表示根），撤销就是删掉它。
@@ -249,6 +289,36 @@ impl Ops {
             },
         });
         Ok(())
+    }
+
+    /// 单个文件整份写回前的记账：与归档重写同一种动作（整份快照覆盖），
+    /// 撤销时把旧字节盖回去，重做时再写一遍新字节。`fc-app/src/apply.rs` 用它。
+    pub fn note_file_write(&mut self, path: &Path, label: impl Into<String>) -> Result<(), String> {
+        let old = self.snapshot_file(path)?;
+        self.record(Step {
+            label: label.into(),
+            action: Action::Archive {
+                old,
+                // 写完成后由 `complete_file_write` 补上「写完的样子」。
+                new: PathBuf::new(),
+                to: path.to_path_buf(),
+            },
+        });
+        Ok(())
+    }
+
+    /// 单个文件写完之后补重做点。找不到对应步骤时静默返回（撤销照样能用）。
+    pub fn complete_file_write(&mut self, path: &Path) {
+        let Some(snapshot) = self.snapshot_file(path).ok() else {
+            return;
+        };
+        if let Some(step) = self.steps.last_mut()
+            && let Action::Archive { new, to, .. } = &mut step.action
+            && to.as_path() == path
+        {
+            *new = snapshot;
+        }
+        self.save();
     }
 
     /// 归档写完了：把新容器也留一份，`Ctrl+Y` 才有东西可重做。
@@ -546,6 +616,14 @@ fn valid(step: &Step) -> bool {
 }
 
 /// 文件复制是 `fs::copy`，目录要递归——备份和还原都用它。
+/// 后台线程也能用的备份：把 `source` 整份搬进 `slot`（删除的撤销点）。
+/// 备份失败就别删 —— 撤销不回来的删除比不删更糟。
+pub fn backup_any(source: &Path, slot: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(slot);
+    let _ = std::fs::remove_file(slot);
+    copy_any(source, slot).map_err(|err| format!("备份失败：{err}"))
+}
+
 fn copy_any(from: &Path, to: &Path) -> std::io::Result<()> {
     if from.is_dir() {
         std::fs::create_dir_all(to)?;

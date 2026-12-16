@@ -4,9 +4,10 @@
 //! `fc-core` results, so the same state can be tested without opening a window
 //! so any renderer (tests, the CLI report) can reuse the same shapes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use fc_core::FinalNewline;
 use fc_core::TextFile;
 use fc_core::align::Align;
 use fc_core::dircmp::DirSession;
@@ -116,12 +117,87 @@ fn walk(session: &mut DirSession, expanded: &HashSet<String>, rel: &str, out: &m
     }
 }
 
+/// Flatten every file in the session into one list, ignoring the tree shape.
+///
+/// 扁平视图就是 Beyond Compare 的 Flat View：不关心目录层级，把所有文件按
+/// 「相对路径」铺成一列，人可以直接顺着扫差异。目录本身不出行（它的存在只是
+/// 路径的一部分），深度统一为 0，名字用完整相对路径。
+pub fn build_flat_rows(session: &mut DirSession, out: &mut Vec<TreeRow>) {
+    out.clear();
+    flat_walk(session, "", out);
+}
+
+fn flat_walk(session: &mut DirSession, dir: &str, out: &mut Vec<TreeRow>) {
+    let mut subdirs: Vec<String> = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let Ok(page) = session.children(dir, offset, PAGE) else {
+            return;
+        };
+        let total = page.total;
+        let got = page.entries.len();
+        if got == 0 {
+            break;
+        }
+        for node in page.entries {
+            if node.is_dir {
+                // 先记下来：同一层里先把文件铺完，再往下钻，读起来更像目录顺序。
+                subdirs.push(node.rel.clone());
+                continue;
+            }
+            if out.len() >= MAX_ROWS {
+                return;
+            }
+            out.push(TreeRow {
+                rel: node.rel.clone(),
+                name: node.rel.clone(),
+                depth: 0,
+                is_dir: false,
+                verdict: if node.minor {
+                    Verdict::Minor
+                } else {
+                    Verdict::of(node.status)
+                },
+                left_size: node.left_size,
+                right_size: node.right_size,
+                left_mtime: node.left_mtime,
+                right_mtime: node.right_mtime,
+                left_crc: node.left_crc,
+                right_crc: node.right_crc,
+                left_sha: node.left_sha,
+                right_sha: node.right_sha,
+                open: false,
+                children: node.children,
+            });
+        }
+        offset += got;
+        if offset >= total {
+            break;
+        }
+    }
+    for sub in subdirs {
+        if out.len() >= MAX_ROWS {
+            return;
+        }
+        flat_walk(session, &sub, out);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineKind {
     Same,
+    /// 次要差异：忽略空白 / 大小写之后相同，原文不同。浅色显示，不算改动。
+    Minor,
     Removed,
     Added,
     Note,
+}
+
+impl LineKind {
+    /// 真正的内容改动（增 / 删）。`Same`、`Minor`、`Note` 都不是。
+    pub fn is_change(self) -> bool {
+        matches!(self, LineKind::Removed | LineKind::Added)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -146,17 +222,76 @@ pub struct FileDiff {
 pub enum SectionRow {
     /// 指向 `FileDiff::lines` 的下标。
     Line(usize),
-    /// 折叠掉的相同行：从 `start` 开始共 `len` 行。
+    /// 左侧一行与右侧一行配成同一视觉行（一句话改动会同时出「左删 + 右增」两行，
+    /// 各占一行会左右错开一格，看着像两条不相干的行）。
+    Pair(usize, usize),
+    /// 折叠掉的相同行：从 `start` 开始共 `len` 行，点它展开。
     Gap { start: usize, len: usize },
+    /// 已经展开的相同行段：`start` 与 `len` 和对应的 `Gap` 一样，点它收回折叠态。
+    /// 没有这条，展开一大段之后就再也收不回去，只能靠工具栏「收起全部」。
+    Fold { start: usize, len: usize },
+    /// 大段分批展开时，这一批后面还剩的那些相同行：`shown` 行已经铺出来，
+    /// `total` 是这个折叠段一共有多少行。点它再铺一批，不必一次把几千行全塞进列表。
+    More {
+        start: usize,
+        shown: usize,
+        total: usize,
+    },
+}
+
+/// 把「左一行 + 右一行」的改动配成同一视觉行：一段里连续的 `Removed` 块与
+/// 紧随其后的 `Added` 块按顺序逐行配对（与行内字符高亮用的是同一套配对顺序），
+/// 多出来的一侧照原样单独占一行。配不上的单侧行不丢，只是左右各自显示。
+pub fn pair_sections(lines: &[DiffLine], rows: Vec<SectionRow>) -> Vec<SectionRow> {
+    let mut out: Vec<SectionRow> = Vec::with_capacity(rows.len());
+    let mut i = 0;
+    while i < rows.len() {
+        let mut left: Vec<usize> = Vec::new();
+        while let Some(SectionRow::Line(ix)) = rows.get(i + left.len()) {
+            match lines.get(*ix).map(|line| line.kind) {
+                Some(LineKind::Removed) => left.push(*ix),
+                _ => break,
+            }
+        }
+        if left.is_empty() {
+            out.push(rows[i]);
+            i += 1;
+            continue;
+        }
+        let mut right: Vec<usize> = Vec::new();
+        while let Some(SectionRow::Line(ix)) = rows.get(i + left.len() + right.len()) {
+            match lines.get(*ix).map(|line| line.kind) {
+                Some(LineKind::Added) => right.push(*ix),
+                _ => break,
+            }
+        }
+        let pairs = left.len().min(right.len());
+        for k in 0..pairs {
+            out.push(SectionRow::Pair(left[k], right[k]));
+        }
+        for ix in left.iter().skip(pairs) {
+            out.push(SectionRow::Line(*ix));
+        }
+        for ix in right.iter().skip(pairs) {
+            out.push(SectionRow::Line(*ix));
+        }
+        i += left.len() + right.len();
+    }
+    out
 }
 
 /// 把逐行差异折成分段：差异行前后各留 `context` 行，中间大段相同折叠成 `Gap`。
-/// `expanded` 里记着已展开的折叠段起点，那些段照原样展开。
-pub fn sections(lines: &[DiffLine], context: usize, expanded: &HashSet<usize>) -> Vec<SectionRow> {
+/// `expanded` 里记着已展开的折叠段起点与**已经铺出多少行**（大段分批展开用），
+/// 那些段从段首铺到那个行数，后面还有剩的就再给一行 `More` 让人接着展开。
+pub fn sections(
+    lines: &[DiffLine],
+    context: usize,
+    expanded: &HashMap<usize, usize>,
+) -> Vec<SectionRow> {
     let mut keep = vec![false; lines.len()];
     let mut has_diff = false;
     for (ix, line) in lines.iter().enumerate() {
-        if line.kind == LineKind::Same {
+        if !line.kind.is_change() {
             continue;
         }
         has_diff = true;
@@ -184,9 +319,20 @@ pub fn sections(lines: &[DiffLine], context: usize, expanded: &HashSet<usize>) -
             ix += 1;
         }
         let len = ix - start;
-        if expanded.contains(&start) {
-            for at in start..start + len {
+        if let Some(shown) = expanded.get(&start).copied() {
+            // 段首先给一条「收起」把手：展开一大段之后还能原地收回去。
+            out.push(SectionRow::Fold { start, len });
+            let shown = shown.min(len);
+            for at in start..start + shown {
                 out.push(SectionRow::Line(at));
+            }
+            // 这批没铺完：留一行「继续展开」，剩下的不硬塞进列表。
+            if shown < len {
+                out.push(SectionRow::More {
+                    start,
+                    shown,
+                    total: len,
+                });
             }
         } else {
             out.push(SectionRow::Gap { start, len });
@@ -197,7 +343,12 @@ pub fn sections(lines: &[DiffLine], context: usize, expanded: &HashSet<usize>) -
 
 /// Line-by-line view of two files: unchanged lines line up, removed lines sit on
 /// the left number, added lines on the right one.
-pub fn build_diff(left: &Path, right: &Path, algorithm: Align) -> FileDiff {
+pub fn build_diff(
+    left: &Path,
+    right: &Path,
+    algorithm: Align,
+    opts: &fc_core::DiffOptions,
+) -> FileDiff {
     let left_file = TextFile::open(left);
     let right_file = TextFile::open(right);
 
@@ -258,7 +409,26 @@ pub fn build_diff(left: &Path, right: &Path, algorithm: Align) -> FileDiff {
         .collect();
 
     let truncated = left_lines.len() > ALIGN_LIMIT || right_lines.len() > ALIGN_LIMIT;
-    diff_from_lines(left_lines, right_lines, truncated, algorithm)
+    let mut diff = diff_from_lines(left_lines, right_lines, truncated, algorithm, opts);
+
+    // 逐行全同、只有「末尾有没有换行」不同。目录视图按字节数判它是「不同」，
+    // 文件视图若说「完全相同」，用户两边看到的结论就打架了。
+    let ending = FinalNewline::of(&left_file, &right_file);
+    if ending.differs() {
+        let word = |has: bool| if has { "有" } else { "无" };
+        diff.summary = format!(
+            "末尾换行不同 · 左{} / 右{} · {}",
+            word(ending.left),
+            word(ending.right),
+            diff.summary
+        );
+        diff.lines.push(note(format!(
+            "末尾换行不同：左侧{}、右侧{} —— 每行内容一样，只差文件最后一个换行符",
+            word(ending.left),
+            word(ending.right)
+        )));
+    }
+    diff
 }
 
 /// 把两段文本按行对齐成 `FileDiff`；Word 段落、docx 正文等非纯文本来源也走这里。
@@ -267,12 +437,13 @@ pub fn diff_from_lines(
     right_lines: Vec<String>,
     truncated: bool,
     algorithm: Align,
+    opts: &fc_core::DiffOptions,
 ) -> FileDiff {
     let (left_lines, right_lines) = (trim_tail(left_lines), trim_tail(right_lines));
     let left_slice = &left_lines[..left_lines.len().min(ALIGN_LIMIT)];
     let right_slice = &right_lines[..right_lines.len().min(ALIGN_LIMIT)];
 
-    let mut lines = align(left_slice, right_slice, algorithm);
+    let mut lines = align(left_slice, right_slice, algorithm, opts);
     pair_inline(&mut lines);
     if truncated {
         lines.push(note(format!(
@@ -287,22 +458,39 @@ pub fn diff_from_lines(
 
     let added = lines.iter().filter(|l| l.kind == LineKind::Added).count();
     let removed = lines.iter().filter(|l| l.kind == LineKind::Removed).count();
+    let minor = lines.iter().filter(|l| l.kind == LineKind::Minor).count();
 
-    FileDiff {
-        summary: format!(
+    let summary = if minor > 0 {
+        format!(
+            "左 {} 行 / 右 {} 行 · 相同 {}，删除 {}，新增 {}，次要 {}",
+            left_lines.len(),
+            right_lines.len(),
+            lines.len() - added - removed - minor,
+            removed,
+            added,
+            minor
+        )
+    } else {
+        format!(
             "左 {} 行 / 右 {} 行 · 相同 {}，删除 {}，新增 {}",
             left_lines.len(),
             right_lines.len(),
             lines.len() - added - removed,
             removed,
             added
-        ),
-        lines,
-    }
+        )
+    };
+
+    FileDiff { summary, lines }
 }
 
 /// 大文件：只读开头 1 MB 参与对比，避免把 1 GB 级文本整份铺成行数组。
-pub fn diff_head(left: &Path, right: &Path, algorithm: Align) -> FileDiff {
+pub fn diff_head(
+    left: &Path,
+    right: &Path,
+    algorithm: Align,
+    opts: &fc_core::DiffOptions,
+) -> FileDiff {
     let read_head = |path: &Path| -> Option<Vec<String>> {
         use std::io::Read as _;
         let file = std::fs::File::open(path).ok()?;
@@ -317,7 +505,7 @@ pub fn diff_head(left: &Path, right: &Path, algorithm: Align) -> FileDiff {
     };
     let left_lines = read_head(left).unwrap_or_default();
     let right_lines = read_head(right).unwrap_or_default();
-    let mut diff = diff_from_lines(left_lines, right_lines, false, algorithm);
+    let mut diff = diff_from_lines(left_lines, right_lines, false, algorithm, opts);
     diff.summary = format!("{ALIGN_LIMIT} 行以内 · {}", diff.summary);
     diff.lines.push(note(format!(
         "文件较大，界面只对比开头 {ALIGN_LIMIT} 行；整份比较请用 fcmp 命令行或 --mapped"
@@ -335,12 +523,44 @@ fn trim_tail(mut lines: Vec<String>) -> Vec<String> {
 
 /// 按行对齐：算法交给 `fc_core::align`（标准 LCS / Myers / Patience），这里只把
 /// `(左行号, 右行号, 标签)` 翻成带文本的 `DiffLine`。
-fn align(left: &[String], right: &[String], algorithm: Align) -> Vec<DiffLine> {
-    fc_core::align::align_lines(left, right, algorithm)
+///
+/// 开了忽略空白 / 大小写时，配对用归一化后的行，文本仍取原文；配上对而原文
+/// 不同的那几行就是「次要差异」（`LineKind::Minor`）。
+fn align(
+    left: &[String],
+    right: &[String],
+    algorithm: Align,
+    opts: &fc_core::DiffOptions,
+) -> Vec<DiffLine> {
+    let plain = opts.plain();
+    let (left_keys, right_keys);
+    let (left_pick, right_pick): (&[String], &[String]) = if plain {
+        (left, right)
+    } else {
+        left_keys = left
+            .iter()
+            .map(|line| fc_core::diff::normalized_line(line, opts).into_owned())
+            .collect::<Vec<_>>();
+        right_keys = right
+            .iter()
+            .map(|line| fc_core::diff::normalized_line(line, opts).into_owned())
+            .collect::<Vec<_>>();
+        (&left_keys, &right_keys)
+    };
+
+    fc_core::align::align_lines(left_pick, right_pick, algorithm)
         .into_iter()
         .map(|(left_no, right_no, tag)| {
             let (kind, text) = match tag {
-                fc_core::align::LineTag::Same => (LineKind::Same, left[left_no.unwrap()].clone()),
+                fc_core::align::LineTag::Same => {
+                    let (l, r) = (left_no.unwrap(), right_no.unwrap());
+                    let kind = if left[l] == right[r] {
+                        LineKind::Same
+                    } else {
+                        LineKind::Minor
+                    };
+                    (kind, left[l].clone())
+                }
                 fc_core::align::LineTag::Removed => {
                     (LineKind::Removed, left[left_no.unwrap()].clone())
                 }
@@ -358,6 +578,45 @@ fn align(left: &[String], right: &[String], algorithm: Align) -> Vec<DiffLine> {
         })
         .collect()
 }
+/// 手动对齐（O10）：把用户点名的「左第 L 行 ↔ 右第 R 行」摆成相邻的两行。
+///
+/// 分段视图本来就会把紧挨着的「左删 + 右增」配成同一个 `Pair` 行，所以这里只需要
+/// 把那两行挪到一起：同一个 hunk、一行显示、概览条刻度与 ▲▼ 跳转自然跟着变。
+/// 已经对上的行（`Same`）、或者不是「删 / 增」的组合一律不动，挪不动就如实跳过。
+/// 返回成功移动的条数。
+pub fn apply_pins(diff: &mut FileDiff, pins: &[(usize, usize)]) -> usize {
+    let mut moved = 0usize;
+    for &(left0, right0) in pins {
+        let Some(li) = diff.lines.iter().position(|line| {
+            line.left_no == Some(left0 + 1)
+                && matches!(line.kind, LineKind::Removed | LineKind::Same)
+        }) else {
+            continue;
+        };
+        let Some(ri) = diff.lines.iter().position(|line| {
+            line.right_no == Some(right0 + 1)
+                && matches!(line.kind, LineKind::Added | LineKind::Same)
+        }) else {
+            continue;
+        };
+        if li == ri
+            || diff.lines[li].kind != LineKind::Removed
+            || diff.lines[ri].kind != LineKind::Added
+        {
+            continue;
+        }
+        let right = diff.lines.remove(ri);
+        let at = if ri < li { li - 1 } else { li };
+        diff.lines.insert(at + 1, right);
+        moved += 1;
+    }
+    if moved > 0 {
+        // 顺序变了，行内字符高亮得按新的配对重算。
+        pair_inline(&mut diff.lines);
+    }
+    moved
+}
+
 fn note(text: String) -> DiffLine {
     DiffLine {
         left_no: None,
@@ -420,11 +679,40 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_final_newline_is_called_out() {
+        let left = temp_file("end-l", "a\nb\nc\n");
+        let right = temp_file("end-r", "a\nb\nc");
+
+        let diff = build_diff(
+            &left,
+            &right,
+            Align::Standard,
+            &fc_core::DiffOptions::default(),
+        );
+
+        // 每行都一样，不能凭空造出「新增/删除」行，必须靠一行提示说清楚。
+        assert!(diff.lines.iter().all(|line| line.kind != LineKind::Added));
+        assert!(diff.lines.iter().all(|line| line.kind != LineKind::Removed));
+        let tail = diff.lines.last().expect("末尾提示");
+        assert_eq!(tail.kind, LineKind::Note);
+        assert!(tail.text.contains("末尾换行不同"), "{}", tail.text);
+        assert!(diff.summary.starts_with("末尾换行不同"), "{}", diff.summary);
+
+        let _ = std::fs::remove_file(left);
+        let _ = std::fs::remove_file(right);
+    }
+
+    #[test]
     fn a_changed_line_shows_on_both_sides() {
         let left = temp_file("l", "one\ntwo\nthree\n");
         let right = temp_file("r", "one\nTWO\nthree\n");
 
-        let diff = build_diff(&left, &right, Align::Standard);
+        let diff = build_diff(
+            &left,
+            &right,
+            Align::Standard,
+            &fc_core::DiffOptions::default(),
+        );
 
         let removed: Vec<_> = diff
             .lines
@@ -453,7 +741,12 @@ mod tests {
         let left = temp_file("big-l", &big);
         let right = temp_file("big-r", &big.replace("tail", "TAIL"));
 
-        let diff = diff_head(&left, &right, Align::Standard);
+        let diff = diff_head(
+            &left,
+            &right,
+            Align::Standard,
+            &fc_core::DiffOptions::default(),
+        );
 
         assert!(diff.summary.starts_with("2000 行以内"), "{}", diff.summary);
         assert!(
@@ -473,7 +766,12 @@ mod tests {
     fn equal_files_line_up() {
         let left = temp_file("same-l", "a\nb\n");
         let right = temp_file("same-r", "a\nb\n");
-        let diff = build_diff(&left, &right, Align::Standard);
+        let diff = build_diff(
+            &left,
+            &right,
+            Align::Standard,
+            &fc_core::DiffOptions::default(),
+        );
         assert_eq!(diff.lines.len(), 2);
         assert!(diff.lines.iter().all(|line| line.kind == LineKind::Same));
         assert_eq!(diff.lines[1].left_no, Some(2));
@@ -501,7 +799,7 @@ mod tests {
         lines.push(line(LineKind::Added, "new"));
         lines.extend((0..10).map(|ix| line(LineKind::Same, &format!("t{ix}"))));
 
-        let rows = sections(&lines, 2, &HashSet::new());
+        let rows = sections(&lines, 2, &HashMap::new());
 
         let gaps: Vec<_> = rows
             .iter()
@@ -514,6 +812,12 @@ mod tests {
         // 差异行本身与前后各 2 行上下文都要留着。
         assert!(rows.contains(&SectionRow::Line(10)));
         assert!(rows.contains(&SectionRow::Line(8)));
+        // 折叠态没有「收起」把手。
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row, SectionRow::Fold { .. }))
+        );
     }
 
     #[test]
@@ -522,11 +826,51 @@ mod tests {
             .map(|ix| line(LineKind::Same, &format!("s{ix}")))
             .collect();
         lines.push(line(LineKind::Added, "new"));
-        let mut expanded = HashSet::new();
-        expanded.insert(0);
+        let mut expanded = HashMap::new();
+        expanded.insert(0, usize::MAX);
         let rows = sections(&lines, 0, &expanded);
-        assert_eq!(rows.first(), Some(&SectionRow::Line(0)));
+        // 段首是「收起」把手，接着才是展开的相同行；铺完了就没有「继续展开」。
+        assert_eq!(rows.first(), Some(&SectionRow::Fold { start: 0, len: 6 }));
+        assert_eq!(rows.get(1), Some(&SectionRow::Line(0)));
         assert_eq!(rows.last(), Some(&SectionRow::Line(6)));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row, SectionRow::More { .. }))
+        );
+    }
+
+    #[test]
+    fn a_long_gap_opens_in_batches() {
+        // 200 行一铺：铺到哪、剩下多少都要说清楚，剩下的一次都不铺。
+        let mut lines: Vec<DiffLine> = (0..1000)
+            .map(|ix| line(LineKind::Same, &format!("s{ix}")))
+            .collect();
+        // 末尾一行差异，前面 1000 行才会成为一个真的折叠段。
+        lines.push(line(LineKind::Added, "new"));
+        let mut expanded = HashMap::new();
+        expanded.insert(0, 200);
+        let rows = sections(&lines, 0, &expanded);
+        // 段首把手 + 200 行 + 「继续展开」+ 末尾那行差异。
+        assert_eq!(
+            rows.first(),
+            Some(&SectionRow::Fold {
+                start: 0,
+                len: 1000
+            })
+        );
+        assert_eq!(rows.get(1), Some(&SectionRow::Line(0)));
+        assert_eq!(rows.get(200), Some(&SectionRow::Line(199)));
+        assert_eq!(
+            rows.get(201),
+            Some(&SectionRow::More {
+                start: 0,
+                shown: 200,
+                total: 1000
+            })
+        );
+        assert_eq!(rows.last(), Some(&SectionRow::Line(1000)));
+        assert_eq!(rows.len(), 203);
     }
 
     #[test]
@@ -534,8 +878,142 @@ mod tests {
         let lines: Vec<DiffLine> = (0..20)
             .map(|ix| line(LineKind::Same, &format!("s{ix}")))
             .collect();
-        let rows = sections(&lines, 3, &HashSet::new());
+        let rows = sections(&lines, 3, &HashMap::new());
         assert_eq!(rows.len(), 20);
         assert!(rows.iter().all(|row| matches!(row, SectionRow::Line(_))));
+    }
+
+    #[test]
+    fn a_changed_line_is_one_row_on_both_sides() {
+        // 一句改动 = 左删一行 + 右增一行，配对后只占一个视觉行。
+        let lines = vec![
+            line(LineKind::Same, "same"),
+            line(LineKind::Removed, "old"),
+            line(LineKind::Added, "new"),
+            line(LineKind::Same, "tail"),
+        ];
+        let flat: Vec<SectionRow> = (0..lines.len()).map(SectionRow::Line).collect();
+        let rows = pair_sections(&lines, flat);
+        assert_eq!(
+            rows,
+            vec![
+                SectionRow::Line(0),
+                SectionRow::Pair(1, 2),
+                SectionRow::Line(3),
+            ]
+        );
+    }
+
+    #[test]
+    fn unequal_blocks_pair_what_they_can_and_keep_the_rest() {
+        // 左侧删两行、右侧增一行：配一对，剩下那行单独占一行（不能丢）。
+        let lines = vec![
+            line(LineKind::Removed, "old-1"),
+            line(LineKind::Removed, "old-2"),
+            line(LineKind::Added, "new-1"),
+        ];
+        let flat: Vec<SectionRow> = (0..lines.len()).map(SectionRow::Line).collect();
+        let rows = pair_sections(&lines, flat);
+        assert_eq!(rows, vec![SectionRow::Pair(0, 2), SectionRow::Line(1)]);
+
+        // 反过来：增两行、删一行。
+        let lines = vec![
+            line(LineKind::Removed, "old"),
+            line(LineKind::Added, "new-1"),
+            line(LineKind::Added, "new-2"),
+        ];
+        let flat: Vec<SectionRow> = (0..lines.len()).map(SectionRow::Line).collect();
+        let rows = pair_sections(&lines, flat);
+        assert_eq!(rows, vec![SectionRow::Pair(0, 1), SectionRow::Line(2)]);
+    }
+
+    #[test]
+    fn pins_pull_a_named_pair_into_one_row() {
+        // 左侧删两行、右侧增两行，本来按顺序配成 (0,1)(2,3)；手动点名 (0,3) 之后
+        // 左 0 与右 3 必须落成一行，剩下两行照旧各占一行（数量不能丢）。
+        let mut lines = vec![
+            DiffLine {
+                left_no: Some(1),
+                right_no: None,
+                kind: LineKind::Removed,
+                text: "old-1".into(),
+                segments: None,
+            },
+            DiffLine {
+                left_no: Some(2),
+                right_no: None,
+                kind: LineKind::Removed,
+                text: "old-2".into(),
+                segments: None,
+            },
+            DiffLine {
+                left_no: None,
+                right_no: Some(1),
+                kind: LineKind::Added,
+                text: "new-1".into(),
+                segments: None,
+            },
+            DiffLine {
+                left_no: None,
+                right_no: Some(2),
+                kind: LineKind::Added,
+                text: "new-2".into(),
+                segments: None,
+            },
+        ];
+        let mut diff = FileDiff {
+            lines: std::mem::take(&mut lines),
+            summary: String::new(),
+        };
+        assert_eq!(apply_pins(&mut diff, &[(0, 1)]), 1);
+
+        let flat: Vec<SectionRow> = (0..diff.lines.len()).map(SectionRow::Line).collect();
+        let rows = pair_sections(&diff.lines, flat);
+        assert!(
+            rows.contains(&SectionRow::Pair(0, 1)),
+            "左第 1 行要和右第 2 行组成一行：{rows:?}"
+        );
+        assert_eq!(diff.lines.len(), 4, "只换顺序，不增不减");
+        // 找到不着的行号：跳过，不报错、不改动。
+        assert_eq!(apply_pins(&mut diff, &[(99, 99)]), 0);
+        // 两侧本来就对上的行（Same）：不用钉，也不挪。
+        let mut same = FileDiff {
+            lines: vec![DiffLine {
+                left_no: Some(1),
+                right_no: Some(1),
+                kind: LineKind::Same,
+                text: "same".into(),
+                segments: None,
+            }],
+            summary: String::new(),
+        };
+        assert_eq!(apply_pins(&mut same, &[(0, 0)]), 0);
+    }
+
+    #[test]
+    fn gaps_and_notes_are_left_alone_when_pairing() {
+        let lines = vec![
+            line(LineKind::Same, "same"),
+            line(LineKind::Note, "note"),
+            line(LineKind::Removed, "old"),
+            line(LineKind::Added, "new"),
+        ];
+        let flat = vec![
+            SectionRow::Line(0),
+            SectionRow::Line(1),
+            SectionRow::Line(2),
+            SectionRow::Line(3),
+            SectionRow::Gap { start: 4, len: 9 },
+        ];
+        let rows = pair_sections(&lines, flat);
+        assert_eq!(
+            rows,
+            vec![
+                SectionRow::Line(0),
+                SectionRow::Line(1),
+                SectionRow::Pair(2, 3),
+                SectionRow::Gap { start: 4, len: 9 },
+            ]
+        );
     }
 }

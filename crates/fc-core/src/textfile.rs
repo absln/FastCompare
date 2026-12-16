@@ -156,6 +156,12 @@ impl TextFile {
         self.line_starts.len()
     }
 
+    /// 文件最后一个字节是不是换行符。`a\nb\nc` 与 `a\nb\nc\n` 的行数、每行文本
+    /// 都一样，区别只在这里——不单独判断就会把两份不同的文件判成「完全相同」。
+    pub fn ends_with_newline(&self) -> bool {
+        matches!(self.bytes().last(), Some(b'\n' | b'\r'))
+    }
+
     /// Byte span of line `idx`, terminators excluded.
     pub fn line_span(&self, idx: usize) -> (usize, usize) {
         let slice = self.bytes();
@@ -291,6 +297,12 @@ pub fn rewrite_text(path: &Path, text: &str) -> std::result::Result<(), String> 
 }
 
 fn ends_with_newline(path: &Path) -> bool {
+    ends_with_newline_on_disk(path)
+}
+
+/// 只看最后一个字节，判断文件是不是以换行结束。流式比较那条路上没有
+/// `TextFile`，用它补同一份判断。
+pub fn ends_with_newline_on_disk(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = File::open(path) else {
         return false;

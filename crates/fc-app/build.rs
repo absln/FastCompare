@@ -9,6 +9,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/fcmp.ico");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // 固定 PE 头里的时间戳与校验和：同一份源码反复构建得到同一个 SHA-256，
+        // 发布包才能用哈希自证"没被改过"。默认链接会写入构建时刻，哈希每次都变。
+        println!("cargo:rustc-link-arg=/Brepro");
+
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/fcmp.ico");
         res.set("ProductName", "fcmp");
