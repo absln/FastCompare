@@ -78,6 +78,11 @@ struct Cli {
     /// The first table row is not a header (no column mapping by name)
     #[arg(long)]
     no_header: bool,
+
+    /// Pair columns by hand for `--table`, e.g. `1:3,3:1` (left:right, 1-based).
+    /// Use it when the headers were renamed, so name matching finds nothing.
+    #[arg(long)]
+    map: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1216,6 +1221,11 @@ fn table_options(cli: &Cli) -> fc_core::table::TableOptions {
         tolerance: cli.tolerance.abs(),
         has_header: !cli.no_header,
         ignore_case: cli.ignore_case,
+        map: cli
+            .map
+            .as_deref()
+            .map(fc_core::table::parse_column_map)
+            .unwrap_or_default(),
     }
 }
 
@@ -1229,10 +1239,17 @@ fn table_settings_line(opts: &fc_core::table::TableOptions) -> String {
     } else {
         String::new()
     };
-    let header = if opts.has_header {
-        "，按表头映射列"
+    let header = if !opts.map.is_empty() {
+        let pairs: Vec<String> = opts
+            .map
+            .iter()
+            .map(|(left, right)| format!("{}:{}", left + 1, right + 1))
+            .collect();
+        format!("，列映射 {}", pairs.join(","))
+    } else if opts.has_header {
+        "，按表头映射列".to_string()
     } else {
-        "，按列位置映射"
+        "，按列位置映射".to_string()
     };
     format!("对齐：{key}{tolerance}{header}\n")
 }

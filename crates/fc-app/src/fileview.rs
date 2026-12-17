@@ -125,12 +125,14 @@ pub struct GridData {
     pub summary: String,
 }
 
-/// 表格对齐设置（O5）：主键列（0 起）、数值容差，以及 xlsx 看第几张工作表（0 起）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// 表格对齐设置（O5）：主键列（0 起）、数值容差、看第几张工作表（0 起），
+/// 以及用户手工指定的列映射（`(左列, 右列)`，0 起；空 = 按表头名 / 位置自动）。
+#[derive(Debug, Clone, PartialEq)]
 pub struct TableMode {
     pub key: usize,
     pub tolerance: f64,
     pub sheet: usize,
+    pub map: Vec<(usize, usize)>,
 }
 
 /// 读一张表：xlsx / xlsm 走 office 解出的网格，其余按分隔符文本解析。
@@ -241,6 +243,7 @@ pub fn table_view(
         tolerance: mode.tolerance,
         has_header: true,
         ignore_case: opts.ignore_case,
+        map: mode.map.clone(),
     };
     let table_diff = fc_core::table::compare(&left_table, &right_table, &table_opts);
     let (left_aligned, right_aligned) =
@@ -287,6 +290,7 @@ pub fn table_grid(
         tolerance: mode.tolerance,
         has_header: true,
         ignore_case: opts.ignore_case,
+        map: mode.map.clone(),
     };
     let table_diff = fc_core::table::compare(&left_table, &right_table, &table_opts);
     let summary = table_summary(&left_sheet, &right_sheet, right_matched, mode, &table_diff);
@@ -317,6 +321,7 @@ pub fn sheet_counts(
         tolerance: mode.tolerance,
         has_header: true,
         ignore_case,
+        map: mode.map.clone(),
     };
     let mut out = Vec::new();
     for (ix, (name, mut left_table)) in left_sheets.into_iter().enumerate() {
@@ -739,6 +744,7 @@ mod tests {
                 key: 0,
                 tolerance: 0.01,
                 sheet: 0,
+                map: Vec::new(),
             },
             Align::Standard,
             &fc_core::DiffOptions::default(),
@@ -783,6 +789,7 @@ mod tests {
                 key: 0,
                 tolerance: 0.0,
                 sheet: 0,
+                map: Vec::new(),
             },
             Align::Standard,
             &fc_core::DiffOptions::default(),
@@ -842,6 +849,7 @@ mod tests {
             key: 0,
             tolerance: 0.0,
             sheet,
+            map: Vec::new(),
         };
         let first = table_view(
             &left,
@@ -936,6 +944,7 @@ mod tests {
             key: 0,
             tolerance: 0.0,
             sheet: 0,
+            map: Vec::new(),
         };
         let opts = fc_core::DiffOptions::default();
         let FileView::Lines { diff, .. } = table_view(&left, &right, &mode, Align::Standard, &opts)
@@ -992,6 +1001,7 @@ mod tests {
                 key: 0,
                 tolerance: 0.0,
                 sheet: 0,
+                map: Vec::new(),
             },
             &fc_core::DiffOptions::default(),
         ) {

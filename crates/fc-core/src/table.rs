@@ -285,6 +285,9 @@ pub struct TableOptions {
     pub has_header: bool,
     /// 主键比较忽略大小写。
     pub ignore_case: bool,
+    /// 用户指定的列映射（左列, 右列，0 起）。空 = 自动：有表头按表头名配，否则按位置。
+    /// 表头被改过名（`金额` ↔ `Amount`）时自动配不上，就靠这一条手工指。
+    pub map: Vec<(usize, usize)>,
 }
 
 impl Default for TableOptions {
@@ -294,6 +297,7 @@ impl Default for TableOptions {
             tolerance: 0.0,
             has_header: true,
             ignore_case: false,
+            map: Vec::new(),
         }
     }
 }
@@ -522,8 +526,68 @@ fn number_of(text: &str) -> Option<f64> {
     body.parse::<f64>().ok().map(|value| value * scale)
 }
 
-/// 列映射：有表头就按表头名配对（列顺序不同也对得上），否则按位置。
-fn map_columns(left: &Table, right: &Table) -> Vec<(Option<usize>, Option<usize>)> {
+/// 解析手写的列映射（`1:3, 3:1`，1 起，逗号 / 分号 / 空格分隔）成 `(左列, 右列)`（0 起）。
+/// 只认成对的正整数：写错的、单侧的、0 起的一律丢掉（返回空 = 按自动对齐）。
+pub fn parse_column_map(text: &str) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for piece in text.split([';', ',', ' ', '\t']) {
+        let piece = piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let Some((left, right)) = piece.split_once(':') else {
+            continue;
+        };
+        let (Ok(left), Ok(right)) = (left.trim().parse::<usize>(), right.trim().parse::<usize>())
+        else {
+            continue;
+        };
+        if left == 0 || right == 0 {
+            continue;
+        }
+        let pair = (left - 1, right - 1);
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+    out
+}
+
+/// 列映射：用户指定了就用指定的（左列 ↔ 右列，越界或重复的丢掉），
+/// 没指定才按表头名配（列顺序不同也对得上），否则按位置。
+fn map_columns(
+    left: &Table,
+    right: &Table,
+    explicit: &[(usize, usize)],
+) -> Vec<(Option<usize>, Option<usize>)> {
+    if !explicit.is_empty() {
+        let (lc, rc) = (left.column_count(), right.column_count());
+        let mut used_l = vec![false; lc];
+        let mut used_r = vec![false; rc];
+        let mut pairs: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+        for &(l, r) in explicit {
+            if l >= lc || r >= rc || used_l[l] || used_r[r] {
+                continue;
+            }
+            used_l[l] = true;
+            used_r[r] = true;
+            pairs.push((Some(l), Some(r)));
+        }
+        // 一条都没留下（全越界 / 全重复）就当没指定，别把整张表比成空的。
+        if !pairs.is_empty() {
+            for (l, used) in used_l.iter().enumerate() {
+                if !used {
+                    pairs.push((Some(l), None));
+                }
+            }
+            for (r, used) in used_r.iter().enumerate() {
+                if !used {
+                    pairs.push((None, Some(r)));
+                }
+            }
+            return pairs;
+        }
+    }
     let (lh, rh) = (left.header(), right.header());
     if left.has_header && right.has_header && !lh.is_empty() && !rh.is_empty() {
         let mut used = vec![false; rh.len()];
@@ -595,7 +659,7 @@ fn key_value(row: &[String], key: Option<usize>, ignore_case: bool) -> String {
 
 /// 按主键（或行位置）把两侧的行配对，再逐格比。
 pub fn compare(left: &Table, right: &Table, opts: &TableOptions) -> TableDiff {
-    let columns = map_columns(left, right);
+    let columns = map_columns(left, right, &opts.map);
     let mut diff = TableDiff {
         left_header: left.header(),
         right_header: right.header(),
@@ -985,6 +1049,119 @@ mod tests {
         let diff = compare(&left, &right, &opts);
         assert_eq!(diff.different, 0, "{:?}", diff.rows);
         assert_eq!(diff.columns, vec![(Some(0), Some(1)), (Some(1), Some(0))]);
+    }
+
+    #[test]
+    fn a_column_map_is_read_from_what_people_type() {
+        // 用户会写成 `1:3, 3:1` / `1:3 3:1` / `1:1;2:2`——只认成对的正整数，1 起。
+        assert_eq!(
+            parse_column_map("1:3, 3:1"),
+            vec![(0, 2), (2, 0)],
+            "逗号分隔、1 起"
+        );
+        assert_eq!(parse_column_map(" 1:2  2:1 "), vec![(0, 1), (1, 0)]);
+        assert_eq!(parse_column_map("1:1;2:2"), vec![(0, 0), (1, 1)]);
+        assert_eq!(parse_column_map("1:1, 1:1"), vec![(0, 0)], "重复的只留一条");
+        assert!(
+            parse_column_map("0:1 1:0").is_empty(),
+            "0 不是合法列号（1 起）"
+        );
+        assert!(parse_column_map("abc : x").is_empty());
+        assert!(parse_column_map("1").is_empty(), "只有一侧不算一对");
+        assert!(parse_column_map("").is_empty(), "留空 = 自动");
+    }
+
+    #[test]
+    fn an_explicit_map_beats_the_header_names() {
+        // 表头被改过名（中文 ↔ 英文）：自动按名字配不上，手工指定 1↔1、2↔2 之后
+        // 只有真正不同的那一格算差异，列顺序也能反着指。
+        let left = table("id,金额,备注\n1,10,ok\n2,20,no\n");
+        let right = table("id,Amount,Note\n1,10,ok\n2,21,no\n");
+        let auto = compare(
+            &left,
+            &right,
+            &TableOptions {
+                key: Some(0),
+                ..TableOptions::default()
+            },
+        );
+        assert!(
+            auto.different > 1,
+            "名字配不上时应该一片红：{:?}",
+            auto.columns
+        );
+        let mapped = compare(
+            &left,
+            &right,
+            &TableOptions {
+                key: Some(0),
+                map: vec![(0, 0), (1, 1), (2, 2)],
+                ..TableOptions::default()
+            },
+        );
+        assert_eq!(
+            mapped.columns,
+            vec![(Some(0), Some(0)), (Some(1), Some(1)), (Some(2), Some(2))]
+        );
+        assert_eq!(mapped.different, 1, "{:?}", mapped.rows);
+        // 反着指也能对上（左 1 列是金额，右 2 列才是 Amount）。
+        let flipped = compare(
+            &left,
+            &right,
+            &TableOptions {
+                key: Some(0),
+                map: vec![(0, 0), (1, 2), (2, 1)],
+                ..TableOptions::default()
+            },
+        );
+        assert_eq!(
+            flipped.columns,
+            vec![(Some(0), Some(0)), (Some(1), Some(2)), (Some(2), Some(1))]
+        );
+    }
+
+    #[test]
+    fn a_useless_map_falls_back_to_auto() {
+        // 全越界的映射不能把整张表比成空的：当成没指定，回到自动（按表头名 / 位置）。
+        let left = table("id,v\n1,a\n");
+        let right = table("id,v\n1,a\n");
+        let diff = compare(
+            &left,
+            &right,
+            &TableOptions {
+                key: Some(0),
+                map: vec![(9, 9), (8, 8)],
+                ..TableOptions::default()
+            },
+        );
+        assert_eq!(diff.columns, vec![(Some(0), Some(0)), (Some(1), Some(1))]);
+        assert_eq!(diff.different, 0);
+    }
+
+    #[test]
+    fn a_partly_useful_map_leaves_the_rest_unpaired() {
+        // 只指了一对：指上的按用户，剩下的当成「对面没有这一列」，不再猜。
+        let left = table("id,金额,备注\n1,10,ok\n");
+        let right = table("id,Amount,Note\n1,10,ok\n");
+        let diff = compare(
+            &left,
+            &right,
+            &TableOptions {
+                key: Some(0),
+                map: vec![(0, 0)],
+                ..TableOptions::default()
+            },
+        );
+        assert_eq!(
+            diff.columns,
+            vec![
+                (Some(0), Some(0)),
+                (Some(1), None),
+                (Some(2), None),
+                (None, Some(1)),
+                (None, Some(2)),
+            ]
+        );
     }
 
     #[test]

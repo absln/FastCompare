@@ -38,6 +38,9 @@ pub struct Rules {
     /// 数值容差：`|左 - 右| <= table_tolerance` 判为相同。
     #[serde(default)]
     pub table_tolerance: f64,
+    /// 列映射原文（`1:3, 3:1`，1 起）：表头改过名时靠它手工对列。空 = 自动。
+    #[serde(default)]
+    pub table_map: String,
     /// 目录列表是不是扁平视图（所有文件按相对路径铺成一列）。
     #[serde(default)]
     pub flat: bool,
@@ -60,6 +63,7 @@ impl Default for Rules {
             table: false,
             table_key: default_table_key(),
             table_tolerance: 0.0,
+            table_map: String::new(),
             flat: false,
         }
     }

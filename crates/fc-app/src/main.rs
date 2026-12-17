@@ -784,11 +784,14 @@ struct Fcmp {
     table_key: usize,
     /// 表格数值容差：差在这个数以内算相同。
     table_tolerance: f64,
-    /// 表格设置弹层开着，以及正在改哪个字段（0 = 主键列，1 = 容差）。
+    /// 表格设置弹层开着，以及正在改哪个字段（0 = 主键列，1 = 容差，2 = 列映射）。
     table_open: bool,
     table_field: usize,
     table_key_text: String,
     table_tol_text: String,
+    /// 用户手写的列映射原文（`1:3, 3:1`，1 起）：表头改过名、自动配不上时靠它指。
+    /// 空 = 自动（有表头按表头名配，否则按位置）。
+    table_map_text: String,
     /// xlsx 看第几张工作表（0 起），以及这份工作簿的工作表名（多张时工具栏才出切换）。
     /// `sheet_for` 记着这份名单是为哪一对文件取的——换文件才归零，切表不归零。
     sheet_index: usize,
@@ -1135,6 +1138,7 @@ impl Fcmp {
             table_field: 0,
             table_key_text: String::new(),
             table_tol_text: String::new(),
+            table_map_text: String::new(),
             sheet_index: 0,
             sheet_names: Vec::new(),
             sheet_for: String::new(),
@@ -1304,6 +1308,20 @@ impl Fcmp {
             app.table_mode = true;
             app.table_key = key.max(1) - 1;
             app.table_tolerance = tolerance.abs();
+        }
+        // 截图 / 验收用：`FCMP_DEBUG_TABLE_MAP=1:3,3:1` 直接带上手工列映射（1 起）。
+        if let Ok(spec) = std::env::var("FCMP_DEBUG_TABLE_MAP")
+            && !parse_table_map(&spec).is_empty()
+        {
+            app.table_mode = true;
+            app.table_map_text = spec.trim().to_string();
+        }
+        // 截图 / 验收用：`FCMP_DEBUG_TABLE_OPEN=1` 直接摆开表格设置弹层（光标停在列映射那行）。
+        if std::env::var("FCMP_DEBUG_TABLE_OPEN").is_ok() {
+            app.table_open = true;
+            app.table_field = 2;
+            app.table_key_text = (app.table_key + 1).to_string();
+            app.table_tol_text = format!("{}", app.table_tolerance);
         }
         let args: Vec<String> = std::env::args().skip(1).collect();
         // 资源管理器递过来的两个动词（`--left` / `--with`）各自带上路径。
@@ -2350,6 +2368,14 @@ impl Fcmp {
                         1,
                         cx,
                     ))
+                    .child(field(
+                        "列映射",
+                        "左列:右列，逗号分隔，1 起；留空 = 按表头名自动",
+                        &self.table_map_text,
+                        self.table_field == 2,
+                        2,
+                        cx,
+                    ))
                     .children(self.sheet_picker(cx))
                     .child(
                         div()
@@ -2395,12 +2421,9 @@ impl Fcmp {
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(DIM))
-                            .child("回车确认 · Tab 换一格 · Esc 关闭 · 只输入数字，小数点用 ."),
-                    ),
+                    .child(div().text_xs().text_color(rgb(DIM)).child(
+                        "回车确认 · Tab 换一格 · Esc 关闭 · 列映射写「左:右」，逗号分隔，1 起",
+                    )),
             )
             .into_any_element()
     }
@@ -4042,6 +4065,7 @@ impl Fcmp {
             table: self.table_mode,
             table_key: self.table_key + 1,
             table_tolerance: self.table_tolerance,
+            table_map: self.table_map_text.clone(),
             flat: self.flat,
         }
     }
@@ -4065,6 +4089,7 @@ impl Fcmp {
         self.table_mode = rules.table;
         self.table_key = rules.table_key.max(1) - 1;
         self.table_tolerance = rules.table_tolerance.abs();
+        self.table_map_text = rules.table_map.clone();
         self.flat = rules.flat;
     }
 
@@ -4120,6 +4145,7 @@ impl Fcmp {
             key: self.table_key,
             tolerance: self.table_tolerance,
             sheet: self.sheet_index,
+            map: parse_table_map(&self.table_map_text),
         })
     }
 
@@ -4349,6 +4375,7 @@ impl Fcmp {
             key: self.table_key,
             tolerance: self.table_tolerance,
             sheet: 0,
+            map: parse_table_map(&self.table_map_text),
         };
         let ignore_case = self.ignore_case;
         cx.spawn(async move |this, cx| {
@@ -4768,7 +4795,7 @@ impl Fcmp {
         self.remember_rules();
     }
 
-    /// 打开「表格设置」弹层：主键列与容差都从当前值回填。
+    /// 打开「表格设置」弹层：主键列、容差、列映射都从当前值回填。
     fn open_table_settings(&mut self, cx: &mut Context<Self>) {
         self.table_open = true;
         self.table_field = 0;
@@ -4781,7 +4808,7 @@ impl Fcmp {
         cx.notify();
     }
 
-    /// 提交表格设置：按当前值重算。主键列从 1 数（跟 Excel 列号一致）。
+    /// 提交表格设置：按当前值重算。主键列与列映射都从 1 数（跟 Excel 列号一致）。
     fn commit_table_settings(&mut self, cx: &mut Context<Self>) {
         let key: usize = self.table_key_text.trim().parse().unwrap_or(1).max(1);
         let tolerance = self
@@ -4790,12 +4817,29 @@ impl Fcmp {
             .parse::<f64>()
             .unwrap_or(0.0)
             .abs();
+        let map_text = self.table_map_text.trim().to_string();
+        let map = parse_table_map(&map_text);
         self.table_key = key - 1;
         self.table_tolerance = tolerance;
+        self.table_map_text = map_text.clone();
         self.table_open = false;
         self.table_mode = true;
+        let map_note = if map_text.is_empty() {
+            String::new()
+        } else if map.is_empty() {
+            // 写了但一条都认不出来：别静默按自动比，用户会以为映射生效了。
+            self.status = format!(
+                "列映射「{map_text}」认不出来（写法：左列:右列，逗号分隔，1 起），先按自动对齐"
+            )
+            .into();
+            cx.notify();
+            self.recompare_current(cx);
+            return;
+        } else {
+            format!("，列映射 {} 对", map.len())
+        };
         self.status = format!(
-            "表格对齐：按第 {key} 列主键配对{}",
+            "表格对齐：按第 {key} 列主键配对{}{map_note}",
             if tolerance > 0.0 {
                 format!("，数值容差 {tolerance}")
             } else {
@@ -10151,32 +10195,36 @@ impl Fcmp {
                 }
                 "enter" => self.commit_table_settings(cx),
                 "tab" => {
-                    self.table_field = 1 - self.table_field.min(1);
+                    self.table_field = (self.table_field + 1) % 3;
                     cx.notify();
                 }
                 "backspace" => {
-                    if self.table_field == 0 {
-                        self.table_key_text.pop();
-                    } else {
-                        self.table_tol_text.pop();
-                    }
+                    match self.table_field {
+                        0 => self.table_key_text.pop(),
+                        1 => self.table_tol_text.pop(),
+                        _ => self.table_map_text.pop(),
+                    };
                     cx.notify();
                 }
                 _ => {
                     if let Some(text) = typed_text(keystroke) {
-                        // 只收数字和小数点：主键列是整数，容差可以有小数。
-                        let filtered: String = if self.table_field == 0 {
-                            text.chars().filter(|ch| ch.is_ascii_digit()).collect()
-                        } else {
-                            text.chars()
+                        // 主键列只收数字；容差再多一个小数点；列映射收数字和 : , 空格。
+                        let filtered: String = match self.table_field {
+                            0 => text.chars().filter(|ch| ch.is_ascii_digit()).collect(),
+                            1 => text
+                                .chars()
                                 .filter(|ch| ch.is_ascii_digit() || *ch == '.')
-                                .collect()
+                                .collect(),
+                            _ => text
+                                .chars()
+                                .filter(|ch| ch.is_ascii_digit() || matches!(ch, ':' | ',' | ' '))
+                                .collect(),
                         };
                         if !filtered.is_empty() {
-                            if self.table_field == 0 {
-                                self.table_key_text.push_str(&filtered);
-                            } else {
-                                self.table_tol_text.push_str(&filtered);
+                            match self.table_field {
+                                0 => self.table_key_text.push_str(&filtered),
+                                1 => self.table_tol_text.push_str(&filtered),
+                                _ => self.table_map_text.push_str(&filtered),
                             }
                             cx.notify();
                         }
@@ -11966,12 +12014,16 @@ impl Fcmp {
                 // 所以「看第几张工作表」不在这儿加控件：切换在弹层里，
                 // 当前看的是哪张写在底部状态栏摘要里。
                 let summary = format!(
-                    "主键 {} · 容差 {}",
+                    "主键 {} · 容差 {}{}",
                     self.table_key + 1,
                     if self.table_tolerance > 0.0 {
                         format!("{}", self.table_tolerance)
                     } else {
                         "0".to_string()
+                    },
+                    match parse_table_map(&self.table_map_text).len() {
+                        0 => String::new(),
+                        n => format!(" · 映射 {n} 对"),
                     }
                 );
                 bar = bar.child(
@@ -16464,6 +16516,12 @@ fn grid_col_at(cols: &[f32], x: f32) -> Option<(usize, f32)> {
         left += width;
     }
     None
+}
+
+/// 把用户手写的列映射解析成 `(左列, 右列)`（0 起）—— 语法归 `fc-core`，
+/// 界面只管把原文传下去（`1:3, 3:1`，1 起，逗号 / 空格分隔）。
+fn parse_table_map(text: &str) -> Vec<(usize, usize)> {
+    fc_core::table::parse_column_map(text)
 }
 
 /// 网格列号 → Excel 式列字母（0 → A，26 → AA）。明细栏和改写弹窗都用它指认格子。
