@@ -1,12 +1,12 @@
 [package]
-name = "fcmp"
+name = "FastCompareCli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Command line file comparison tool (text and binary)"
 
 [[bin]]
-name = "fcmp"
+name = "FastCompareCli"
 path = "src/main.rs"
 
 [dependencies]

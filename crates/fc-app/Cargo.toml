@@ -1,11 +1,11 @@
 [package]
-name = "fcmp-gpui"
+name = "FastCompare"
 version.workspace = true
 edition = "2024"
 license.workspace = true
 
 [[bin]]
-name = "fcmp-gpui"
+name = "FastCompare"
 path = "src/main.rs"
 
 [dependencies]

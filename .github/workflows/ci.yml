@@ -39,7 +39,7 @@ jobs:
         shell: pwsh
         run: |
           cargo build --release
-          $exe = 'target/release/fcmp-gpui.exe'
+          $exe = 'target/release/FastCompare.exe'
           if (-not (Test-Path $exe)) { throw "release 产物缺失：$exe" }
           $mb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
           if ($mb -lt 5) { throw "产物体积异常：$mb MB" }

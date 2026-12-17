@@ -310,12 +310,43 @@ fn file() -> Option<PathBuf> {
     app_dir().map(|dir| dir.join("session.json"))
 }
 
-/// `%APPDATA%\fcmp`：会话与 CRC 缓存都放这里。
+/// `%APPDATA%\FastCompare`：会话与 CRC 缓存都放这里。
+/// 产品改名之前是 `%APPDATA%\fcmp`，首次启动把里面的文件搬过来，老会话不丢。
 pub fn app_dir() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?;
-    Some(base.join("fcmp"))
+    let dir = base.join("FastCompare");
+    migrate_legacy_dir(&base, &dir);
+    Some(dir)
+}
+
+/// 把 `%APPDATA%\fcmp` 里的东西搬到新目录：只复制、不删老的，搬一半崩了下次还能再来。
+fn migrate_legacy_dir(base: &std::path::Path, dir: &std::path::Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let old = base.join("fcmp");
+        if dir.exists() || !old.is_dir() {
+            return;
+        }
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&old) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let from = entry.path();
+            let Some(name) = from.file_name() else {
+                continue;
+            };
+            let to = dir.join(name);
+            if to.exists() || !from.is_file() {
+                continue;
+            }
+            let _ = std::fs::copy(&from, &to);
+        }
+    });
 }
 
 pub fn load() -> Saved {

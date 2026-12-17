@@ -26,8 +26,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
-$packageExe = Join-Path $PSScriptRoot "fcmp-gpui.exe"
-$buildExe = Join-Path $root "target\release\fcmp-gpui.exe"
+$packageExe = Join-Path $PSScriptRoot "FastCompare.exe"
+$buildExe = Join-Path $root "target\release\FastCompare.exe"
 if (-not $Exe) {
     if (Test-Path -LiteralPath $packageExe) {
         $Exe = $packageExe
@@ -37,8 +37,8 @@ if (-not $Exe) {
     }
 }
 
-$leftLabel = "选为左侧（fcmp）"
-$withLabel = "与左侧比较（fcmp）"
+$leftLabel = "选为左侧（快速比较）"
+$withLabel = "与左侧比较（快速比较）"
 # `*` would be read as a wildcard by the registry provider, so the keys are
 # handled through the .NET API instead, which takes plain literal names.
 $parents = @(
@@ -68,7 +68,7 @@ if ($Uninstall) {
 }
 
 if (-not (Test-Path -LiteralPath $Exe)) {
-    throw "找不到可执行文件：$Exe`n先构建：cargo build --release -p fcmp-gpui（产物 target\release\fcmp-gpui.exe）"
+    throw "找不到可执行文件：$Exe`n先构建：cargo build --release -p fcmp-gpui（产物 target\release\FastCompare.exe）"
 }
 $exe = (Resolve-Path -LiteralPath $Exe).Path
 

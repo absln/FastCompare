@@ -1,6 +1,6 @@
 # 快速比较（Fast Compare）
 
-跨平台文件与目录对比工具，开源 + 自用。`fcmp` 是命令行工具与二进制的名字；界面是原生的 GPUI 版（`crates/fc-app`），与 CLI 共用 Rust 引擎 `fc-core`。早期那套 Tauri + Vue 3 界面已移除（源码留 git 标签 `tauri-final`），现在只剩一套界面。
+跨平台文件与目录对比工具，开源 + 自用。对外只有两个可执行文件：`FastCompare.exe`（原生 GPUI 界面，`crates/fc-app`）与 `FastCompareCli.exe`（命令行，`crates/fc-cli`），共用 Rust 引擎 `fc-core`；crate 名仍沿用 `fcmp` / `fcmp-gpui`。早期那套 Tauri + Vue 3 界面已移除（源码留 git 标签 `tauri-final`），现在只剩一套界面。
 
 > 全部功能自研，不反编译、不复制任何商业软件（如 Beyond Compare）的代码、资源与界面，也不读取其私有格式。
 
@@ -101,8 +101,8 @@
 
 ```bash
 cargo test --workspace          # 引擎测试
-cargo build --release -p fcmp   # CLI
-cargo build --release -p fcmp-gpui   # 原生 GPUI 界面
+cargo build --release -p fcmp   # CLI → target\release\FastCompareCli.exe
+cargo build --release -p fcmp-gpui   # 原生 GPUI 界面 → target\release\FastCompare.exe
 ```
 
 需要 Rust 1.95+（写 RAR 用的 `rar-rs` 要求）。界面就是同一个二进制，不需要 Node / pnpm / WebView。
@@ -110,7 +110,7 @@ cargo build --release -p fcmp-gpui   # 原生 GPUI 界面
 直接带上两个路径启动，省去手动选择：
 
 ```powershell
-target\release\fcmp-gpui.exe path\to\old.txt path\to\new.txt
+target\release\FastCompare.exe path\to\old.txt path\to\new.txt
 ```
 
 加一个路径则是「与左侧比较」的待配状态：下次再启动一个带路径的实例，两者自动配对并在新标签里比较。
@@ -118,15 +118,15 @@ target\release\fcmp-gpui.exe path\to\old.txt path\to\new.txt
 ## CLI
 
 ```
-fcmp <left> <right> [--mode auto|text|bin]
+FastCompareCli <left> <right> [--mode auto|text|bin]
                     [--whitespace none|trailing|all]
                     [--ignore-case] [--ignore-blank]
                     [--context N] [--json] [--stats-only] [--mapped]
                     [--preview-adopt left|right]
 
-fcmp <left> <right> --dir [--json] [--stats-only]
+FastCompareCli <left> <right> --dir [--json] [--stats-only]
 
-fcmp <left> <right> --struct [--json]   # JSON / HTML / DOCX 按路径比
+FastCompareCli <left> <right> --struct [--json]   # JSON / HTML / DOCX 按路径比
 ```
 
 退出码：`0` 一致、`1` 有差异、`2` 出错，可直接用于 CI。
@@ -134,11 +134,11 @@ fcmp <left> <right> --struct [--json]   # JSON / HTML / DOCX 按路径比
 文本比较默认走流式（不映射文件，1 GB 峰值 106 MB）；`--mapped` 强制旧的映射路径，用于对照基准或复核哈希碰撞这种极端情形。
 
 ```bash
-fcmp a.txt b.txt --context 2
-fcmp a.txt b.txt --json > report.json
-fcmp a.dat b.dat --mode bin
-fcmp ./old ./new --dir
-fcmp ./old ./new.zip --dir          # 归档被当作目录展开比较
+FastCompareCli a.txt b.txt --context 2
+FastCompareCli a.txt b.txt --json > report.json
+FastCompareCli a.dat b.dat --mode bin
+FastCompareCli ./old ./new --dir
+FastCompareCli ./old ./new.zip --dir   # 归档被当作目录展开比较
 ```
 
 JSON 报告字段：`mode`、`left`/`right`（路径、大小、行数、编码、换行符）、`stats`（added / removed / changed / minor / hunks）、`hunks`（每块的 `tag` 与左右起止）。`minor` 是只差行尾空白或大小写的「次要差异」，不算内容改动但单独计数。
@@ -164,7 +164,7 @@ powershell -File scripts/install-context-menu.ps1 -Uninstall # 移除
 
 界面里不用开命令行：主页左栏「外观与系统集成」的 `右键菜单 · 安装 / 已安装 ✓` 一键装 / 卸（主题切换也在同一处，顶栏右侧不再放按钮和计数）。
 
-注册两动词：`fcmp.left`「选为左侧（fcmp）」与 `fcmp.with`「与左侧比较（fcmp）」，分别挂在 `*\shell`（文件）、`Directory\shell`（目录）、`Drive\shell`（盘符）。旧的 `fcmp`「比较两项」会在安装时删除：静态菜单不知道当前选了几项，只选一项时也会出现一个无法执行的比较项。
+注册两动词：`fcmp.left`「选为左侧（快速比较）」与 `fcmp.with`「与左侧比较（快速比较）」（注册表键名保留旧 id，升级不用重装），分别挂在 `*\shell`（文件）、`Directory\shell`（目录）、`Drive\shell`（盘符）。旧的 `fcmp`「比较两项」会在安装时删除：静态菜单不知道当前选了几项，只选一项时也会出现一个无法执行的比较项。
 
 「与左侧比较」初始用 `LegacyDisable` 隐藏。程序维护唯一的左侧待配路径：有且只有一个路径在队列里时删除 `LegacyDisable` 让它出现；配对成功、清空队列或程序退出时重新加回。因此未选左侧时只看到「选为左侧」，选过之后右键第二项才会同时看到「选为左侧」和「与左侧比较」。
 

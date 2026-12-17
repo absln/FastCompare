@@ -20,7 +20,7 @@ fn text_pair(dir: &Path) -> (PathBuf, PathBuf) {
 }
 
 fn run(args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_fcmp"))
+    let out = Command::new(env!("CARGO_BIN_EXE_FastCompareCli"))
         .args(args)
         .output()
         .unwrap();
@@ -149,7 +149,7 @@ fn table_report_pairs_rows_by_key() {
     assert!(text.contains("容差内"), "{text}");
     assert!(text.contains("左侧没有主键「4」这一行"), "{text}");
     // 内容完全一致的两张表：退出码 0，且明确说一致。
-    let out = Command::new(env!("CARGO_BIN_EXE_fcmp"))
+    let out = Command::new(env!("CARGO_BIN_EXE_FastCompareCli"))
         .args(["--table", left.to_str().unwrap(), left.to_str().unwrap()])
         .output()
         .unwrap();
@@ -251,7 +251,7 @@ fn a_missing_final_newline_is_reported_and_exits_dirty() {
     fs::write(&left, "a\nb\nc\n").unwrap();
     fs::write(&right, "a\nb\nc").unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_fcmp"))
+    let out = Command::new(env!("CARGO_BIN_EXE_FastCompareCli"))
         .args([left.to_str().unwrap(), right.to_str().unwrap()])
         .output()
         .unwrap();
@@ -271,7 +271,7 @@ fn text_summary_mentions_minor_lines() {
     let right = dir.join("right.txt");
     fs::write(&left, "let x = 1;\n").unwrap();
     fs::write(&right, "let x = 1;   \n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_fcmp"))
+    let out = Command::new(env!("CARGO_BIN_EXE_FastCompareCli"))
         .args([
             "--whitespace",
             "trailing",
@@ -405,7 +405,7 @@ fn struct_html_ignores_class_order_and_style_spacing() {
         r#"<div class="b a" style="color:red"><p>x</p></div>"#,
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_fcmp"))
+    let out = Command::new(env!("CARGO_BIN_EXE_FastCompareCli"))
         .args(["--struct", left.to_str().unwrap(), right.to_str().unwrap()])
         .output()
         .unwrap();

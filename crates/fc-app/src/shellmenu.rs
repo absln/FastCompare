@@ -35,7 +35,7 @@ pub(crate) fn last_with_state() -> i8 {
 pub fn exe_command() -> String {
     std::env::current_exe()
         .map(|path| path.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "fcmp-gpui".to_string())
+        .unwrap_or_else(|_| "FastCompare".to_string())
 }
 
 /// 界面上说「右键菜单」时按平台换个说法：资源管理器 / 文件管理器 / 访达。
@@ -77,7 +77,7 @@ pub(crate) fn nemo_action(exe: &str, legend: &str, verb: &str) -> String {
     format!(
         "[Nemo Action]\n\
          Name={legend}\n\
-         Comment=用 Fast Compare 比较\n\
+         Comment=用快速比较比一比\n\
          Exec=\"{exe}\" {verb} %F\n\
          Icon-Name=diff\n\
          Selection=s\n\
@@ -90,7 +90,7 @@ pub(crate) fn nemo_action(exe: &str, legend: &str, verb: &str) -> String {
 pub(crate) fn file_manager_script(exe: &str, legend: &str, verb: &str) -> String {
     format!(
         "#!/bin/sh\n\
-         # 由 fcmp 写入：{legend}\n\
+         # 由快速比较写入：{legend}\n\
          set -- $NAUTILUS_SCRIPT_SELECTED_FILE_PATHS\n\
          [ -n \"$1\" ] && exec \"{exe}\" {verb} \"$1\"\n\
          exit 0\n"
@@ -104,14 +104,14 @@ pub(crate) fn desktop_entry(exe: &str) -> String {
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Fast Compare\n\
-         Name[zh_CN]=Fast Compare 文件比较\n\
+         Name[zh_CN]=快速比较\n\
          Comment=文件与目录比较\n\
          Exec=\"{exe}\" %F\n\
          Icon=diff\n\
          Terminal=false\n\
          Categories=Utility;FileTools;\n\
          MimeType=all/all;all/allfiles;inode/directory;\n\
-         StartupWMClass=fcmp-gpui\n"
+         StartupWMClass=FastCompare\n"
     )
 }
 
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn the_kde_entry_carries_the_verb_and_the_files() {
-        let menu = kde_service_menu("/opt/fcmp-gpui", PICK_LEGEND, "--left");
+        let menu = kde_service_menu("/opt/FastCompare", PICK_LEGEND, "--left");
         assert!(menu.contains("ServiceTypes=KonqPopupMenu/Plugin"));
         assert!(menu.contains("--left %F"));
         assert!(menu.contains(PICK_LEGEND));
@@ -328,7 +328,7 @@ mod tests {
 
     #[test]
     fn the_nemo_action_is_a_single_selection_action() {
-        let action = nemo_action("/opt/fcmp-gpui", WITH_LEGEND, "--with");
+        let action = nemo_action("/opt/FastCompare", WITH_LEGEND, "--with");
         assert!(action.contains("[Nemo Action]"));
         assert!(action.contains("--with %F"));
         assert!(action.contains("Extensions=any;"));
@@ -336,15 +336,15 @@ mod tests {
 
     #[test]
     fn the_script_survives_paths_with_spaces() {
-        let script = file_manager_script("/opt/Fast Compare/fcmp-gpui", PICK_LEGEND, "--left");
+        let script = file_manager_script("/opt/FastCompare/FastCompare", PICK_LEGEND, "--left");
         assert!(script.starts_with("#!/bin/sh"));
-        assert!(script.contains("\"/opt/Fast Compare/fcmp-gpui\" --left \"$1\""));
+        assert!(script.contains("\"/opt/FastCompare/FastCompare\" --left \"$1\""));
     }
 
     #[test]
     fn the_desktop_entry_does_not_steal_the_default_handler() {
-        let entry = desktop_entry("/opt/fcmp-gpui");
-        assert!(entry.contains("Exec=\"/opt/fcmp-gpui\" %F"));
+        let entry = desktop_entry("/opt/FastCompare");
+        assert!(entry.contains("Exec=\"/opt/FastCompare\" %F"));
         assert!(entry.contains("MimeType=all/all;"));
         // 只是「用其它程序打开」里的一个候选，不做默认。
         assert!(!entry.contains("OnlyShowIn"));
@@ -356,7 +356,7 @@ mod tests {
         assert!(plist.contains("<key>NSServices</key>"));
         assert!(plist.contains("com.apple.finder"));
         assert!(plist.contains(PICK_LEGEND));
-        let wflow = macos_workflow("/Applications/fcmp.app/Contents/MacOS/fcmp-gpui", "--left");
+        let wflow = macos_workflow("/Applications/FastCompare.app/Contents/MacOS/FastCompare", "--left");
         assert!(wflow.contains("Run Shell Script"));
         assert!(wflow.contains("--left"));
         assert!(wflow.contains("<key>InputUUID</key>"));

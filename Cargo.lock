@@ -3,6 +3,29 @@
 version = 4
 
 [[package]]
+name = "FastCompare"
+version = "0.1.0"
+dependencies = [
+ "fc-core",
+ "gpui",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "winresource",
+ "zip",
+]
+
+[[package]]
+name = "FastCompareCli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "fc-core",
+ "serde_json",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1867,29 +1890,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "trash",
- "zip",
-]
-
-[[package]]
-name = "fcmp"
-version = "0.1.0"
-dependencies = [
- "clap",
- "fc-core",
- "serde_json",
-]
-
-[[package]]
-name = "fcmp-gpui"
-version = "0.1.0"
-dependencies = [
- "fc-core",
- "gpui",
- "rfd",
- "serde",
- "serde_json",
- "tempfile",
- "winresource",
  "zip",
 ]
 
