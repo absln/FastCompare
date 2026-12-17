@@ -987,6 +987,11 @@ struct Fcmp {
     multi_side: Option<Side>,
     /// Shift 整段选的起点。
     multi_anchor: Option<String>,
+    /// 文本视图的选区（UX-07）：起止都是**可见行**下标，`Shift+↑↓` / `Shift+点` 拉，
+    /// `Ctrl+R/L` 只写选中这几段，`Esc` 取消。
+    sel: Option<(usize, usize)>,
+    /// 焦点侧（UX-07）：`Alt+←/→` 切的这一侧，决定 `F2` 编辑哪一栏，路径框那侧描边。
+    focus_side: Option<Side>,
     /// 自动重新比较用的指纹：两侧根目录与选中文件的 (路径, 大小, 修改时间)。
     stamp: Vec<(String, u64, u64)>,
     /// 指纹里跟着一起探的展开目录（扫描那一刻的快照）。
@@ -1223,6 +1228,8 @@ impl Fcmp {
             multi: Vec::new(),
             multi_side: None,
             multi_anchor: None,
+            sel: None,
+            focus_side: None,
             stamp: Vec::new(),
             stamp_rels: Vec::new(),
             scan_blink: false,
@@ -3298,6 +3305,7 @@ impl Fcmp {
         self.view = View::File;
         self.hex_start = 0;
         self.line_focus = 0;
+        self.sel = None;
         self.line_filter = LineFilter::All;
         self.open_gaps.clear();
         self.heat = None;
@@ -3374,6 +3382,7 @@ impl Fcmp {
         self.view = View::File;
         self.hex_start = 0;
         self.line_focus = 0;
+        self.sel = None;
         self.line_filter = LineFilter::All;
         self.open_gaps.clear();
         let (Some(session), rel) = (self.session.as_ref(), row.rel.clone()) else {
@@ -3663,11 +3672,161 @@ impl Fcmp {
         self.last_file_click = Some((now, diff_ix, side));
         self.line_focus = pos;
         self.selected_side = Some(side);
+        // 点哪一栏，焦点就落到哪一栏（UX-07）：`F2` 跟着编辑这一侧。
+        self.focus_side = Some(side);
+        self.sel = None;
         if double {
             self.start_line_edit(diff_ix, side, cx);
         } else {
             cx.notify();
         }
+    }
+
+    // ====================================================================
+    // ==== 3.5 选区与焦点侧（UX-07）====
+    // ====================================================================
+
+    /// 文件行号（左优先、右兜底）：状态行写「第几行」用。
+    fn file_line_no(&self, diff_ix: usize) -> Option<usize> {
+        match self.file.as_ref() {
+            Some(FileView::Lines { diff, .. }) => diff
+                .lines
+                .get(diff_ix)
+                .and_then(|line| line.left_no.or(line.right_no)),
+            _ => None,
+        }
+    }
+
+    /// 选区落到文件行坐标里的区间 `[起, 止]`（折叠条 / 分批条也算它代表的那几行）。
+    fn selection_lines(&self) -> Option<(usize, usize)> {
+        let (a, b) = self.sel?;
+        let rows = self.visible_rows();
+        if rows.is_empty() {
+            return None;
+        }
+        let lo = a.min(b).min(rows.len() - 1);
+        let hi = a.max(b).min(rows.len() - 1);
+        let mut span: Option<(usize, usize)> = None;
+        for row in &rows[lo..=hi] {
+            if let Some((first, last)) = Self::row_file_span(row) {
+                span = merge_span(span, (first, last));
+            }
+        }
+        span
+    }
+
+    /// 选区盖住了哪几段差异（`hunk_spans` 里的区间）。
+    fn selected_hunks(&self) -> Vec<(usize, usize)> {
+        let Some((lo, hi)) = self.selection_lines() else {
+            return Vec::new();
+        };
+        hunks_in(lo, hi, &self.all_hunks())
+    }
+
+    /// 选区的状态行说明：选了几行、里面几处差异、按什么键能只写这几段。
+    fn selection_note(&self) -> String {
+        let Some((a, b)) = self.sel else {
+            return String::new();
+        };
+        let count = a.max(b) - a.min(b) + 1;
+        let hunks = self.selected_hunks().len();
+        let where_to = if hunks == 0 {
+            "选中的行里没有差异".to_string()
+        } else {
+            format!("其中 {hunks} 处差异 · Ctrl+R / Ctrl+L 只写这几段")
+        };
+        format!("已选 {count} 行 · {where_to} · Esc 取消选区")
+    }
+
+    /// 把光标挪到第 `pos` 个可见行；`extend` 时从原位置（没选区就当前行）拉出选区。
+    fn move_row(&mut self, pos: usize, extend: bool, cx: &mut Context<Self>) {
+        let rows = self.visible_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let pos = pos.min(rows.len() - 1);
+        if extend {
+            let anchor = self.sel.map(|(a, _)| a).unwrap_or(self.line_focus);
+            self.sel = Some((anchor, pos));
+        } else {
+            self.sel = None;
+        }
+        self.line_focus = pos;
+        self.line_scroll
+            .scroll_to_item(self.item_ix(pos), ScrollStrategy::Center);
+        // 状态行跟着光标走：有选区就说选了几行、里面几处差异；没有就说现在是第几行。
+        // （以前只有 F7 会写状态，用箭头挪完光标还挂着上一处的「第 x/y 处差异」。）
+        let note = if self.sel.is_some() {
+            self.selection_note()
+        } else {
+            let no = rows.get(pos).and_then(|row| match row {
+                SectionRow::Line(ix) => self.file_line_no(*ix),
+                SectionRow::Pair(l, _) => self.file_line_no(*l),
+                _ => None,
+            });
+            // 只报「现在是第几行」：diff 的行是「左删一行 + 右增一行」分开记的，
+            // 拿它当「共几行」会报得比文件实际行数多，不如不报。
+            format!(
+                "第 {} 行 · Shift+↑↓ 拉选区 · F7 跳到下一处差异",
+                no.map(|no| no.to_string())
+                    .unwrap_or_else(|| "?".to_string())
+            )
+        };
+        if !note.is_empty() {
+            self.status = note.into();
+        }
+        cx.notify();
+    }
+
+    /// 当前页有多少行（翻页键一次走这么多）：取列表报上来的视口高度，兜底 20 行。
+    fn page_rows(&self) -> usize {
+        let (start, end) = self.line_view;
+        end.saturating_sub(start).max(5)
+    }
+
+    /// `Alt+←/→`：切焦点侧。焦点决定 `F2` 编辑哪一栏，路径框那一侧描边亮一档。
+    fn focus_pane(&mut self, side: Side, cx: &mut Context<Self>) {
+        self.focus_side = Some(side);
+        self.selected_side = Some(side);
+        let label = if side == Side::Left { "左" } else { "右" };
+        let tail = if matches!(self.file, Some(FileView::Lines { .. })) {
+            " · F2 编辑这一栏的当前行"
+        } else {
+            ""
+        };
+        self.status = format!("焦点：{label}侧{tail}").into();
+        cx.notify();
+    }
+
+    /// `F2`（文本视图）：就地编辑焦点侧当前这一行。
+    fn edit_focused_line(&mut self, cx: &mut Context<Self>) {
+        let side = self.focus_side.or(self.selected_side).unwrap_or(Side::Left);
+        if !matches!(self.file, Some(FileView::Lines { .. })) {
+            self.status = "行内编辑在文本视图里：Ctrl+G 切过去".into();
+            cx.notify();
+            return;
+        }
+        let rows = self.visible_rows();
+        let Some(row) = rows.get(self.line_focus) else {
+            return;
+        };
+        let ix = match row {
+            SectionRow::Line(ix) => Some(*ix),
+            SectionRow::Pair(l, r) => {
+                if side == Side::Left {
+                    Some(*l)
+                } else {
+                    Some(*r)
+                }
+            }
+            _ => None,
+        };
+        let Some(ix) = ix else {
+            self.status = "这一行是折叠提示，先展开再编辑".into();
+            cx.notify();
+            return;
+        };
+        self.start_line_edit(ix, side, cx);
     }
 
     /// 进入某一行的就地编辑。
@@ -4414,6 +4573,46 @@ impl Fcmp {
         {
             self.sheet_index = ix;
         }
+        // `FCMP_DEBUG_FOCUS=right`：读完后把焦点放到某一侧（截焦点描边用）。
+        if let Ok(spec) = std::env::var("FCMP_DEBUG_FOCUS") {
+            self.focus_side = Some(if spec.trim() == "right" {
+                Side::Right
+            } else {
+                Side::Left
+            });
+        }
+        // `FCMP_DEBUG_SELECT=3:9`：读完后拉起选区（按可见行下标，0 起），截图 / 验收用。
+        // 与 `FCMP_DEBUG_APPLY` 一起用就是「只写选区覆盖的那几段」的脚本化验收。
+        if let Ok(spec) = std::env::var("FCMP_DEBUG_SELECT")
+            && let Some((a, b)) = spec.split_once(':')
+        {
+            let a = a.trim().parse::<usize>().unwrap_or(0);
+            let b = b.trim().parse::<usize>().unwrap_or(a);
+            self.sel = Some((a, b));
+            self.line_focus = a.min(b);
+            let note = self.selection_note();
+            debug_event(&format!(
+                "sel-hook rows={} sel={:?} note={note}",
+                self.visible_rows().len(),
+                self.sel
+            ));
+            if !note.is_empty() {
+                self.status = note.into();
+            }
+        }
+        // `FCMP_DEBUG_APPLY=right|left`：把选区里的几段写到那一侧（只跑一次，免得写回后重读再写）。
+        static SEL_APPLIED: std::sync::Once = std::sync::Once::new();
+        SEL_APPLIED.call_once(|| {
+            let Ok(spec) = std::env::var("FCMP_DEBUG_APPLY") else {
+                return;
+            };
+            let target = if spec.trim() == "left" {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            self.apply_selection(target, cx);
+        });
         static CELL_ONCE: std::sync::Once = std::sync::Once::new();
         CELL_ONCE.call_once(|| {
             let spec =
@@ -8017,12 +8216,20 @@ impl Fcmp {
                         "下一对 / 上一对差异文件",
                         "Alt+↓ / Alt+↑（在目录里找下一个有差异的文件）",
                     ),
+                    (
+                        "文本：选多行进选区 / 全选 / 取消",
+                        "Shift+↑↓（或 Shift+点）/ Ctrl+A / Esc",
+                    ),
                 ],
             ),
             (
                 "写回与编辑",
                 &[
                     ("当前这处写到右侧 / 左侧", "Ctrl+R / Ctrl+L"),
+                    (
+                        "只写选区盖住的那几段",
+                        "先 Shift+↑↓ 选好，再 Ctrl+R / Ctrl+L（一次落盘、一步撤销）",
+                    ),
                     (
                         "使两侧相同（先确认再写）",
                         "Ctrl+Shift+R/L（或 Ctrl+Alt+R/L）",
@@ -8040,6 +8247,11 @@ impl Fcmp {
                 "查找与视图",
                 &[
                     ("查找 / 替换", "Ctrl+F / Ctrl+H（Esc 收起）"),
+                    ("文本：移行 / 翻页 / 到头", "↑↓ / PgUp PgDn / Home End"),
+                    (
+                        "换焦点侧（决定 F2 编辑哪一栏）",
+                        "Alt+← / Alt+→；F2 编辑焦点侧这一行",
+                    ),
                     ("表格：网格 / 文本视图互换", "Ctrl+G"),
                     ("网格：整块横向滚动", "Ctrl+← / Ctrl+→"),
                     ("网格：改这一格（CSV / TSV）", "双击 / F2"),
@@ -9406,7 +9618,7 @@ impl Fcmp {
     /// 一次把每一处差异按 `from` 侧内容写到另一侧，只落一次盘、只记一步撤销。
     ///
     /// 逐段从后往前套进内存里的字节：后面的段先改，前面段的行号就不会被打乱。
-    fn sync_all(&mut self, from: Side, hunks: usize, cx: &mut Context<Self>) {
+    fn sync_all(&mut self, from: Side, _hunks: usize, cx: &mut Context<Self>) {
         self.sync_pending = None;
         let target = match from {
             Side::Left => Side::Right,
@@ -9446,12 +9658,97 @@ impl Fcmp {
                 .map(|(start, end)| span_for(diff, start, end, target))
                 .collect()
         };
-        let mut bytes = match std::fs::read(&path) {
+        let label = format!(
+            "使两侧相同：{} → {}（{} 段）",
+            side_label(from),
+            side_label(target),
+            spans.len()
+        );
+        self.splice_into(target, &path, &spans, "处差异", label, cx);
+    }
+
+    /// 选区里那几段一次写到对面（UX-07）：和「使两侧相同」共用同一条写盘路径，
+    /// 只是段数按选区算，一次落盘、一步撤销。
+    fn apply_selection(&mut self, target: Side, cx: &mut Context<Self>) {
+        let hunks = self.selected_hunks();
+        if hunks.is_empty() {
+            self.status = "选中的这几行里没有差异 —— 用 Shift+↑↓ 多选几行再按".into();
+            cx.notify();
+            return;
+        }
+        let resolved = if self.pair {
+            let raw = match target {
+                Side::Left => self.left_path.clone(),
+                Side::Right => self.right_path.clone(),
+            };
+            (!raw.trim().is_empty()).then(|| (PathBuf::from(raw), String::new()))
+        } else {
+            match (self.base(target), self.selected.clone()) {
+                (Some(base), Some(rel)) => Some((base, rel)),
+                _ => None,
+            }
+        };
+        let Some((base, rel)) = resolved else {
+            self.status = "找不到要写回的文件".into();
+            cx.notify();
+            return;
+        };
+        if !self.pair && archive_ops::is_archive(&base) {
+            self.status = "归档里的成员暂不支持按选区批量写：打开成员后逐段写回".into();
+            cx.notify();
+            return;
+        }
+        let path = if self.pair { base } else { base.join(&rel) };
+        let spans: Vec<(usize, usize, Vec<String>)> = {
+            let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+                return;
+            };
+            hunks
+                .iter()
+                .map(|(start, end)| span_for(diff, *start, *end, target))
+                .collect()
+        };
+        let source = match target {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        };
+        debug_event(&format!(
+            "sel-apply target={} hunks={:?} rows={:?}",
+            side_label(target),
+            hunks,
+            self.sel
+        ));
+        let label = format!(
+            "选区应用：{} → {}（{} 段）",
+            side_label(source),
+            side_label(target),
+            spans.len()
+        );
+        if self.splice_into(target, &path, &spans, "段", label, cx) {
+            self.sel = None;
+        }
+    }
+
+    /// 把算好的一组「(起点, 终点, 新行)」从后往前套进 `path`：只读一次、只落一次盘、
+    /// 只记一步撤销。`unit` 是文案里的「处差异 / 段」，`label` 是撤销栈里的那一步。
+    ///
+    /// 逐段从后往前套进内存里的字节：后面的段先改，前面段的行号就不会被打乱。
+    /// 返回是否真的写了盘。
+    fn splice_into(
+        &mut self,
+        target: Side,
+        path: &std::path::Path,
+        spans: &[(usize, usize, Vec<String>)],
+        unit: &str,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(err) => {
                 self.status = format!("读不了 {}：{err}", path.display()).into();
                 cx.notify();
-                return;
+                return false;
             }
         };
         let mut changed = 0usize;
@@ -9464,34 +9761,29 @@ impl Fcmp {
                     }
                 }
                 Err(err) => {
-                    self.status = format!("同步失败（第 {} 段）：{err}", changed + 1).into();
+                    self.status = format!("同步失败（第 {} {unit}）：{err}", changed + 1).into();
                     cx.notify();
-                    return;
+                    return false;
                 }
             }
         }
         if changed == 0 {
-            self.status = "两侧已经一样，没有要写的".into();
+            self.status = format!("这一侧这些{unit}已经一样，没有要写的").into();
             cx.notify();
-            return;
+            return false;
         }
-        let label = format!(
-            "使两侧相同：{} → {}（{changed} 段）",
-            if from == Side::Left { "左" } else { "右" },
-            if target == Side::Left { "左" } else { "右" },
-        );
-        match apply::commit(&mut self.ops, &path, bytes, label) {
+        let skipped = if changed < spans.len() {
+            format!("（另有 {} {unit}已经一样，跳过）", spans.len() - changed)
+        } else {
+            String::new()
+        };
+        match apply::commit(&mut self.ops, path, bytes, label) {
             Ok(true) => {
                 self.overrides.clear();
                 self.line_edit = None;
                 let done = format!(
-                    "已把 {changed} 处差异写成{}{}（Ctrl+Z 可整体撤销）",
-                    if target == Side::Left { "左" } else { "右" },
-                    if changed < hunks {
-                        format!("（另有 {} 处已经一样，跳过）", hunks - changed)
-                    } else {
-                        String::new()
-                    }
+                    "已把 {changed} {unit}写成{}{skipped}（Ctrl+Z 可整体撤销）",
+                    side_label(target)
                 );
                 self.status = done.clone().into();
                 // 同步触发的重读同样要留住完成提示（BUG-11）。
@@ -9508,14 +9800,17 @@ impl Fcmp {
                     self.pending_note = None;
                     cx.notify();
                 }
+                true
             }
             Ok(false) => {
-                self.status = "两侧已经一样，没有要写的".into();
+                self.status = format!("这一侧这些{unit}已经一样，没有要写的").into();
                 cx.notify();
+                false
             }
             Err(err) => {
                 self.status = format!("同步失败：{err}").into();
                 cx.notify();
+                false
             }
         }
     }
@@ -10350,7 +10645,47 @@ impl Fcmp {
         }
 
         // ---- L2 视图层 ----
-        // Ctrl+G：表格在「网格 / 文本」两种视图间切（R3）。
+        // 文本视图：↑↓ 走行、PageUp/Dn 翻页、Home/End 到头，带 Shift 就是拉选区（UX-07）。
+        // 网格视图自己吃方向键，所以这里只在 `Lines` 视图里接。
+        if matches!(self.file, Some(FileView::Lines { .. }))
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+        {
+            let rows_len = self.visible_rows().len();
+            if rows_len > 0 {
+                let page = self.page_rows();
+                let last = rows_len - 1;
+                let cur = self.line_focus.min(last);
+                let target = match keystroke.key.as_str() {
+                    "up" => Some(cur.saturating_sub(1)),
+                    "down" => Some((cur + 1).min(last)),
+                    "pageup" => Some(cur.saturating_sub(page)),
+                    "pagedown" => Some((cur + page).min(last)),
+                    "home" => Some(0),
+                    "end" => Some(last),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    return self.move_row(target, keystroke.modifiers.shift, cx);
+                }
+            }
+        }
+
+        // Alt+←/→：换焦点侧（UX-07）。左边 / 右边是两个文件系统，编辑哪一栏得能说清。
+        if keystroke.modifiers.alt
+            && !keystroke.modifiers.control
+            && matches!(keystroke.key.as_str(), "left" | "right")
+            && matches!(self.file, Some(FileView::Lines { .. }))
+        {
+            let side = if keystroke.key == "left" {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            return self.focus_pane(side, cx);
+        }
+
+        // 文本视图里 Ctrl+G：表格在「网格 / 文本」两种视图间切（R3）。
         if keystroke.modifiers.control && !keystroke.modifiers.alt && keystroke.key == "g" {
             return self.toggle_grid(cx);
         }
@@ -10445,12 +10780,24 @@ impl Fcmp {
         }
 
         // F2：重命名选中行。带 Ctrl 的是 Ctrl+F2 挂书签，不能在这里被截住（BUG-16）。
+        // 文件视图里 F2 是「编辑焦点侧当前这一行」（UX-07），和资源管理器的直觉一致。
         if keystroke.key == "f2" && !keystroke.modifiers.control && !keystroke.modifiers.alt {
+            if matches!(self.file, Some(FileView::Lines { .. })) {
+                return self.edit_focused_line(cx);
+            }
             if self.view != View::Dir {
                 self.status = "重命名在目录视图里：先回到目录列表".into();
                 return cx.notify();
             }
             return self.open_rename(None, cx);
+        }
+
+        // Esc：先撤掉选区（选区只是选择，不动文件）。
+        if keystroke.key == "escape" && self.sel.is_some() {
+            self.sel = None;
+            self.status = "已取消选区".into();
+            cx.notify();
+            return;
         }
 
         // Esc：先收掉差异列表浮层。
@@ -10475,7 +10822,7 @@ impl Fcmp {
             return;
         }
 
-        // Ctrl+A：把目录视图里所有文件选上，便于批量复制 / 移动 / 删除。
+        // Ctrl+A：目录视图里选上所有文件；文本视图里选上当前可见的全部行（便于整屏应用）。
         if keystroke.modifiers.control && keystroke.key == "a" && self.view == View::Dir {
             let all: Vec<String> = self
                 .rows
@@ -10488,6 +10835,22 @@ impl Fcmp {
             self.selected = all.last().cloned();
             self.status = format!("已选 {} 个文件", all.len()).into();
             cx.notify();
+            return;
+        }
+        if keystroke.modifiers.control
+            && keystroke.key == "a"
+            && matches!(self.file, Some(FileView::Lines { .. }))
+        {
+            let len = self.visible_rows().len();
+            if len > 0 {
+                self.sel = Some((0, len - 1));
+                self.line_focus = 0;
+                self.line_scroll
+                    .scroll_to_item(self.item_ix(0), ScrollStrategy::Top);
+                let note = self.selection_note();
+                self.status = note.into();
+                cx.notify();
+            }
             return;
         }
 
@@ -10517,6 +10880,7 @@ impl Fcmp {
         }
 
         // Ctrl+R / Ctrl+L：把当前这一处差异整段写到右 / 左（R2-1，BC 的采用键）。
+        // 有选区时只写选区盖住的这几段（UX-07），一次落盘、一步撤销。
         // 带上 Shift 就是「使两侧相同」：第一下只出确认，第二下才写。
         if keystroke.modifiers.control
             && !keystroke.modifiers.alt
@@ -10527,11 +10891,17 @@ impl Fcmp {
                     if keystroke.modifiers.shift {
                         return self.sync_step(Side::Left, cx);
                     }
+                    if self.sel.is_some() {
+                        return self.apply_selection(Side::Right, cx);
+                    }
                     return self.adopt_current(Side::Right, cx);
                 }
                 "l" => {
                     if keystroke.modifiers.shift {
                         return self.sync_step(Side::Right, cx);
+                    }
+                    if self.sel.is_some() {
+                        return self.apply_selection(Side::Left, cx);
                     }
                     return self.adopt_current(Side::Left, cx);
                 }
@@ -11192,6 +11562,8 @@ impl Fcmp {
             Side::Right => self.right_path.clone(),
         };
         let active = self.editing == Some(side);
+        // 焦点侧（UX-07）：没在输入时也给一道淡蓝描边，一眼看出 F2 会落在哪一栏。
+        let focused = !active && self.focus_side == Some(side);
         let empty = value.trim().is_empty();
         let selected = active && self.path_all;
         // 编辑时显示完整路径（不再截尾巴），平时才截断成尾巴，省宽度。
@@ -11232,7 +11604,13 @@ impl Fcmp {
                             .py_1()
                             .rounded_md()
                             .border_1()
-                            .border_color(rgb(if active { ACCENT } else { BORDER }))
+                            .border_color(rgb(if active {
+                                ACCENT
+                            } else if focused {
+                                0x3d5f8f
+                            } else {
+                                BORDER
+                            }))
                             // 点进来就是「整条选中」：直接 Ctrl+V 粘贴新路径，
                             // 或者打字替换，然后回车开始比较。
                             .bg(rgb(if selected {
@@ -15280,14 +15658,27 @@ impl Fcmp {
         // 次要差异（只差空白 / 大小写）：底色近乎透明，字色压暗，一眼能看出
         // 「这行有区别但不是实质改动」。
         let minor = self.ignore_minor;
+        // 选区（UX-07）：选中的行底色整体往蓝里压一档，红绿性质照旧看得出。
+        let in_sel = self
+            .sel
+            .is_some_and(|(a, b)| pos >= a.min(b) && pos <= a.max(b));
         let side_style = |entry: Option<(usize, &model::DiffLine)>, removed: u32, added: u32| {
             let kind = entry.map(|(_, line)| line.kind);
-            let bg = match kind {
-                Some(LineKind::Removed) => removed,
-                Some(LineKind::Added) => added,
-                Some(LineKind::Note) => 0x24292f,
-                Some(LineKind::Minor) if !minor => 0x1b2330,
-                _ => 0,
+            let bg = if in_sel {
+                match kind {
+                    Some(LineKind::Removed) => 0x55313c,
+                    Some(LineKind::Added) => 0x2f4f3d,
+                    Some(LineKind::Note) => 0x2c3340,
+                    _ => 0x2a3a55,
+                }
+            } else {
+                match kind {
+                    Some(LineKind::Removed) => removed,
+                    Some(LineKind::Added) => added,
+                    Some(LineKind::Note) => 0x24292f,
+                    Some(LineKind::Minor) if !minor => 0x1b2330,
+                    _ => 0,
+                }
             };
             let fg = match kind {
                 Some(LineKind::Removed) => 0xffb3b3,
@@ -15575,6 +15966,18 @@ impl Fcmp {
                     .bg(rgb(ACCENT)),
             );
         }
+        // 选区（UX-07）：选中的行在定位线右边再挂一条浅蓝，扫一眼就知道选到哪。
+        if in_sel {
+            row = row.child(
+                div()
+                    .absolute()
+                    .left(px(2.0))
+                    .top_0()
+                    .bottom_0()
+                    .w(px(3.0))
+                    .bg(rgb(0x8ab4ff)),
+            );
+        }
         // 查找命中的行：紧挨着蓝线再挂一条黄线（r47；r49 起命中按文件行记，
         // 折叠段里展开出来的行也照样亮）。
         let hit = self.find_open
@@ -15586,7 +15989,8 @@ impl Fcmp {
             row = row.child(
                 div()
                     .absolute()
-                    .left(px(2.0))
+                    // 选了行时让开那条浅蓝，两条竖线不叠在一起。
+                    .left(px(if in_sel { 5.0 } else { 2.0 }))
                     .top_0()
                     .bottom_0()
                     .w(px(2.0))
@@ -15618,6 +16022,18 @@ impl Fcmp {
                     }
                 }
                 let side = if x < half { Side::Left } else { Side::Right };
+                // Shift+点：从当前行（或已有选区的起点）拉到这一行（UX-07）。
+                if event.modifiers.shift {
+                    let anchor = this.sel.map(|(a, _)| a).unwrap_or(this.line_focus);
+                    this.sel = Some((anchor, pos));
+                    this.line_focus = pos;
+                    this.selected_side = Some(side);
+                    this.focus_side = Some(side);
+                    let note = this.selection_note();
+                    this.status = note.into();
+                    cx.notify();
+                    return;
+                }
                 match if side == Side::Left {
                     left_ix
                 } else {
@@ -16828,6 +17244,31 @@ fn hunk_spans(diff: &model::FileDiff) -> Vec<(usize, usize)> {
     out
 }
 
+/// 「左 / 右」两个字：状态行与撤销栈里到处要用，别每处再写一遍 match。
+fn side_label(side: Side) -> &'static str {
+    match side {
+        Side::Left => "左",
+        Side::Right => "右",
+    }
+}
+
+/// 两个行区间并成一个（选区的行可能来自若干个 `SectionRow`，折叠条代表好几行）。
+fn merge_span(acc: Option<(usize, usize)>, next: (usize, usize)) -> Option<(usize, usize)> {
+    Some(match acc {
+        Some((from, to)) => (from.min(next.0), to.max(next.1)),
+        None => next,
+    })
+}
+
+/// 区间 `[lo, hi]` 盖住了 `hunks` 里的哪几段（段也是闭区间；只要有一行落在里面就算）。
+fn hunks_in(lo: usize, hi: usize, hunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    hunks
+        .iter()
+        .copied()
+        .filter(|(start, end)| *start <= hi && *end >= lo)
+        .collect()
+}
+
 /// 一段差异写到 `target` 侧要动哪几行、写成什么。
 ///
 /// 返回 `(at, until, new_lines)`：把目标侧的 `at..until`（0 基、右开）换成
@@ -17429,6 +17870,25 @@ mod tests {
         assert_eq!(hunk_at(&diff, 0), None);
         assert_eq!(hunk_at(&diff, 3), None);
         assert_eq!(hunk_at(&diff, 5), Some((4, 7)));
+    }
+
+    /// 选区算出来的行区间：几个 `SectionRow` 的行号要能并成一段，折叠条代表的那几行也算。
+    #[test]
+    fn a_selection_merges_its_rows_into_one_span() {
+        assert_eq!(merge_span(None, (4, 6)), Some((4, 6)));
+        assert_eq!(merge_span(Some((4, 6)), (9, 9)), Some((4, 9)));
+        // 倒着拉选区（从下往上）也不会算出反的区间。
+        assert_eq!(merge_span(Some((9, 9)), (4, 4)), Some((4, 9)));
+    }
+
+    /// 选区只该带走它盖住的段：边界那一行擦到哪段就算哪段，没擦到的一行都不许动。
+    #[test]
+    fn a_selection_only_carries_the_hunks_it_touches() {
+        let hunks = vec![(1, 3), (7, 8), (12, 12)];
+        assert_eq!(hunks_in(0, 0, &hunks), vec![]);
+        assert_eq!(hunks_in(3, 6, &hunks), vec![(1, 3)]);
+        assert_eq!(hunks_in(8, 12, &hunks), vec![(7, 8), (12, 12)]);
+        assert_eq!(hunks_in(0, 20, &hunks), hunks.clone());
     }
 
     #[test]
