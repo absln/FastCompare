@@ -81,10 +81,20 @@ pub fn trs(zh: &'static str) -> &'static str {
         return zh;
     }
     static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
-    MAP.get_or_init(|| EN.iter().copied().collect())
-        .get(zh)
-        .copied()
-        .unwrap_or(zh)
+    MAP.get_or_init(|| {
+        // 固定词表 + 模板表里「没有变量」的那些：`fileview` / `store` / `shellmenu`
+        // 的短标签（「表格」「今天」）只登记在模板表里，这里一并认。
+        let mut map: HashMap<&'static str, &'static str> = EN.iter().copied().collect();
+        for (zh, en) in EN_PATTERNS {
+            if !zh.contains("{}") {
+                map.entry(zh).or_insert(en);
+            }
+        }
+        map
+    })
+    .get(zh)
+    .copied()
+    .unwrap_or(zh)
 }
 
 /// 把拼好的中文句子按「骨架」换成英文；带变量时用这个。
@@ -1923,6 +1933,122 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ("左 {}", "Left {}"),
     ("右 {}", "Right {}"),
     ("重命名 {}", "Renamed {}"),
+    // ── 文件视图 / 会话 / 右键菜单（`model.rs`、`fileview.rs`、`store.rs`、`shellmenu.rs`）──
+    ("有", "yes"),
+    ("无", "no"),
+    ("完全相同", "identical"),
+    ("存在差异", "differs"),
+    ("数值必须完全相等", "Numbers must match exactly"),
+    ("（Ctrl+G 看原文）", "(Ctrl+G for the source)"),
+    ("未命名会话", "Untitled session"),
+    ("今天", "Today"),
+    ("昨天", "Yesterday"),
+    ("表格", "Table"),
+    ("图片", "Image"),
+    ("二进制", "Binary"),
+    ("归档内文本", "Text in archive"),
+    ("Word 文档", "Word document"),
+    ("缺失", "missing"),
+    ("文本（大文件）", "Text (large file)"),
+    ("资源管理器右键", "Explorer context menu"),
+    ("访达右键", "Finder context menu"),
+    ("文件管理器右键", "File manager context menu"),
+    ("二进制或不可读", "Binary or unreadable"),
+    (
+        "表格读取失败（不是 UTF-8 文本，或工作簿读不出来）",
+        "Table read failed (not UTF-8 text, or the workbook can't be read)",
+    ),
+    (
+        "两侧都读不到这个文件",
+        "This file can't be read on either side",
+    ),
+    ("两侧都没有这个文件", "This file is missing on both sides"),
+    (
+        "归档里的 Word 暂不支持结构视图",
+        "Word inside archives isn't supported in the structure view yet",
+    ),
+    (
+        "{}左 {} 行 / 右 {} 行 · 相同 {}，左删 {}，右增 {}",
+        "{}left {} / right {} lines · {} same, {} removed, {} added",
+    ),
+    (
+        "{}左 {} 行 / 右 {} 行 · 相同 {}，左删 {}，右增 {}（已忽略 {} 行次要差异）",
+        "{}left {} / right {} lines · {} same, {} removed, {} added ({} minor lines ignored)",
+    ),
+    (
+        "{}左 {} 行 / 右 {} 行 · 相同 {}，左删 {}，右增 {}，次要 {}",
+        "{}left {} / right {} lines · {} same, {} removed, {} added, {} minor",
+    ),
+    (
+        "两侧都不是可读文本：左 {}，右 {}",
+        "Neither side is readable text: left {}, right {}",
+    ),
+    (
+        "右侧没有这个文件，以上是左侧全文（{} 行）",
+        "This file is missing on the right; the whole left side is shown above ({} lines)",
+    ),
+    (
+        "左侧没有这个文件，以上是右侧全文（{} 行）",
+        "This file is missing on the left; the whole right side is shown above ({} lines)",
+    ),
+    ("仅左侧 · {} 行", "Left only · {} lines"),
+    ("仅右侧 · {} 行", "Right only · {} lines"),
+    (
+        "末尾换行不同 · 左{} / 右{} · ",
+        "Final newline differs · left {} / right {} · ",
+    ),
+    (
+        "末尾换行不同：左侧{}、右侧{} —— 每行内容一样，只差文件最后一个换行符",
+        "Final newline differs: left {}, right {} — every line matches, only the file's very last newline differs",
+    ),
+    (
+        "文件较大，只对比前 {} 行（左 {} 行 / 右 {} 行）",
+        "Large file: only the first {} lines are compared ({} left / {} right lines)",
+    ),
+    (
+        "差异过长，只显示前 {} 行",
+        "The difference is long: only the first {} lines are shown",
+    ),
+    ("{} 行以内 · ", "first {} lines · "),
+    (
+        "文件较大，界面只对比开头 {} 行；整份比较请用 fcmp 命令行或 --mapped",
+        "Large file: the UI compares only the first {} lines; use the fcmp command line or --mapped for the whole file",
+    ),
+    ("{} 字节", "{} bytes"),
+    ("工作表「{}」 · ", "Sheet '{}' · "),
+    (
+        "工作表第 {} 张 {} ↔ {} · ",
+        "Sheet {} of the workbook {} ↔ {} · ",
+    ),
+    (
+        "右表没有「{}」，按第 {} 张 {} 比 · ",
+        "The right workbook has no '{}'; comparing as sheet {} {} · ",
+    ),
+    (
+        "按主键第 {} 列对齐 · 相同 {} / 不同 {} / 仅左 {} / 仅右 {}",
+        "aligned by key column {} · {} same / {} different / {} left only / {} right only",
+    ),
+    (
+        "相同 {} / 不同 {} / 仅左 {} / 仅右 {}",
+        "{} same / {} different / {} left only / {} right only",
+    ),
+    ("（{} 行顺序不同）", "({} lines out of order)"),
+    ("（{} 个键顺序不同）", "({} keys out of order)"),
+    ("数值容差 {}", "Tolerance {}"),
+    (
+        "{} 个工作表 · 不同 {}，仅左 {}，仅右 {}，相同 {}{}",
+        "{} sheets · {} different, {} left only, {} right only, {} same{}",
+    ),
+    ("（已截断）", "(truncated)"),
+    ("{} 缺失", "{} missing"),
+    ("{} 无法读取", "{} unreadable"),
+    (
+        "左 {} 字节 / 右 {} 字节 · {} · 差异 {} 字节 / {} 行",
+        "{} left / {} right bytes · {} · {} bytes / {} lines differ",
+    ),
+    (" · 首处差异 0x{}", " · first difference at 0x{}"),
+    ("读取失败：{}", "Read failed: {}"),
+    ("表格读取失败：{}", "Table read failed: {}"),
 ];
 
 #[cfg(test)]

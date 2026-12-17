@@ -15,6 +15,8 @@
 
 use std::sync::atomic::{AtomicI8, Ordering};
 
+use crate::i18n::trs;
+
 pub const PICK_LEGEND: &str = "用 fcmp 设为左侧比较项";
 pub const WITH_LEGEND: &str = "与 fcmp 左侧比较项比较";
 
@@ -39,11 +41,11 @@ pub fn exe_command() -> String {
 /// 界面上说「右键菜单」时按平台换个说法：资源管理器 / 文件管理器 / 访达。
 pub fn platform_label() -> &'static str {
     if cfg!(windows) {
-        "资源管理器右键"
+        trs("资源管理器右键")
     } else if cfg!(target_os = "macos") {
-        "访达右键"
+        trs("访达右键")
     } else {
-        "文件管理器右键"
+        trs("文件管理器右键")
     }
 }
 

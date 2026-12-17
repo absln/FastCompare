@@ -6,6 +6,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::i18n::{trf, trs};
+
 use fc_core::Error;
 use fc_core::align::Align;
 use fc_core::hexdiff::{self, HexRow, HexSummary};
@@ -214,38 +216,46 @@ fn table_summary(
         // 配对成功：写清「左边第几张、两边各叫什么」，改过名也能对上就对得上。
         // 两边同名时不再「汇总 ↔ 汇总」重一遍，只报一次表名。
         if left_sheet == right_sheet {
-            format!("工作表「{left_sheet}」 · ")
+            trf(format!("工作表「{}」 · ", left_sheet))
         } else {
-            format!(
-                "工作表第 {} 张 {left_sheet} ↔ {right_sheet} · ",
-                mode.sheet + 1
-            )
+            trf(format!(
+                "工作表第 {} 张 {} ↔ {} · ",
+                mode.sheet + 1,
+                left_sheet,
+                right_sheet
+            ))
         }
     } else {
         // 按名字没配上，退回同位置——得说清楚，否则用户以为自己在看同一张表。
-        format!(
-            "右表没有「{left_sheet}」，按第 {} 张 {right_sheet} 比 · ",
-            mode.sheet + 1
-        )
+        trf(format!(
+            "右表没有「{}」，按第 {} 张 {} 比 · ",
+            left_sheet,
+            mode.sheet + 1,
+            right_sheet
+        ))
     };
-    format!(
-        "{where_}按主键第 {} 列对齐 · 相同 {} / 不同 {} / 仅左 {} / 仅右 {}{} · {}",
-        mode.key + 1,
-        diff.same,
-        diff.different,
-        diff.left_only,
-        diff.right_only,
-        if diff.moved > 0 {
-            format!("（{} 行顺序不同）", diff.moved)
-        } else {
-            String::new()
-        },
-        if mode.tolerance > 0.0 {
-            format!("数值容差 {}", mode.tolerance)
-        } else {
-            "数值必须完全相等".to_string()
-        }
-    )
+    // 分片翻译再拼：整句做成一条模板的话，已经翻成英文的分片就对不上了。
+    let mut out = format!(
+        "{where_}{}",
+        trf(format!(
+            "按主键第 {} 列对齐 · 相同 {} / 不同 {} / 仅左 {} / 仅右 {}",
+            mode.key + 1,
+            diff.same,
+            diff.different,
+            diff.left_only,
+            diff.right_only
+        ))
+    );
+    if diff.moved > 0 {
+        out.push_str(&trf(format!("（{} 行顺序不同）", diff.moved)));
+    }
+    out.push_str(" · ");
+    out.push_str(&if mode.tolerance > 0.0 {
+        trf(format!("数值容差 {}", mode.tolerance))
+    } else {
+        trs("数值必须完全相等").to_string()
+    });
+    out
 }
 
 /// 两张表（CSV / TSV / xlsx）先按主键把行配对，再换成两条等长文本走逐行比较：
@@ -259,13 +269,17 @@ pub fn table_view(
     opts: &fc_core::DiffOptions,
 ) -> FileView {
     let Some((left_table, left_sheet, _)) = load_table(left, mode.sheet, None) else {
-        return FileView::Note("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）".to_string());
+        return FileView::Note(
+            trs("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）").to_string(),
+        );
     };
     // 右表按表名配左表（R2-3）：两边工作表改过名也能对上；找不到同名表才退回同位置。
     let prefer = (!left_sheet.is_empty()).then_some(left_sheet.as_str());
     let Some((right_table, right_sheet, right_matched)) = load_table(right, mode.sheet, prefer)
     else {
-        return FileView::Note("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）".to_string());
+        return FileView::Note(
+            trs("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）").to_string(),
+        );
     };
     let table_opts = fc_core::table::TableOptions {
         key: Some(mode.key),
@@ -307,12 +321,16 @@ pub fn table_grid(
     opts: &fc_core::DiffOptions,
 ) -> FileView {
     let Some((left_table, left_sheet, _)) = load_table(left, mode.sheet, None) else {
-        return FileView::Note("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）".to_string());
+        return FileView::Note(
+            trs("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）").to_string(),
+        );
     };
     let prefer = (!left_sheet.is_empty()).then_some(left_sheet.as_str());
     let Some((right_table, right_sheet, right_matched)) = load_table(right, mode.sheet, prefer)
     else {
-        return FileView::Note("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）".to_string());
+        return FileView::Note(
+            trs("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）").to_string(),
+        );
     };
     let table_opts = fc_core::table::TableOptions {
         key: Some(mode.key),
@@ -366,21 +384,21 @@ fn struct_summary(
     notes: &[String],
 ) -> String {
     let mut out = format!(
-        "{} · 相同 {} / 不同 {} / 仅左 {} / 仅右 {}",
+        "{} · {}",
         kind.label(),
-        diff.same,
-        diff.different,
-        diff.left_only,
-        diff.right_only
+        trf(format!(
+            "相同 {} / 不同 {} / 仅左 {} / 仅右 {}",
+            diff.same, diff.different, diff.left_only, diff.right_only
+        ))
     );
     if diff.moved > 0 {
-        out.push_str(&format!("（{} 个键顺序不同）", diff.moved));
+        out.push_str(&trf(format!("（{} 个键顺序不同）", diff.moved)));
     }
     for note in notes {
         out.push_str(" · ");
         out.push_str(note);
     }
-    out.push_str("（Ctrl+G 看原文）");
+    out.push_str(trs("（Ctrl+G 看原文）"));
     out
 }
 
@@ -400,7 +418,7 @@ pub fn struct_grid(
     let left_bytes = left.bytes();
     let right_bytes = right.bytes();
     if left_bytes.is_none() && right_bytes.is_none() {
-        return Err("两侧都读不到这个文件".to_string());
+        return Err(trs("两侧都读不到这个文件").to_string());
     }
     let sides = match kind {
         Kind::Json => {
@@ -411,7 +429,7 @@ pub fn struct_grid(
         }
         Kind::Word => {
             let (Some(left_path), Some(right_path)) = (side_path(left), side_path(right)) else {
-                return Err("归档里的 Word 暂不支持结构视图".to_string());
+                return Err(trs("归档里的 Word 暂不支持结构视图").to_string());
             };
             fc_core::structview::word_sides(Some(left_path), Some(right_path))?
         }
@@ -506,11 +524,11 @@ impl FileView {
     pub fn kind_label(&self) -> &'static str {
         match self {
             FileView::Lines { kind, .. } => kind,
-            FileView::Sheet(_) => "表格",
-            FileView::Grid(_) => "表格",
-            FileView::Image { .. } => "图片",
-            FileView::Hex(_) => "二进制",
-            FileView::Note(_) => "提示",
+            FileView::Sheet(_) => trs("表格"),
+            FileView::Grid(_) => trs("表格"),
+            FileView::Image { .. } => trs("图片"),
+            FileView::Hex(_) => trs("二进制"),
+            FileView::Note(_) => trs("提示"),
         }
     }
 
@@ -545,27 +563,29 @@ impl FileView {
                         "{label} {}×{} {}",
                         info.width, info.height, info.format_label
                     ),
-                    (None, true) => format!("{label} 缺失"),
-                    _ => format!("{label} 无法读取"),
+                    (None, true) => trf(format!("{} 缺失", label)),
+                    _ => trf(format!("{} 无法读取", label)),
                 };
-                format!("{} · {}", side("左", left), side("右", right))
+                format!("{} · {}", side(trs("左"), left), side(trs("右"), right))
             }
-            FileView::Hex(hex) => format!(
-                "左 {} 字节 / 右 {} 字节 · {} · 差异 {} 字节 / {} 行{}",
-                hex.summary.left_size,
-                hex.summary.right_size,
-                if hex.summary.identical {
-                    "完全相同"
-                } else {
-                    "存在差异"
-                },
-                hex.summary.diff_bytes,
-                hex.summary.diff_rows,
-                match hex.summary.first_diff_offset {
-                    Some(off) => format!(" · 首处差异 0x{off:08X}"),
-                    None => String::new(),
+            FileView::Hex(hex) => {
+                let mut out = trf(format!(
+                    "左 {} 字节 / 右 {} 字节 · {} · 差异 {} 字节 / {} 行",
+                    hex.summary.left_size,
+                    hex.summary.right_size,
+                    if hex.summary.identical {
+                        trs("完全相同")
+                    } else {
+                        trs("存在差异")
+                    },
+                    hex.summary.diff_bytes,
+                    hex.summary.diff_rows
+                ));
+                if let Some(off) = hex.summary.first_diff_offset {
+                    out.push_str(&trf(format!(" · 首处差异 0x{:08X}", off)));
                 }
-            ),
+                out
+            }
             FileView::Note(text) => text.clone(),
         }
     }
@@ -690,7 +710,7 @@ pub fn build_sides(
     let left_bytes = left.bytes();
     let right_bytes = right.bytes();
     if left_bytes.is_none() && right_bytes.is_none() {
-        return FileView::Note("两侧都读不到这个文件".to_string());
+        return FileView::Note(trs("两侧都读不到这个文件").to_string());
     }
 
     let lines_of = |input: &SideInput, bytes: &Option<Vec<u8>>| -> Option<Vec<String>> {
@@ -739,7 +759,7 @@ pub fn build(
     let right_ok = right.is_file();
 
     if !left_ok && !right_ok {
-        return FileView::Note("两侧都没有这个文件".to_string());
+        return FileView::Note(trs("两侧都没有这个文件").to_string());
     }
 
     // 图片：任意一侧是图片就走图片视图，另一侧缺失也能看出对比。
@@ -759,14 +779,14 @@ pub fn build(
             if !ok {
                 return Vec::new();
             }
-            office::docx_lines(path).unwrap_or_else(|err| vec![format!("读取失败：{err}")])
+            office::docx_lines(path).unwrap_or_else(|err| vec![trf(format!("读取失败：{err}"))])
         };
         let left_lines = read(left, left_ok);
         let right_lines = read(right, right_ok);
         let truncated = left_lines.len() > crate::model::ALIGN_LIMIT
             || right_lines.len() > crate::model::ALIGN_LIMIT;
         return lines_view(
-            fc_core::formats::label_of(left, "Word 文档"),
+            fc_core::formats::label_of(left, trs("Word 文档")),
             diff_from_lines(left_lines, right_lines, truncated, align, opts),
         );
     }
@@ -794,7 +814,7 @@ pub fn build(
                         .collect();
                     as_text(joined.join("\n"))
                 }
-                Err(err) => vec![format!("读取失败：{err}")],
+                Err(err) => vec![trf(format!("读取失败：{err}"))],
             }
         };
         let left_lines = read(left, left_ok);
@@ -812,7 +832,7 @@ pub fn build(
     if looks_xlsx {
         return match office::xlsx_diff(left, right) {
             Ok(sheet) => FileView::Sheet(sheet),
-            Err(err) => FileView::Note(format!("表格读取失败：{err}")),
+            Err(err) => FileView::Note(trf(format!("表格读取失败：{err}"))),
         };
     }
     // 上 GB 的文件：只看开头一段，先按开头判断是不是文本，别整份读进内存。
@@ -824,7 +844,7 @@ pub fn build(
     if big(left, left_ok) || big(right, right_ok) {
         let text = (!left_ok || head_is_text(left)) && (!right_ok || head_is_text(right));
         if text {
-            return lines_view("文本（大文件）", diff_head(left, right, align, opts));
+            return lines_view(trs("文本（大文件）"), diff_head(left, right, align, opts));
         }
         return hex_view(HexSource::Files(left.to_path_buf(), right.to_path_buf()));
     }
@@ -832,7 +852,7 @@ pub fn build(
     // 两边都是文本（或一侧缺失）：逐行对齐。
     let both_text = (!left_ok || is_text(left)) && (!right_ok || is_text(right));
     if both_text {
-        return lines_view("文本", build_diff(left, right, align, opts));
+        return lines_view(trs("文本"), build_diff(left, right, align, opts));
     }
 
     // 剩下的是二进制：十六进制并排。

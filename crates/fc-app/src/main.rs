@@ -360,7 +360,23 @@ fn rel_under(dir: &str, full: &str) -> Option<String> {
     if dir.is_empty() || full.is_empty() {
         return None;
     }
-    let rest = full.strip_prefix(&dir)?.strip_prefix('/')?;
+    // Windows 路径大小写不敏感：同一对目录一处写 `C:\Dev`、另一处写 `c:\dev`，
+    // 也得认成同一个来源，否则文件比完「相同」回填不到目录标签上。
+    let (dir_cmp, full_cmp) = if cfg!(windows) {
+        (dir.to_lowercase(), full.to_lowercase())
+    } else {
+        (dir.clone(), full.clone())
+    };
+    let rest_cmp = full_cmp.strip_prefix(&dir_cmp)?;
+    if !rest_cmp.starts_with('/') {
+        return None;
+    }
+    // 前缀是按小写比的，长度可能变（非 ASCII 大小写转换会变字节数），
+    // 所以按「剩余字符数」从原串尾巴上取，别用字节下标切。
+    let tail_chars = rest_cmp.chars().count();
+    let start = full.chars().count().saturating_sub(tail_chars);
+    let rest: String = full.chars().skip(start).collect();
+    let rest = rest.trim_start_matches('/');
     if rest.is_empty() {
         None
     } else {
@@ -4889,7 +4905,7 @@ impl Fcmp {
                     return;
                 }
                 this.busy = false;
-                let summary = view.summary_with(this.ignore_minor);
+                let summary = trf(view.summary_with(this.ignore_minor));
                 // 这次加载是「写完之后的重读」时，状态行要留住那句写回提示，
                 // 不能被「左 12 行 / 右 12 行，3 处差异」冲掉。
                 this.status = match this.pending_note.take() {
@@ -5006,7 +5022,7 @@ impl Fcmp {
                 if this.token != token {
                     return;
                 }
-                let summary = view.summary_with(this.ignore_minor);
+                let summary = trf(view.summary_with(this.ignore_minor));
                 // 两边真的逐行一样（没有被忽略规则抹掉的差异）：回到目录时这行就是「相同」。
                 let identical = view_is_identical(&view)
                     && !this.ignore_ws
@@ -5797,41 +5813,39 @@ impl Fcmp {
     /// 「仅差异」下这行、以及因此变干净的目录立刻不在了。`quiet` 为真时不改写状态行
     /// （刚写完盘的那次重读要留住写回提示）。
     fn note_file_same(&mut self, quiet: bool, cx: &mut Context<Self>) {
-        if self.pair {
-            // 从目录行双击新开的文件对标签：结论要回填给来源目录标签，
-            // 否则切回目录标签时它用的还是旧会话缓存，子目录仍挂在「仅差异」里。
-            self.note_pair_same(quiet, cx);
-            return;
-        }
-        let Some(rel) = self.selected.clone() else {
-            return;
-        };
-        // 本来就算相同的行不用再折腾（每份文件重读都会走到这里）。
-        if self
-            .rows
-            .iter()
-            .any(|row| row.rel == rel && row.verdict == Verdict::Same)
+        // 先在本标签自己的会话里回填（目录标签里就地打开文件时走这条），
+        // 再把结论回填给「左右两侧正好是这对文件父目录」的所有目录标签 ——
+        // 文件是另开标签、甚至是从别的标签比出来的，也一样要回填，否则切回
+        // 目录标签时它用的还是旧会话缓存，子目录仍挂在「仅差异」里。
+        let mut hit: Option<String> = None;
+        if !self.pair
+            && let Some(rel) = self.selected.clone()
+            && !self
+                .rows
+                .iter()
+                .any(|row| row.rel == rel && row.verdict == Verdict::Same)
+            && let Some(session) = self.session.as_mut()
         {
-            return;
+            session.mark_content_same(&rel);
+            self.rebuild_rows();
+            hit = Some(rel);
         }
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        session.mark_content_same(&rel);
-        self.rebuild_rows();
-        if !quiet {
-            self.status = trf(format!(
-                "「{rel}」两边内容一致：目录里按相同处理，「仅差异」下不再列出"
-            ))
-            .into();
+        if let Some(rel) = self.note_pair_same(cx).or(hit) {
+            if !quiet {
+                self.status = trf(format!(
+                    "「{rel}」两边内容一致：目录里按相同处理，「仅差异」下不再列出"
+                ))
+                .into();
+            }
+            cx.notify();
         }
-        cx.notify();
     }
 
     /// 文件对标签比完发现两边一致：把「内容相同」回填给来源目录标签的会话缓存。
     /// 文件对两侧恰好是某个目录标签两侧加上同一个相对路径时认作来源；回填后
     /// 那个文件与它所在的每一级目录在「仅差异」下都不再出现（UX-24）。
-    fn note_pair_same(&mut self, quiet: bool, cx: &mut Context<Self>) {
+    /// 返回命中的相对路径。
+    fn note_pair_same(&mut self, _cx: &mut Context<Self>) -> Option<String> {
         let left = self.left_path.trim().to_string();
         let right = self.right_path.trim().to_string();
         let mut hit: Option<String> = None;
@@ -5853,15 +5867,7 @@ impl Fcmp {
             cache.mark_content_same(&rel_l);
             hit = Some(rel_l);
         }
-        if let Some(rel) = hit {
-            if !quiet {
-                self.status = trf(format!(
-                    "「{rel}」两边内容一致：目录标签里按相同处理，「仅差异」下不再列出"
-                ))
-                .into();
-            }
-            cx.notify();
-        }
+        hit
     }
 
     fn recompare_current(&mut self, cx: &mut Context<Self>) {
@@ -5921,7 +5927,7 @@ impl Fcmp {
         let summary = self
             .file
             .as_ref()
-            .map(|view| view.summary_with(self.ignore_minor));
+            .map(|view| trf(view.summary_with(self.ignore_minor)));
         self.status = if self.ignore_minor {
             trf(format!(
                 "已忽略次要差异：{minor} 行只差空白 / 大小写，按相同处理 · {}",
@@ -7952,7 +7958,7 @@ impl Fcmp {
             }
             _ => return,
         };
-        self.status = view.summary_with(self.ignore_minor).into();
+        self.status = trf(view.summary_with(self.ignore_minor)).into();
         self.install_view(view);
         self.kick_sheet_counts(cx);
         self.debug_after_load(cx);
@@ -10782,7 +10788,7 @@ impl Fcmp {
                     this.status = this
                         .file
                         .as_ref()
-                        .map(|view| view.summary())
+                        .map(|view| trf(view.summary()))
                         .unwrap_or_default()
                         .into();
                     cx.notify();
@@ -15327,8 +15333,8 @@ impl Fcmp {
         let kind = self
             .file
             .as_ref()
-            .map(|view| view.kind_label())
-            .unwrap_or(trs("文件"));
+            .map(|view| trf(view.kind_label().to_string()))
+            .unwrap_or_else(|| trs("文件").to_string());
         let mut bar = div()
             .flex()
             .flex_wrap()
@@ -21979,5 +21985,24 @@ mod tests {
             open: false,
             children: 0,
         }
+    }
+
+    /// 文件比完「相同」要回填到目录标签：来源靠 `rel_under` 认，斜杠和大小写
+    /// 都不能挡路（Windows 上同一个目录常被写成两种大小写）。
+    #[test]
+    fn rel_under_handles_slashes_and_case() {
+        assert_eq!(
+            rel_under("D:/a/b", "D:\\a\\b\\sub\\x.txt").as_deref(),
+            Some("sub/x.txt")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            rel_under("D:/A/B", "d:/a/b/Sub/x.txt").as_deref(),
+            Some("Sub/x.txt")
+        );
+        // 目录本身、以及只是前缀相同的邻居目录，都不能算「在它下面」。
+        assert_eq!(rel_under("D:/a/b", "D:/a/b"), None);
+        assert_eq!(rel_under("D:/a/b", "D:/a/bc/x.txt"), None);
+        assert_eq!(rel_under("", "D:/a/b/x.txt"), None);
     }
 }

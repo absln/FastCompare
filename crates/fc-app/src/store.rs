@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 
+use crate::i18n::trs;
+
 use serde::{Deserialize, Serialize};
 
 /// 一次比较用的规则（O12）：忽略选项、对齐算法、分段上下文、过滤。
@@ -98,7 +100,7 @@ impl Session {
             (false, false) => format!("{left} ↔ {right}"),
             (false, true) => left,
             (true, false) => right,
-            (true, true) => "未命名会话".to_string(),
+            (true, true) => trs("未命名会话").to_string(),
         }
     }
 }
@@ -226,7 +228,7 @@ impl Saved {
         let mut recent = 0usize;
         for item in &self.sessions {
             let label = if item.pinned {
-                "已加星".to_string()
+                trs("已加星").to_string()
             } else if recent >= 20 {
                 continue;
             } else {

@@ -14,6 +14,8 @@ use fc_core::dircmp::DirSession;
 use fc_core::dirdiff::Status;
 use fc_core::inline::{Segment, inline_segments};
 
+use crate::i18n::{trf, trs};
+
 /// Rows requested per folder when the tree is flattened. A folder bigger than
 /// this is shown truncated rather than flooding the window.
 pub const PAGE: usize = 4_000;
@@ -475,7 +477,7 @@ pub fn build_diff(
     // 文件视图若说「完全相同」，用户两边看到的结论就打架了。
     let ending = FinalNewline::of(&left_file, &right_file);
     if ending.differs() {
-        let word = |has: bool| if has { "有" } else { "无" };
+        let word = |has: bool| if has { trs("有") } else { trs("无") };
         diff.prefix = format!(
             "末尾换行不同 · 左{} / 右{} · ",
             word(ending.left),
@@ -572,7 +574,7 @@ pub fn diff_head(
     let left_lines = read_head(left).unwrap_or_default();
     let right_lines = read_head(right).unwrap_or_default();
     let mut diff = diff_from_lines(left_lines, right_lines, false, algorithm, opts);
-    diff.prefix = format!("{ALIGN_LIMIT} 行以内 · ");
+    diff.prefix = trf(format!("{} 行以内 · ", ALIGN_LIMIT));
     diff.summary = diff.summary_with(false);
     diff.lines.push(note(format!(
         "文件较大，界面只对比开头 {ALIGN_LIMIT} 行；整份比较请用 fcmp 命令行或 --mapped"
