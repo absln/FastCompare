@@ -95,12 +95,21 @@ pub fn trf(text: String) -> String {
     if let Some(en) = exact(&text) {
         return en.to_string();
     }
+    // 挑「最具体」的那条：多变量、更长的骨架优先，免得短骨架（像「{} 行」）
+    // 抢先吃掉长句子。长度相同按表里先出现的来。
+    let mut best: Option<(usize, String)> = None;
     for (zh_pat, en_pat) in EN_PATTERNS {
-        if let Some(filled) = fill(zh_pat, en_pat, &text) {
-            return filled;
+        let Some(filled) = fill(zh_pat, en_pat, &text) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(len, _)| zh_pat.len() > *len) {
+            best = Some((zh_pat.len(), filled));
         }
     }
-    text
+    match best {
+        Some((_, filled)) => filled,
+        None => text,
+    }
 }
 
 fn exact(text: &str) -> Option<&'static str> {
@@ -1223,11 +1232,702 @@ static EN: &[(&str, &str)] = &[
 ];
 
 /// 带变量的中文句子 → 英文句子骨架（整句里 `{}` 是变量位，英文里用 `{0}`、`{1}`…）。
-static EN_PATTERNS: &[(&str, &str)] = &[];
+static EN_PATTERNS: &[(&str, &str)] = &[
+    (" · 二进制校验 {} 个文件", " · binary-checked {} files"),
+    (" · 映射 {} 对", " · {} column pairs mapped"),
+    (
+        " · CRC 校验 {} 个文件（缓存命中 {}）",
+        " · CRC-checked {} files ({} cached)",
+    ),
+    (
+        " · SHA-256 校验 {} 个文件（缓存命中 {}）",
+        " · SHA-256-checked {} files ({} cached)",
+    ),
+    ("，列映射 {} 对", ", {} column pairs mapped"),
+    ("，数值容差 {}", ", tolerance {}"),
+    (
+        "；另有 {} 处对面没有对应位置，写不了",
+        "; another {} places have no match on the other side, so they can't be written",
+    ),
+    (
+        "；另有 {} 行对面没有对应行，写不了",
+        "; another {} rows have no counterpart on the other side, so they can't be written",
+    ),
+    (
+        "；未保存的 {} 处行内改动会先丢掉（同步以磁盘内容为准）",
+        "; {} unsaved inline edits are dropped first (sync uses what's on disk)",
+    ),
+    (
+        "；未保存的 {} 处行内改动会先丢掉（以磁盘内容为准）",
+        "; {} unsaved inline edits are dropped first (disk content wins)",
+    ),
+    (
+        "（另有 {} {}已经一样，跳过）",
+        " (another {} {} already match, skipped)",
+    ),
+    ("{}  +{} 条", "{}  +{} items"),
+    ("{} · {} 处", "{} · {} differences"),
+    ("{} · {}（{} 项）", "{} · {} ({} items)"),
+    ("{} · {}（Ctrl+Z 可撤销）", "{} · {} (Ctrl+Z to undo)"),
+    (
+        "{} · 回车在新标签里打开对比",
+        "{} · Enter opens the comparison in a new tab",
+    ),
+    ("{} · 回车展开或收起", "{} · Enter expands or collapses"),
+    ("{} · 名称", "{} · name"),
+    (
+        "{} · 双击在新标签里打开对比",
+        "{} · double-click opens the comparison in a new tab",
+    ),
+    ("{} · 相同", "{} · identical"),
+    (
+        "{} · 已到扫描上限 {} 项，超出预算的文件未列出（目录仍在，可用 FCMP_SCAN_LIMIT 调高）",
+        "{} · hit the scan limit at {} items; files beyond the budget aren't listed (the folder is still there, raise FCMP_SCAN_LIMIT)",
+    ),
+    ("{} · 已展开（{} 项）", "{} · expanded ({} items)"),
+    ("{} {} 行 {}", "{} {} rows {}"),
+    ("{} {} 行", "{} {} rows"),
+    ("{} {}/{} 项{}", "{} {}/{} items{}"),
+    ("{} 不存在", "{} doesn't exist"),
+    ("{} 不是目录", "{} is not a folder"),
+    ("{} 不在两侧的结果里", "{} isn't in either side's results"),
+    ("{} 侧 · 第 {} 行", "{} side · row {}"),
+    ("{} 结构视图没开（{}）", "{} structure view isn't open ({})"),
+    (
+        "{} 两侧不都是文件，没法按内容复核",
+        "{} aren't both files, so they can't be re-checked by content",
+    ),
+    (
+        "{} 是目录，用鼠标点开即可",
+        "{} is a folder; click it to open",
+    ),
+    ("{} 已经存在", "{} already exists"),
+    (
+        "{} 已经给了「{}」，换一个键位，或先把它改掉",
+        "{} is already assigned to '{}'; pick another key, or change that one first",
+    ),
+    ("{} 已经没有上一层", "{} has no level above"),
+    (
+        "{} 在归档里，只能在当前标签里比",
+        "{} is inside an archive; it can only be compared in the current tab",
+    ),
+    ("{}：{}（Ctrl+Z 可撤销）", "{}: {} (Ctrl+Z to undo)"),
+    ("{}：{}/{} 项{}", "{}: {}/{} items{}"),
+    (
+        "{}：0/{} 项开始（可暂停 / 取消）",
+        "{}: starting 0/{} (pausable / cancellable)",
+    ),
+    (
+        "{}：本来就是这个值，没有写",
+        "{}: that's already the value, nothing written",
+    ),
+    (
+        "{}：点击后输入、粘贴路径，回车比较",
+        "{}: click and type or paste a path, Enter compares",
+    ),
+    (
+        "{}：内容确实不同（{} 字节不一样）",
+        "{}: content really differs ({} bytes differ)",
+    ),
+    (
+        "{}：内容相同（复核完，这一行不再算差异）",
+        "{}: content is identical (re-checked, this row no longer counts as a difference)",
+    ),
+    (
+        "{}：完成（Ctrl+Z 整份退回）",
+        "{}: done (Ctrl+Z reverts the whole file)",
+    ),
+    (
+        "{}：网格里只能改 CSV / TSV",
+        "{}: only CSV / TSV can be edited in the grid",
+    ),
+    (
+        "{}：网格里只能同步 CSV / TSV",
+        "{}: only CSV / TSV can be synced in the grid",
+    ),
+    (
+        "{}：写出来的内容跟原来一样，没有写",
+        "{}: the result would match the original, nothing written",
+    ),
+    (
+        "{}：这一侧这一段已经一样，没有写",
+        "{}: this block already matches on this side, nothing written",
+    ),
+    (
+        "{}：这一格本来就和对面一样，没有写",
+        "{}: this cell already matches the other side, nothing written",
+    ),
+    (
+        "{}：这一格本来就是这个值，没有写",
+        "{}: this cell already holds that value, nothing written",
+    ),
+    (
+        "{}：这一格没有变化，没有写",
+        "{}: this cell didn't change, nothing written",
+    ),
+    ("{}：准备写入…", "{}: getting ready to write…"),
+    (
+        "{}（{} 行）· {}（Ctrl+Z 可撤销）",
+        "{} ({} rows) · {} (Ctrl+Z to undo)",
+    ),
+    ("{}（{} 行）", "{} ({} rows)"),
+    (
+        "{}×{} · {} 个像素不同（蓝少 → 红多）",
+        "{}×{} · {} pixels differ (blue = few, red = many)",
+    ),
+    (
+        "{}侧 {}!{} 采用{}侧这一格",
+        "{} side {}!{} takes this cell from the {} side",
+    ),
+    (
+        "{}侧 {}采用{}侧这一格",
+        "{} side {} takes this cell from the {} side",
+    ),
+    (
+        "{}侧改结构里的一处",
+        "{} side: change one place in the structure",
+    ),
+    (
+        "{}侧这些格子已经和{}侧一样，没有要写的",
+        "{} side: these cells already match the {} side, nothing to write",
+    ),
+    (
+        "{}侧这些行已经一样，没有要写的",
+        "{} side: these rows already match, nothing to write",
+    ),
+    (
+        "{}侧这一处采用{}侧原文",
+        "{} side: this block takes the {} side's source",
+    ),
+    ("{}到归档", "{} to archive"),
+    ("{}还没有根目录", "{} has no root folder yet"),
+    ("{}还没有目录", "{} has no folder yet"),
+    ("{}没有 {}", "{} has no {}"),
+    ("{}失败：{}", "{} failed: {}"),
+    (
+        "{}完成 {} 项，失败 {} 项：{}",
+        "{} finished {} items, {} failed: {}",
+    ),
+    ("{} 条", "{} items"),
+    ("{} 行", "{} rows"),
+    ("{}比较", "{} comparison"),
+    (
+        "{}完成 {} 项（Ctrl+Z 逐条撤销）",
+        "{} finished {} items (Ctrl+Z undoes them one by one)",
+    ),
+    ("{}已可用", "{} is ready"),
+    (
+        "{}有 {}，另一侧没有，就地打开",
+        "{} has {}, the other side doesn't, opening it here",
+    ),
+    (
+        "{}这些行在磁盘上已经不存在，没有可复制的路径",
+        "{}: these rows no longer exist on disk, so there's no path to copy",
+    ),
+    (
+        "「{}」两边内容一致：目录标签里按相同处理，「仅差异」下不再列出",
+        "'{}' is identical on both sides: the folder tab treats it as equal and hides it under Differences only",
+    ),
+    (
+        "「{}」两边内容一致：目录里按相同处理，「仅差异」下不再列出",
+        "'{}' is identical on both sides: the folder treats it as equal and hides it under Differences only",
+    ),
+    ("「{}」已改成 {}", "'{}' changed to {}"),
+    ("「{}」已恢复默认：{}", "'{}' reset to the default: {}"),
+    (
+        "⋯ 第 {}–{} 行相同（{} 行），点击展开",
+        "⋯ rows {}–{} are identical ({} rows), click to expand",
+    ),
+    (
+        "▴ 收起下面这 {} 行相同（第 {}–{} 行）",
+        "▴ collapse the {} identical rows below (rows {}–{})",
+    ),
+    (
+        "▾ 再展开 {} 行（还剩 {} 行）",
+        "▾ expand {} more rows ({} left)",
+    ),
+    ("0x{:08X} 起的 {} 行", "{} rows starting at 0x{:08X}"),
+    (
+        "按当前表格规则，{}侧没有要改的格子",
+        "Under the current table rules, no cells need changing on the {} side",
+    ),
+    (
+        "按当前表格规则，{}侧没有要改的行",
+        "Under the current table rules, no rows need changing on the {} side",
+    ),
+    (
+        "按结构对齐，{}侧没有要改的地方",
+        "With structure alignment, nothing needs changing on the {} side",
+    ),
+    (
+        "按下「{}」的新键位；Backspace 恢复默认，Esc 取消",
+        "Press the new key for '{}'; Backspace restores the default, Esc cancels",
+    ),
+    ("把{}这份复制到这里", "Copy the {} copy here"),
+    (
+        "把{}这份删到回收站",
+        "Delete the {} copy to the recycle bin",
+    ),
+    ("把{}这份移动到这里", "Move the {} copy here"),
+    ("把这一段写到{}侧", "Write this block to the {} side"),
+    ("保存 {} 到 {}", "Save {} to {}"),
+    ("保存到归档（{}）", "Save into the archive ({})"),
+    ("保存失败：{}", "Save failed: {}"),
+    ("保存行编辑（{} {} 行）", "Save the row edit ({} {} rows)"),
+    (
+        "比较规则：{} —— {}；按新规则重新扫描",
+        "Compare rule: {} — {}; re-scanning with the new rule",
+    ),
+    (
+        "编辑第 {} 行（{}）· Enter 确认 · Ctrl+Enter 下方插行 · Ctrl+Shift+K 删行 · Ctrl+S 保存",
+        "Editing row {} ({}) · Enter confirms · Ctrl+Enter inserts a row below · Ctrl+Shift+K deletes a row · Ctrl+S saves",
+    ),
+    (
+        "表格对齐：按第 {} 列主键配对{}{}",
+        "Table alignment: pairing rows by key column {}{}{}",
+    ),
+    (
+        "表格对齐：按第 {} 列主键配对{}",
+        "Table alignment: pairing rows by key column {}{}",
+    ),
+    ("操作失败：{}", "Operation failed: {}"),
+    (
+        "查找「{}」：这份文件里没有匹配",
+        "Find '{}': no matches in this file",
+    ),
+    (
+        "查找「{}」：这张表里没有匹配的单元格",
+        "Find '{}': no matching cells in this table",
+    ),
+    (
+        "查找「{}」· 第 {}/{} 个匹配 · 第 {} 行第 {} 列",
+        "Find '{}' · match {}/{} · row {}, column {}",
+    ),
+    (
+        "查找「{}」· 第 {}/{} 个匹配 · 第 {} 行",
+        "Find '{}' · match {}/{} · row {}",
+    ),
+    (
+        "查找「{}」· 第 {}/{} 个匹配 · 这一行现在不在视图里（切回「全部」或展开折叠段再看）",
+        "Find '{}' · match {}/{} · that row isn't in view right now (switch back to All or expand the collapsed block)",
+    ),
+    ("差异列表 {} 处", "Difference list: {} blocks"),
+    (
+        "次要差异重新标出来：{} 行只差空白 / 大小写 · {}",
+        "Minor differences marked again: {} rows differ only in whitespace / case · {}",
+    ),
+    ("从 {} 取出 {} 项", "Extract {} items from {}"),
+    ("从归档取出（{} 项）", "Extract from the archive ({} items)"),
+    ("从归档删除（{} 项）", "Delete from the archive ({} items)"),
+    (
+        "当前筛选（{}）下没有行：两侧共左 {} 项 / 右 {} 项，切到「全部」可以看到它们",
+        "No rows under the current filter ({}): the two sides hold {} left / {} right items; switch to All to see them",
+    ),
+    (
+        "当前筛选（{}）下没有行",
+        "No rows under the current filter ({})",
+    ),
+    ("第 {} 格", "Cell {}"),
+    ("第 {}–{} 栏 / 共 {} 栏", "Columns {}–{} of {}"),
+    ("第 {} 栏 / 共 {} 栏", "Column {} of {}"),
+    ("第 {} 列", "Column {}"),
+    (
+        "第 {} 行 · Shift+↑↓ 拉选区 · F7 跳到下一处差异",
+        "Row {} · Shift+↑↓ selects a range · F7 jumps to the next difference",
+    ),
+    (
+        "第 {} 行第 {} 列 · Ctrl+C 复制",
+        "Row {}, column {} · Ctrl+C copies",
+    ),
+    ("第 {} 行第 {} 列", "Row {}, column {}"),
+    (
+        "第 {} 行已改（未保存 {} 行）· Ctrl+S 写回",
+        "Row {} edited ({} rows unsaved) · Ctrl+S writes back",
+    ),
+    ("第 {} 行整行 · Ctrl+C 复制", "Whole row {} · Ctrl+C copies"),
+    ("第 {} 行", "Row {}"),
+    ("第 {} 张", "Sheet {}"),
+    ("第 {}–{} 行", "Rows {}–{}"),
+    (
+        "第 {}/{} 处差异 · 第 {} 行 · {}",
+        "Difference {}/{} · row {} · {}",
+    ),
+    (
+        "第 {}/{} 处差异 · 第 {} 行{}{}",
+        "Difference {}/{} · row {}{}{}",
+    ),
+    ("第 {}/{} 处差异 · 第 {} 行", "Difference {}/{} · row {}"),
+    ("第 {}/{} 个（按单元格）", "{} of {} (by cell)"),
+    ("第 {}/{} 个匹配", "Match {} of {}"),
+    ("读不了 {}：{}", "Can't read {}: {}"),
+    ("读不了{}侧：{}", "Can't read the {} side: {}"),
+    ("读取 {} …", "Loading {} …"),
+    ("对齐 {} ⟳", "Aligning {} ⟳"),
+    ("对齐算法：{}", "Alignment algorithm: {}"),
+    ("复核失败：{}", "Re-check failed: {}"),
+    ("复制 {} 条路径", "Copied {} paths"),
+    ("复制失败：{}", "Copy failed: {}"),
+    ("改 {}侧 {}{}", "Change {} side {}{}"),
+    (
+        "改选{}第 {} 行，另一侧选一行按 Ctrl+M",
+        "Select row {} on the {} instead, and a row on the other side, then press Ctrl+M",
+    ),
+    ("工作表 {}/{}：{}", "Sheet {}/{}: {}"),
+    ("归档 {}", "Archive {}"),
+    ("归档可写 · {}", "Archive is writable · {}"),
+    ("归档内改名 {} → {}", "Rename inside the archive {} → {}"),
+    ("归档内新建 {}", "Create inside the archive {}"),
+    ("规则：{} ▾", "Rule: {} ▾"),
+    (
+        "还没有左侧比较项：先对 {} 点「{}」",
+        "Nothing on the left yet: click '{}' on {} first",
+    ),
+    (
+        "横滚 {:.0} / {:.0} px · 拖表头列边界调列宽",
+        "Scroll {:.0} / {:.0} px · drag a header edge to resize columns",
+    ),
+    (
+        "后台扫描 / 二进制校验：{} 项…",
+        "Background scan / binary check: {} items…",
+    ),
+    (
+        "后台扫描 / CRC 校验：{} 项…",
+        "Background scan / CRC check: {} items…",
+    ),
+    (
+        "后台扫描 / SHA-256 校验：{} 项…",
+        "Background scan / SHA-256 check: {} items…",
+    ),
+    ("后台扫描：{} 项…", "Background scan: {} items…"),
+    ("回收站：完成 {} 项；{}", "Recycle bin: {} items done; {}"),
+    ("会话「{}」已更新", "Session '{}' updated"),
+    ("焦点：{}侧{}", "Focus: {} side{}"),
+    (
+        "结构视图：{} · Ctrl+D 切回全部 · Ctrl+E 折叠层",
+        "Structure view: {} · Ctrl+D back to all · Ctrl+E collapses a level",
+    ),
+    (
+        "结构视图：{} · Ctrl+E 继续循环 · Ctrl+D 只看差异",
+        "Structure view: {} · Ctrl+E keeps cycling · Ctrl+D differences only",
+    ),
+    (
+        "两张图尺寸不同（{}×{} vs {}×{}），没法逐像素比",
+        "The images differ in size ({}×{} vs {}×{}), so they can't be compared pixel by pixel",
+    ),
+    (
+        "列表已到 {} 行显示上限，更深的内容没有铺进来（收起一些目录再展开别处即可）",
+        "The list hit its {} row display limit, so deeper content isn't laid out (collapse some folders and expand elsewhere)",
+    ),
+    (
+        "列映射「{}」认不出来（写法：左列:右列，逗号分隔，1 起），先按自动对齐",
+        "Can't read the column mapping '{}' (write left:right pairs, comma separated, 1-based); using automatic alignment for now",
+    ),
+    ("默认比较规则：{} —— {}", "Default compare rule: {} — {}"),
+    (
+        "排除这 {} 项（加入过滤）",
+        "Exclude these {} items (add to the filter)",
+    ),
+    ("批量{} {} 项", "Bulk {}: {} items"),
+    (
+        "批量{}完成 {} 项，失败 {} 项：{}",
+        "Bulk {} finished {} items, {} failed: {}",
+    ),
+    (
+        "批量{}完成 {} 项（Ctrl+Z 逐条撤销）",
+        "Bulk {} finished {} items (Ctrl+Z undoes them one by one)",
+    ),
+    (
+        "其中 {} 处差异 · Ctrl+R / Ctrl+L 只写这几段",
+        "{} of them are differences · Ctrl+R / Ctrl+L writes only those blocks",
+    ),
+    ("切到 {}", "Switched to {}"),
+    ("确认写入 {} 处 →{}", "Confirm writing {} places →{}"),
+    ("热力图失败：{}", "Heat map failed: {}"),
+    (
+        "热力图已生成：{} 个像素不同",
+        "Heat map ready: {} pixels differ",
+    ),
+    ("扫描失败：{}", "Scan failed: {}"),
+    ("删除 {}（{} 项）", "Delete {} ({} items)"),
+    ("删除{}这份（可撤销）", "Delete the {} copy (undoable)"),
+    ("删除归档内 {} 项", "Delete {} items inside the archive"),
+    ("删掉{}这一行", "Delete this row on the {}"),
+    ("删掉了{}侧第 {}–{} 行", "Deleted rows {}–{} on the {} side"),
+    ("删掉了{}侧第 {} 行", "Deleted row {} on the {} side"),
+    ("上下文 {} ⟳", "Context {} ⟳"),
+    ("使两侧相同 →{}", "Make both sides identical →{}"),
+    (
+        "使两侧相同：{} → {}（{} 段）",
+        "Make both sides identical: {} → {} ({} blocks)",
+    ),
+    (
+        "使两侧相同（表格）：{} → {}（{} 行）",
+        "Make both sides identical (table): {} → {} ({} rows)",
+    ),
+    (
+        "使两侧相同（表格逐格）：{} → {}（{} 格）",
+        "Make both sides identical (cell by cell): {} → {} ({} cells)",
+    ),
+    (
+        "使两侧相同（结构）：{} → {}（{} 处）",
+        "Make both sides identical (structure): {} → {} ({} places)",
+    ),
+    ("收起全部 {} 段", "Collapse all {} blocks"),
+    (
+        "首层已就绪（左 {} 项，右 {} 项），后台继续…",
+        "First level ready ({} left, {} right), continuing in the background…",
+    ),
+    ("书签 {}/{} · {}第 {} 行", "Bookmark {}/{} · {} row {}"),
+    (
+        "书签第 {} 行被折叠或筛掉了，先展开再看",
+        "Bookmark row {} is collapsed or filtered out; expand it first",
+    ),
+    (
+        "书签第 {} 行现在不在差异里，可能文件改过了",
+        "Bookmark row {} isn't a difference any more; the file may have changed",
+    ),
+    (
+        "替换：{} 栏这些命中行里没有可换的文字（换一侧或先选中那一栏）",
+        "Replace: no replaceable text in the hits on the {} side (switch sides or select that side first)",
+    ),
+    ("跳到 {} · {}", "Jump to {} · {}"),
+    (
+        "跳到第 {} 行第 {} 列差异",
+        "Jumped to the difference at row {}, column {}",
+    ),
+    ("同步失败：{}", "Sync failed: {}"),
+    ("同步失败（第 {} {}）：{}", "Sync failed (row {} {}): {}"),
+    ("拖列宽：第 {} 列", "Resize: column {}"),
+    ("未保存 {} 行", "{} rows unsaved"),
+    (
+        "未知的 FCMP_DEBUG_ARCHIVE：{}",
+        "Unknown FCMP_DEBUG_ARCHIVE: {}",
+    ),
+    (
+        "无法备份归档，未写入：{}",
+        "Can't back up the archive, nothing written: {}",
+    ),
+    ("无法读取：{}", "Can't read: {}"),
+    (
+        "先用上次的扫描清单（左 {} 项 / 右 {} 项），后台核对中…",
+        "Using the previous scan list ({} left / {} right), checking in the background…",
+    ),
+    ("写回成员 {}", "Write back member {}"),
+    ("写入 {}（{} 项）", "Write {} ({} items)"),
+    ("写入归档（{} 项）", "Write into the archive ({} items)"),
+    ("新建 {}（{}）", "Created {} ({})"),
+    ("新建文件夹（在 {} 下）", "New folder (under {})"),
+    ("选到 {}", "Selected {}"),
+    (
+        "选区 {} 行 × {} 列 · Ctrl+C 复制成 TSV",
+        "Selection {} rows × {} columns · Ctrl+C copies as TSV",
+    ),
+    (
+        "选区应用：{} → {}（{} 段）",
+        "Apply to selection: {} → {} ({} blocks)",
+    ),
+    (
+        "已把 {} {}写成{}{}（Ctrl+Z 可整体撤销）",
+        "Wrote {} {} into {}{} (Ctrl+Z undoes the whole thing)",
+    ),
+    (
+        "已把 {} 放到{}：另一侧还没有路径，再拖一个过来",
+        "Put {} on the {}; the other side has no path yet, drag another one over",
+    ),
+    (
+        "已把 {} 记为左侧，再给一个路径就开始比较",
+        "{} is now the left side; give one more path to start comparing",
+    ),
+    (
+        "已把 {} 记为左侧：去{}里对另一项点「{}」",
+        "{} is now the left side: click '{}' on another item inside {}",
+    ),
+    ("已把 {} 项移入回收站", "Moved {} items to the recycle bin"),
+    (
+        "已保存：{} · 原文备份在 %TEMP%\\fcmp-undo",
+        "Saved: {} · the original is backed up in %TEMP%\\fcmp-undo",
+    ),
+    ("已保存（{}）", "Saved ({})"),
+    ("已保存会话「{}」", "Saved session '{}'"),
+    ("已处理 {}/{} 处 · 剩 {}", "Reviewed {}/{} blocks · {} left"),
+    ("已从{}菜单移除", "Removed from the {} menu"),
+    (
+        "已对齐：左侧第 {} 行 ↔ 右侧第 {} 行（继续 Ctrl+M 可再钉，Esc 取消暂存）",
+        "Aligned: left row {} ↔ right row {} (Ctrl+M pins more, Esc clears pending)",
+    ),
+    (
+        "已复制 {} 行 × {} 列（{} 侧，制表符分隔）",
+        "Copied {} rows × {} columns ({} side, tab separated)",
+    ),
+    ("已复制{} {} 条路径", "Copied {} paths on the {}"),
+    (
+        "已复制路径 {}（{} 行在{}已不存在）",
+        "Copied path {} ({} rows no longer exist in the {})",
+    ),
+    ("已复制路径 {}", "Copied path {}"),
+    (
+        "已忽略次要差异：{} 行只差空白 / 大小写，按相同处理 · {}",
+        "Ignoring minor differences: {} rows differ only in whitespace / case, treated as equal · {}",
+    ),
+    (
+        "已加进右键菜单：先对一项点「{}」，再对另一项点「{}」",
+        "Added to the right-click menu: click '{}' on one item, then '{}' on another",
+    ),
+    (
+        "已加书签：第 {} 行（F8 下一个 · Shift+F8 上一个）",
+        "Bookmarked: row {} (F8 for next · Shift+F8 for previous)",
+    ),
+    (
+        "已排除 {} 项（过滤框里多了 {} 条规则，点开过滤框删掉即恢复）",
+        "Excluded {} items ({} rules added to the filter; open the filter and delete them to restore)",
+    ),
+    (
+        "已取消{}：做完 {} 项，剩下的 {} 项没动（做过的可 Ctrl+Z 撤销）",
+        "{} cancelled: {} items done, the remaining {} untouched (Ctrl+Z undoes what ran)",
+    ),
+    ("已去掉第 {} 行的书签", "Removed the bookmark on row {}"),
+    (
+        "已扫到 {} 行，继续往深走…",
+        "Scanned {} rows so far, going deeper…",
+    ),
+    ("已删除会话「{}」", "Deleted session '{}'"),
+    (
+        "已替换 {} 处（{} 行，未保存 {} 行）· Ctrl+S 写回",
+        "Replaced {} occurrences ({} rows, {} rows unsaved) · Ctrl+S writes back",
+    ),
+    (
+        "已选 {} 项 · 操作条上的复制 / 移动 / 删除对全部生效",
+        "{} items selected · copy / move / delete on the action bar apply to all",
+    ),
+    ("已选 {} 个文件", "{} files selected"),
+    ("已选 {} 项", "{} items selected"),
+    (
+        "已选 {} 行 · {} · Esc 取消选区",
+        "{} rows selected · {} · Esc clears the selection",
+    ),
+    (
+        "已选{}第 {} 行，去另一侧选一行按 Ctrl+M 对齐",
+        "Selected row {} on the {}; select a row on the other side and press Ctrl+M to align",
+    ),
+    (
+        "已选为左侧：{} · 再按空格选右侧，或右键「与此比较」",
+        "Chosen as the left side: {} · press space to pick the right side, or right-click 'Compare with this'",
+    ),
+    (
+        "已选为左侧：{}；再右键另一行「与此比较」",
+        "Chosen as the left side: {}; now right-click another row and pick 'Compare with this'",
+    ),
+    ("已在资源管理器中定位 {}", "Revealed {} in the file manager"),
+    (
+        "已暂停 · 队列还有 {} 件，点「继续」接着做",
+        "Paused · {} items left in the queue, click Resume to continue",
+    ),
+    (
+        "已暂停 · 队列还有 {} 件",
+        "Paused · {} items left in the queue",
+    ),
+    (
+        "已暂停 · 还有 {} 项，点「继续」接着做",
+        "Paused · {} items left, click Resume to continue",
+    ),
+    (
+        "已暂停：当前这件做完就停，队列还剩 {} 件",
+        "Paused: stopping after the current item, {} left in the queue",
+    ),
+    (
+        "已展开前 {} 个目录（超过 400 个的部分不自动展开）",
+        "Expanded the first {} folders (beyond 400 aren't expanded automatically)",
+    ),
+    ("已展开{}", "Expanded {}"),
+    ("预览失败：{}", "Preview failed: {}"),
+    ("预览 {}", "Preview {}"),
+    (
+        "在{}侧第 {} 行下方插了一行",
+        "Inserted a row below row {} on the {} side",
+    ),
+    ("在{}这里新建文件夹…", "New folder here in {}…"),
+    ("在{}这一行下方插一行", "Insert a row below this row in {}"),
+    ("展开 {} 个目录", "Expanded {} folders"),
+    ("折叠 {} 个目录", "Collapsed {} folders"),
+    (
+        "这处差异被当前筛选（{}）挡住了，改回「全部」再看",
+        "This difference is hidden by the current filter ({}); switch back to All to see it",
+    ),
+    (
+        "这一侧这些{}已经一样，没有要写的",
+        "These {} already match on this side, nothing to write",
+    ),
+    ("正在{}…", "{} in progress…"),
+    ("正在按内容复核 {} …", "Re-checking {} by content …"),
+    (
+        "正在取消{}…（手上这一项做完就停，剩下的 {} 项不动，不会留半成品）",
+        "Cancelling {}… (stops after the current item, the remaining {} stay untouched, nothing half-written)",
+    ),
+    ("正在新建 {} …", "Creating {} …"),
+    ("正在重命名 {} → {} …", "Renaming {} → {} …"),
+    ("只显示前 {} 行", "Showing the first {} rows only"),
+    ("重命名 {}（{}）", "Renamed {} ({})"),
+    ("重命名 {} → {} …", "Renaming {} → {} …"),
+    ("重命名{}这份…", "Rename the {} copy…"),
+    ("主键 {} · 容差 {}{}", "Key {} · tolerance {}{}"),
+    ("自动（{}）", "Auto ({})"),
+    ("左 {} / 右 {}", "Left {} / right {}"),
+    (
+        "左 {} 项 / 右 {} 项，{} 毫秒 · 相同 {}，不同 {}，仅左 {}，仅右 {}{}",
+        "{} left / {} right items in {} ms · {} same, {} different, {} left only, {} right only{}",
+    ),
+    (
+        "FCMP_DEBUG_STRUCT 认不出「{}」",
+        "FCMP_DEBUG_STRUCT can't read '{}'",
+    ),
+    (
+        "；未保存的 {} 处行内改动会先丢掉（同步以磁盘内容为准）",
+        "; {} unsaved inline edits are dropped first (sync uses what's on disk)",
+    ),
+    (
+        "{} · 已到扫描上限 {} 项，超出预算的文件未列出（目录仍在，可用 FCMP_SCAN_LIMIT 调高）",
+        "{} · hit the scan limit at {} items; files beyond the budget aren't listed (the folder is still there, raise FCMP_SCAN_LIMIT)",
+    ),
+    (
+        "编辑第 {} 行（{}）· Enter 确认 · Ctrl+Enter 下方插行 · Ctrl+Shift+K 删行 · Ctrl+S 保存",
+        "Editing row {} ({}) · Enter confirms · Ctrl+Enter inserts a row below · Ctrl+Shift+K deletes a row · Ctrl+S saves",
+    ),
+    (
+        "查找「{}」· 第 {}/{} 个匹配 · 这一行现在不在视图里（切回「全部」或展开折叠段再看）",
+        "Find '{}' · match {}/{} · that row isn't in view right now (switch back to All or expand the collapsed block)",
+    ),
+    (
+        "当前筛选（{}）下没有行：两侧共左 {} 项 / 右 {} 项，切到「全部」可以看到它们",
+        "No rows under the current filter ({}): the two sides hold {} left / {} right items; switch to All to see them",
+    ),
+    (
+        "再点一次确认：把{}侧按{}侧原文改写 {} 处（1 个文件 · 约 {}{}；只替换那几段字节，键顺序 / 缩进 / 换行都不动；Ctrl+Z 可整体撤销）",
+        "Click again to confirm: rewrite {} places on the {} side from the {} side's source (1 file · about {}{}; only those bytes change, key order / indentation / line endings stay; Ctrl+Z undoes it all)",
+    ),
+    (
+        "再点一次确认：把{}侧按{}侧原文改写 {} 行（1 个文件 · 约 {}{}；列数 / 分隔符不同时{}侧会跟{}侧一致；Ctrl+Z 可整体撤销{}）",
+        "Click again to confirm: rewrite {} rows on the {} side from the {} side's source (1 file · about {}{}; if columns / delimiters differ the {} side follows the {} side; Ctrl+Z undoes it all{})",
+    ),
+    (
+        "再点一次确认：把{}侧按{}侧逐格改写 {} 格（公式 / 数字格式一起搬；1 个文件 · 约 {}{}；别的格、样式表、合并区都不动；Ctrl+Z 可整体撤销{}）",
+        "Click again to confirm: rewrite {} cells on the {} side from the {} side (formulas / number formats come too; 1 file · about {}{}; other cells, styles and merged areas stay; Ctrl+Z undoes it all{})",
+    ),
+    (
+        "再点一次确认：把{}改成与{}一致（{} 处差异 · 1 个文件 · 约 {}{}；可用 Ctrl+Z 整体撤销）",
+        "Click again to confirm: make {} match {}({} differences · 1 file · about {}{}; Ctrl+Z undoes it all)",
+    ),
+    (
+        "左 {} 项 / 右 {} 项，{} 毫秒 · 相同 {}，不同 {}，仅左 {}，仅右 {}{}",
+        "{} left / {} right items in {} ms · {} same, {} different, {} left only, {} right only{}",
+    ),
+    ("左 {}", "Left {}"),
+    ("右 {}", "Right {}"),
+    ("重命名 {}", "Renamed {}"),
+];
 
 #[cfg(test)]
 mod tests {
-    use super::exact;
+    use super::{EN_PATTERNS, exact};
 
     /// 把 Rust 字符串字面量里的转义还原成运行时看到的样子。
     fn unescape(raw: &str) -> String {
@@ -1315,5 +2015,80 @@ mod tests {
     fn english_mode_keeps_unknown_strings_verbatim() {
         assert!(exact("这段中文故意不在词表里").is_none());
         assert_eq!(exact("保存"), Some("Save"));
+    }
+
+    /// 带变量的句子按骨架比：所有 `{…}` 都折成 `{}`。
+    fn skeleton_of(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '{' {
+                let mut closed = false;
+                for next in chars.by_ref() {
+                    if next == '}' {
+                        closed = true;
+                        break;
+                    }
+                }
+                if closed {
+                    out.push_str("{}");
+                } else {
+                    out.push('{');
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// `trf(format!(...))` 里的每张骨架都要有英文，不然英文模式下这类句子会掉回中文。
+    #[test]
+    fn every_templated_ui_string_has_english() {
+        let src = include_str!("main.rs");
+        let head = "trf(format!(";
+        let mut missing: Vec<String> = Vec::new();
+        let mut cursor = 0usize;
+        while let Some(offset) = src[cursor..].find(head) {
+            let mut at = cursor + offset + head.len();
+            while at < src.len() && src.as_bytes()[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            if at < src.len() && src.as_bytes()[at] == b'"' {
+                at += 1;
+                let mut literal = String::new();
+                let bytes = src.as_bytes();
+                while at < bytes.len() {
+                    if bytes[at] == b'\\' && at + 1 < bytes.len() {
+                        literal.push_str(&src[at..at + 2]);
+                        at += 2;
+                        continue;
+                    }
+                    if bytes[at] == b'"' {
+                        break;
+                    }
+                    let ch = src[at..].chars().next().unwrap();
+                    literal.push(ch);
+                    at += ch.len_utf8();
+                }
+                let skeleton = skeleton_of(&unescape(&literal));
+                if !skeleton.trim().is_empty()
+                    && !EN_PATTERNS
+                        .iter()
+                        .any(|(zh, _)| skeleton_of(zh) == skeleton)
+                {
+                    missing.push(skeleton);
+                }
+            }
+            cursor = at.max(cursor + 1);
+        }
+        missing.sort();
+        missing.dedup();
+        assert!(
+            missing.is_empty(),
+            "缺英文的模板 {} 条：{:?}",
+            missing.len(),
+            &missing[..missing.len().min(8)]
+        );
     }
 }
