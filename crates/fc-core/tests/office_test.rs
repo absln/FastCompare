@@ -348,7 +348,13 @@ fn docx_blocks_split_paragraphs_and_cells() {
     let blocks = fc_core::office::docx_blocks(&book).unwrap();
     let rows: Vec<(&str, &str, &str)> = blocks
         .iter()
-        .map(|block| (block.path.as_str(), block.kind, block.text.as_str()))
+        .map(|block| {
+            (
+                block.path.as_str(),
+                block.kind.as_str(),
+                block.text.as_str(),
+            )
+        })
         .collect();
     assert_eq!(
         rows,
@@ -371,4 +377,126 @@ fn docx_blocks_split_paragraphs_and_cells() {
     assert!(
         fc_core::structview::patch_values(fc_core::structview::Kind::Word, "", &[], &[]).is_err()
     );
+}
+
+const NUMBER_STYLES: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="5"><xf numFmtId="0"/><xf numFmtId="2"/><xf numFmtId="10"/><xf numFmtId="14"/><xf numFmtId="4"/></cellXfs></styleSheet>"#;
+
+fn number_workbook(path: &Path, decimals: &str, date: &str, follower: &str) {
+    let sheet = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="B1" s="1"><v>{decimals}</v></c><c r="C1" s="3"><v>{date}</v></c><c r="D1" s="4"><v>1234.5</v></c><c r="E1"><v>0.30000000000000004</v></c></row><row r="2"><c r="A2"><f t="shared" ref="A2:A3" si="0">SUM(B2:C2)</f><v>6</v></c></row><row r="3"><c r="A3"><f t="shared" si="0"/><v>{follower}</v></c></row></sheetData></worksheet>"#
+    );
+    write_zip(
+        path,
+        &[
+            ("[Content_Types].xml", "<Types/>"),
+            (
+                "xl/workbook.xml",
+                r#"<workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            ("xl/styles.xml", NUMBER_STYLES),
+            ("xl/worksheets/sheet1.xml", &sheet),
+        ],
+    );
+}
+
+#[test]
+fn xlsx_numbers_follow_their_format_and_shared_formulas_expand() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("left.xlsx");
+    let right = temp.path().join("right.xlsx");
+    // 3.14159 与 3.14158 在 `0.00` 下都显示 3.14；日期序列号 44927 / 44928 差一天。
+    number_workbook(&left, "3.14159", "44927", "8");
+    number_workbook(&right, "3.14158", "44928", "9");
+
+    let diff = xlsx_diff(&left, &right).unwrap();
+    let cell = |addr: &str| {
+        diff.cells
+            .iter()
+            .find(|cell| cell.addr == addr)
+            .unwrap_or_else(|| panic!("没有 {addr} 这一行"))
+    };
+    // 数字格式让两位小数相同的数不再算差异
+    assert_eq!(cell("Sheet1!B1").kind, CellKind::Same);
+    // 日期按 yyyy-mm-dd 显示，序列号差一天就是真差异
+    assert_eq!(cell("Sheet1!C1").left.as_deref(), Some("2023-01-01"));
+    assert_eq!(cell("Sheet1!C1").right.as_deref(), Some("2023-01-02"));
+    assert_eq!(cell("Sheet1!C1").kind, CellKind::Different);
+    // General 按 15 位有效数字抹掉浮点尾差
+    assert_eq!(cell("Sheet1!E1").left.as_deref(), Some("0.3"));
+    assert_eq!(cell("Sheet1!E1").kind, CellKind::Same);
+    // 从格没有公式文本，按主格平移出来显示
+    assert_eq!(cell("Sheet1!A3").left.as_deref(), Some("=SUM(B3:C3) ⇒ 8"));
+    assert_eq!(cell("Sheet1!A3").right.as_deref(), Some("=SUM(B3:C3) ⇒ 9"));
+    assert_eq!(diff.different, 2);
+}
+
+#[test]
+fn docx_headers_footers_comments_and_tracked_changes_are_compared() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("left.docx");
+    let right = temp.path().join("right.docx");
+    let body = |text: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>季度</w:t></w:r></w:p><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+        )
+    };
+    write_zip(
+        &left,
+        &[
+            ("[Content_Types].xml", "<Types/>"),
+            ("word/document.xml", &body("12%")),
+            (
+                "word/header1.xml",
+                r#"<w:hdr><w:p><w:r><w:t>内部资料</w:t></w:r></w:p></w:hdr>"#,
+            ),
+            (
+                "word/footer1.xml",
+                r#"<w:ftr><w:p><w:r><w:t>第 1 页</w:t></w:r></w:p></w:ftr>"#,
+            ),
+            (
+                "word/comments.xml",
+                r#"<w:comments><w:comment w:id="0" w:author="李四"><w:p><w:r><w:t>要核</w:t></w:r></w:p></w:comment></w:comments>"#,
+            ),
+        ],
+    );
+    let revised = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>季度</w:t></w:r></w:p><w:p><w:r><w:t></w:t></w:r><w:ins w:id="1"><w:r><w:t>15%</w:t></w:r></w:ins><w:del w:id="2"><w:r><w:delText>12%</w:delText></w:r></w:del></w:p></w:body></w:document>"#;
+    write_zip(
+        &right,
+        &[
+            ("[Content_Types].xml", "<Types/>"),
+            ("word/document.xml", revised),
+            (
+                "word/header1.xml",
+                r#"<w:hdr><w:p><w:r><w:t>内部资料（勿外传）</w:t></w:r></w:p></w:hdr>"#,
+            ),
+            (
+                "word/footer1.xml",
+                r#"<w:ftr><w:p><w:r><w:t>第 1 页</w:t></w:r></w:p></w:ftr>"#,
+            ),
+            (
+                "word/comments.xml",
+                r#"<w:comments><w:comment w:id="0" w:author="李四"><w:p><w:r><w:t>要核</w:t></w:r></w:p></w:comment><w:comment w:id="1" w:author="王五"><w:p><w:r><w:t>已改</w:t></w:r></w:p></w:comment></w:comments>"#,
+            ),
+        ],
+    );
+
+    let lines = docx_lines(&left).unwrap();
+    // 正文在前，页眉 / 页脚 / 批注按部件顺序跟在后面
+    assert_eq!(lines[0], "季度");
+    assert!(lines.contains(&"[页眉 1]".to_string()));
+    assert!(lines.contains(&"内部资料".to_string()));
+    assert!(lines.contains(&"[页脚 1]".to_string()));
+    assert!(lines.contains(&"[批注 1] 李四：要核".to_string()));
+
+    let blocks = fc_core::office::docx_blocks(&right).unwrap();
+    let path = |want: &str| blocks.iter().find(|block| block.path == want).cloned();
+    assert_eq!(path("hdr[1].p[1]").unwrap().kind, "段落");
+    assert_eq!(path("p[1]").unwrap().kind, "标题 1");
+    assert_eq!(path("p[2]").unwrap().text, "⟦+15%⟧⟦-12%⟧");
+    assert_eq!(path("ftr[1].p[1]").unwrap().text, "第 1 页");
+    assert_eq!(path("cmt[2]").unwrap().text, "王五：已改");
 }

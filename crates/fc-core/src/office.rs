@@ -7,9 +7,11 @@
 //! person typed) instead of the packed bytes, which change on every save even
 //! when nothing visible did.
 //!
-//! Deliberately shallow: styles, revisions, comments, embedded objects and
-//! number formats are ignored. `.doc` / `.xls` never come here, they stay
-//! binary comparisons.
+//! Word reads the body plus headers, footers and comments, marks tracked
+//! insertions / deletions and knows heading levels; Excel applies the cell's
+//! number format to the displayed value and expands shared formulas. Embedded
+//! objects and footnotes are still ignored. `.doc` / `.xls` never come here,
+//! they stay binary comparisons.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -71,7 +73,78 @@ fn ext_eq(path: &Path, want: &str) -> bool {
 pub fn docx_lines(path: &Path) -> std::io::Result<Vec<String>> {
     let mut archive = open_zip(path)?;
     let xml = read_entry(&mut archive, "word/document.xml")?;
-    Ok(document_lines(&xml))
+    let mut out = document_lines(&xml);
+    // 页眉 / 页脚 / 批注和正文同属一个文档，缺了就当没有（多数文档本来也没有页眉）。
+    for (index, part) in part_entries(&mut archive, "word/header")
+        .into_iter()
+        .enumerate()
+    {
+        out.push(format!("[页眉 {}]", index + 1));
+        out.extend(document_lines(&part));
+    }
+    for (index, part) in part_entries(&mut archive, "word/footer")
+        .into_iter()
+        .enumerate()
+    {
+        out.push(format!("[页脚 {}]", index + 1));
+        out.extend(document_lines(&part));
+    }
+    out.extend(comment_lines(&mut archive));
+    Ok(out)
+}
+
+/// 某前缀下的一组 XML 部件（`word/header1.xml`、`word/footer2.xml` …），按名字排序。
+fn part_entries(archive: &mut ZipArchive<BufReader<File>>, prefix: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for index in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(index) {
+            let name = entry.name().to_string();
+            if name.starts_with(prefix) && name.ends_with(".xml") {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    names
+        .into_iter()
+        .filter_map(|name| read_entry_opt(archive, &name))
+        .collect()
+}
+
+/// 批注一行一条：`[批注 1] 作者：文字`，段内换段用 `⏎` 连。
+fn comment_lines(archive: &mut ZipArchive<BufReader<File>>) -> Vec<String> {
+    let Some(xml) = read_entry_opt(archive, "word/comments.xml") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let mut no = 0usize;
+    while let Some(offset) = xml[cursor..].find("<w:comment ") {
+        let at = cursor + offset;
+        let Some(tag_end) = xml[at..].find('>') else {
+            break;
+        };
+        let tag = &xml[at..at + tag_end];
+        let body_start = at + tag_end + 1;
+        let body_end = xml[body_start..]
+            .find("</w:comment>")
+            .map(|offset| body_start + offset)
+            .unwrap_or(xml.len());
+        no += 1;
+        let text = paragraphs(&xml[body_start..body_end])
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ⏎ ");
+        let author = attr(tag, "w:author").unwrap_or_default();
+        out.push(if author.is_empty() {
+            format!("[批注 {no}] {text}")
+        } else {
+            format!("[批注 {no}] {}：{text}", unescape(&author))
+        });
+        cursor = (body_end + 12).min(xml.len());
+    }
+    out
 }
 
 /// Walk the body in document order, skipping over a table when one starts
@@ -115,11 +188,11 @@ fn document_lines(xml: &str) -> Vec<String> {
             if self_closing {
                 out.push(String::new());
             } else {
-                let mut text = String::new();
-                for run in runs(&xml[body_start..end]) {
-                    text.push_str(&run);
-                }
-                out.extend(text.split('\n').map(str::to_string));
+                out.extend(
+                    paragraph_text(&xml[body_start..end])
+                        .split('\n')
+                        .map(str::to_string),
+                );
             }
             cursor = if self_closing {
                 body_start
@@ -213,11 +286,81 @@ fn table_lines(table: &str) -> Vec<String> {
 pub fn docx_blocks(path: &Path) -> std::io::Result<Vec<crate::structview::Block>> {
     let mut archive = open_zip(path)?;
     let xml = read_entry(&mut archive, "word/document.xml")?;
-    Ok(document_blocks(&xml))
+    let mut out = Vec::new();
+    // 页眉页脚按部件分组，路径带 `hdr[1].` / `ftr[1].` 前缀，不与正文的 `p[N]` 撞号。
+    for (index, part) in part_entries(&mut archive, "word/header")
+        .into_iter()
+        .enumerate()
+    {
+        out.extend(part_blocks(
+            &part,
+            &format!("hdr[{}].", index + 1),
+            &format!("页眉 {} ", index + 1),
+        ));
+    }
+    out.extend(document_blocks(&xml));
+    for (index, part) in part_entries(&mut archive, "word/footer")
+        .into_iter()
+        .enumerate()
+    {
+        out.extend(part_blocks(
+            &part,
+            &format!("ftr[{}].", index + 1),
+            &format!("页脚 {} ", index + 1),
+        ));
+    }
+    if let Some(xml) = read_entry_opt(&mut archive, "word/comments.xml") {
+        out.extend(comment_blocks(&xml));
+    }
+    Ok(out)
+}
+
+/// 批注一块一条，路径 `cmt[N]`，值里带作者。
+fn comment_blocks(xml: &str) -> Vec<crate::structview::Block> {
+    use crate::structview::Block;
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let mut no = 0usize;
+    while let Some(offset) = xml[cursor..].find("<w:comment ") {
+        let at = cursor + offset;
+        let Some(tag_end) = xml[at..].find('>') else {
+            break;
+        };
+        let tag = &xml[at..at + tag_end];
+        let body_start = at + tag_end + 1;
+        let body_end = xml[body_start..]
+            .find("</w:comment>")
+            .map(|offset| body_start + offset)
+            .unwrap_or(xml.len());
+        no += 1;
+        let author = attr(tag, "w:author").map(|name| unescape(&name));
+        let text = paragraphs(&xml[body_start..body_end])
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ⏎ ");
+        out.push(Block {
+            label: format!("批注 {no}"),
+            path: format!("cmt[{no}]"),
+            kind: "批注".to_string(),
+            depth: 0,
+            text: match author {
+                Some(author) if !author.is_empty() => format!("{author}：{text}"),
+                _ => text,
+            },
+        });
+        cursor = (body_end + 12).min(xml.len());
+    }
+    out
 }
 
 /// 正文按文档序遍历：遇到表格整块吐单元格，否则一段一块。
 fn document_blocks(xml: &str) -> Vec<crate::structview::Block> {
+    part_blocks(xml, "", "")
+}
+
+/// 一个部件的块。页眉页脚用前缀把路径与标签隔开，免得和正文的 `p[N]` 抢号。
+fn part_blocks(xml: &str, path_prefix: &str, label_prefix: &str) -> Vec<crate::structview::Block> {
     use crate::structview::Block;
     let mut out: Vec<Block> = Vec::new();
     let mut cursor = 0usize;
@@ -242,7 +385,12 @@ fn document_blocks(xml: &str) -> Vec<crate::structview::Block> {
                 block_end(xml, body_start, "<w:tbl", "</w:tbl>")
             };
             tbl_no += 1;
-            out.extend(table_blocks(&xml[body_start..end], tbl_no));
+            out.extend(table_blocks(
+                &xml[body_start..end],
+                tbl_no,
+                path_prefix,
+                label_prefix,
+            ));
             cursor = if self_closing {
                 body_start
             } else {
@@ -258,20 +406,35 @@ fn document_blocks(xml: &str) -> Vec<crate::structview::Block> {
                     .unwrap_or(xml.len())
             };
             p_no += 1;
+            let body = if self_closing {
+                ""
+            } else {
+                &xml[body_start..end]
+            };
             let text = if self_closing {
                 String::new()
             } else {
-                let mut text = String::new();
-                for run in runs(&xml[body_start..end]) {
-                    text.push_str(&run);
-                }
-                text.replace('\n', " ⏎ ")
+                paragraph_text(body).replace('\n', " ⏎ ")
+            };
+            // 标题按层级成块：深度直接用标题级别，结构视图里能按章折起来。
+            let level = if self_closing {
+                None
+            } else {
+                heading_level(body)
+            };
+            let (kind, depth) = match level {
+                Some(level) => (format!("标题 {level}"), level),
+                None => ("段落".to_string(), 0),
+            };
+            let label = match level {
+                Some(level) => format!("{label_prefix}标题 {level} #{p_no}"),
+                None => format!("{label_prefix}段落 {p_no}"),
             };
             out.push(Block {
-                label: format!("段落 {p_no}"),
-                path: format!("p[{p_no}]"),
-                kind: "段落",
-                depth: 0,
+                label,
+                path: format!("{path_prefix}p[{p_no}]"),
+                kind,
+                depth,
                 text,
             });
             cursor = if self_closing {
@@ -284,8 +447,41 @@ fn document_blocks(xml: &str) -> Vec<crate::structview::Block> {
     out
 }
 
+/// 标题层级：`<w:pStyle w:val="Heading2"/>`（中文模板写 `标题 2`）或
+/// `<w:outlineLvl w:val="1"/>`（0 起）。都没有就当正文段落。
+fn heading_level(body: &str) -> Option<usize> {
+    if let Some(style) = val_attr(body, "<w:pStyle") {
+        let lower = style.to_ascii_lowercase();
+        let rest = lower
+            .strip_prefix("heading")
+            .or_else(|| style.strip_prefix("标题"));
+        if let Some(rest) = rest {
+            let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(level) = digits.parse::<usize>() {
+                if (1..=9).contains(&level) {
+                    return Some(level);
+                }
+            }
+        }
+    }
+    let level = val_attr(body, "<w:outlineLvl")?.parse::<usize>().ok()?;
+    (level < 9).then_some(level + 1)
+}
+
+/// 片段里第一个 `<tag …>` 的 `w:val`。
+fn val_attr(fragment: &str, tag: &str) -> Option<String> {
+    let at = find_open(fragment, 0, tag)?;
+    let end = fragment[at..].find('>')? + at;
+    attr(&fragment[at..end], "w:val")
+}
+
 /// 表格：每行每列各一块，路径 `tbl[1].r[2].c[3]`，这样加行删列只影响那几格。
-fn table_blocks(table: &str, tbl_no: usize) -> Vec<crate::structview::Block> {
+fn table_blocks(
+    table: &str,
+    tbl_no: usize,
+    path_prefix: &str,
+    label_prefix: &str,
+) -> Vec<crate::structview::Block> {
     use crate::structview::Block;
     let mut out = Vec::new();
     let mut row_no = 0usize;
@@ -313,9 +509,9 @@ fn table_blocks(table: &str, tbl_no: usize) -> Vec<crate::structview::Block> {
                 .collect::<Vec<_>>()
                 .join(" ");
             out.push(Block {
-                label: format!("表 {tbl_no} 行 {row_no} 列 {cell_no}"),
-                path: format!("tbl[{tbl_no}].r[{row_no}].c[{cell_no}]"),
-                kind: "单元格",
+                label: format!("{label_prefix}表 {tbl_no} 行 {row_no} 列 {cell_no}"),
+                path: format!("{path_prefix}tbl[{tbl_no}].r[{row_no}].c[{cell_no}]"),
+                kind: "单元格".to_string(),
                 depth: 2,
                 text,
             });
@@ -361,10 +557,7 @@ fn paragraphs(xml: &str) -> Vec<String> {
             .find("</w:p>")
             .map(|offset| body_start + offset)
             .unwrap_or(xml.len());
-        let mut text = String::new();
-        for run in runs(&xml[body_start..end]) {
-            text.push_str(&run);
-        }
+        let text = paragraph_text(&xml[body_start..end]);
         for line in text.split('\n') {
             out.push(line.to_string());
         }
@@ -427,6 +620,90 @@ fn runs(fragment: &str) -> Vec<String> {
     out
 }
 
+/// 段落正文。带修订痕迹时把插入 / 删除标出来（`⟦+…⟧` / `⟦-…⟧`），
+/// 否则就是普通文字——两条路对没开修订的文档输出完全一样。
+fn paragraph_text(body: &str) -> String {
+    if !body.contains("<w:ins") && !body.contains("<w:del") {
+        return runs(body).concat();
+    }
+    revision_runs(body).concat()
+}
+
+/// 修订版 `runs`：认 `<w:ins>` / `<w:del>` 的深浅，插入的文字加 `+`、删除的加 `-`。
+/// 删除的文字在 `<w:delText>` 里，普通 `runs` 会当它不存在——那等于把「有人删了」显示成
+/// 「什么都没发生」，比标出来更误导。
+fn revision_runs(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let mut inserted = 0usize;
+    let mut deleted = 0usize;
+    while cursor < body.len() {
+        let Some(offset) = body[cursor..].find('<') else {
+            break;
+        };
+        let at = cursor + offset;
+        let Some(close) = body[at..].find('>') else {
+            break;
+        };
+        let tag_end = at + close;
+        let tag = &body[at + 1..tag_end];
+        let self_closing = tag.ends_with('/');
+        let name = tag
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        let body_start = tag_end + 1;
+        match name {
+            "w:ins" => {
+                if !self_closing {
+                    inserted += 1;
+                }
+            }
+            "/w:ins" => inserted = inserted.saturating_sub(1),
+            "w:del" => {
+                if !self_closing {
+                    deleted += 1;
+                }
+            }
+            "/w:del" => deleted = deleted.saturating_sub(1),
+            "w:t" | "w:delText" => {
+                if self_closing {
+                    cursor = body_start;
+                    continue;
+                }
+                let closing = format!("</{name}>");
+                let (text, next) = match body[body_start..].find(&closing) {
+                    Some(end) => (
+                        &body[body_start..body_start + end],
+                        body_start + end + closing.len(),
+                    ),
+                    None => (&body[body_start..], body.len()),
+                };
+                let mark = if name == "w:delText" || deleted > 0 {
+                    "-"
+                } else if inserted > 0 {
+                    "+"
+                } else {
+                    ""
+                };
+                let text = unescape(text);
+                out.push(if mark.is_empty() {
+                    text
+                } else {
+                    format!("⟦{mark}{text}⟧")
+                });
+                cursor = next.min(body.len());
+                continue;
+            }
+            "w:tab" => out.push("\t".to_string()),
+            "w:br" => out.push("\n".to_string()),
+            _ => {}
+        }
+        cursor = body_start;
+    }
+    out
+}
+
 /// Text of every bare `<t>` (the shape used by shared strings and inline
 /// strings, which carry no `w:` prefix).
 fn plain_texts(fragment: &str) -> Vec<String> {
@@ -474,28 +751,34 @@ fn skip_close(fragment: &str, from: usize, closing: &str) -> usize {
 pub struct Sheet {
     pub name: String,
     /// `(address like A1, display value)`, address order preserved. Formula
-    /// cells read `=FORMULA ⇒ cached value`.
+    /// cells read `=FORMULA ⇒ cached value`; numbers are shown the way the
+    /// cell's number format shows them.
     pub cells: Vec<(String, String)>,
     /// Merged ranges exactly as the worksheet writes them (`A1:B2`).
     pub merges: Vec<String>,
+    /// Raw number behind each numeric cell, for the float-noise case
+    /// (`0.30000000000000004` vs `0.3`): display may differ, the number is equal.
+    pub numbers: BTreeMap<String, f64>,
 }
 
 fn sheets(path: &Path) -> std::io::Result<Vec<Sheet>> {
     let mut archive = open_zip(path)?;
     let shared = shared_strings(&mut archive);
     let plan = sheet_plan(&mut archive);
+    let styles = styles(&mut archive);
 
     let mut out = Vec::new();
     for (name, target) in plan {
         let Some(xml) = read_entry_opt(&mut archive, &target) else {
             continue;
         };
-        let cells = sheet_cells(&xml, &shared);
+        let (cells, numbers) = sheet_cells(&xml, &shared, &styles);
         let merges = sheet_merges(&xml);
         out.push(Sheet {
             name,
             cells,
             merges,
+            numbers,
         });
     }
     Ok(out)
@@ -609,18 +892,108 @@ fn sheet_plan(archive: &mut ZipArchive<BufReader<File>>) -> Vec<(String, String)
     plan
 }
 
-fn sheet_cells(xml: &str, shared: &[String]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+/// 单元格样式的数字格式：`cellXfs` 里每个 xf 的 `numFmtId`，加自定义 `numFmt` 表。
+/// 只读 `xl/styles.xml`，不存在就当全 General。
+#[derive(Debug, Default)]
+struct Styles {
+    xfs: Vec<u32>,
+    codes: BTreeMap<u32, String>,
+}
+
+impl Styles {
+    /// 某单元格（`s="索引"`）的格式代码；General 与内置号交给 `builtin_format`。
+    fn code_of(&self, style_index: Option<usize>) -> Option<String> {
+        let id = self.xfs.get(style_index?)?;
+        if let Some(code) = self.codes.get(id) {
+            return Some(code.clone());
+        }
+        builtin_format(*id).map(str::to_string)
+    }
+}
+
+/// Excel 内置格式号里我们认的那些（其余当 General）。
+fn builtin_format(id: u32) -> Option<&'static str> {
+    match id {
+        1 => Some("0"),
+        2 => Some("0.00"),
+        3 => Some("#,##0"),
+        4 => Some("#,##0.00"),
+        9 => Some("0%"),
+        10 => Some("0.00%"),
+        11 => Some("0.00E+00"),
+        14 => Some("yyyy-mm-dd"),
+        15 => Some("d-mmm-yy"),
+        16 => Some("d-mmm"),
+        17 => Some("mmm-yy"),
+        18 => Some("h:mm AM/PM"),
+        19 => Some("h:mm:ss AM/PM"),
+        20 => Some("h:mm"),
+        21 => Some("h:mm:ss"),
+        22 => Some("yyyy-mm-dd h:mm"),
+        45 => Some("mm:ss"),
+        46 => Some("[h]:mm:ss"),
+        47 => Some("mm:ss"),
+        _ => None,
+    }
+}
+
+fn styles(archive: &mut ZipArchive<BufReader<File>>) -> Styles {
+    let Some(xml) = read_entry_opt(archive, "xl/styles.xml") else {
+        return Styles::default();
+    };
+    let mut codes = BTreeMap::new();
+    let mut cursor = 0usize;
+    while let Some(offset) = xml[cursor..].find("<numFmt") {
+        let at = cursor + offset;
+        let Some(tag_end) = xml[at..].find('>') else {
+            break;
+        };
+        let tag = &xml[at..at + tag_end];
+        if let (Some(id), Some(code)) = (attr(tag, "numFmtId"), attr(tag, "formatCode")) {
+            if let Ok(id) = id.parse::<u32>() {
+                codes.insert(id, unescape(&code));
+            }
+        }
+        cursor = at + tag_end + 1;
+    }
+    let mut xfs = Vec::new();
+    if let Some(start) = xml.find("<cellXfs") {
+        if let Some(end) = xml[start..].find("</cellXfs>") {
+            let region = &xml[start..start + end];
+            let mut cursor = 0usize;
+            while let Some(offset) = region[cursor..].find("<xf") {
+                let at = cursor + offset;
+                let after = region.as_bytes().get(at + 3).copied();
+                if !matches!(after, Some(b' ') | Some(b'/') | Some(b'>')) {
+                    cursor = at + 3;
+                    continue;
+                }
+                let Some(tag_end) = region[at..].find('>') else {
+                    break;
+                };
+                let tag = &region[at..at + tag_end];
+                let id = attr(tag, "numFmtId")
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .unwrap_or(0);
+                xfs.push(id);
+                cursor = at + tag_end + 1;
+            }
+        }
+    }
+    Styles { xfs, codes }
+}
+
+/// 逐个走 `<c …>`，把标签、内部 XML 和地址交给回调。
+fn each_cell<'a>(xml: &'a str, mut visit: impl FnMut(&'a str, &'a str, &str)) {
     let mut cursor = 0usize;
     while let Some(offset) = xml[cursor..].find("<c ") {
         let at = cursor + offset;
-        let tag_end = match xml[at..].find('>') {
-            Some(offset) => at + offset,
-            None => break,
+        let Some(tag_end) = xml[at..].find('>') else {
+            break;
         };
-        let tag = &xml[at..tag_end];
+        let tag = &xml[at..at + tag_end];
         let self_closing = tag.ends_with('/');
-        let body_start = tag_end + 1;
+        let body_start = at + tag_end + 1;
         let body_end = if self_closing {
             body_start
         } else {
@@ -629,16 +1002,55 @@ fn sheet_cells(xml: &str, shared: &[String]) -> Vec<(String, String)> {
                 .map(|offset| body_start + offset)
                 .unwrap_or(xml.len())
         };
-        let body = &xml[body_start..body_end];
         cursor = if self_closing {
             body_start
         } else {
             (body_end + 4).min(xml.len())
         };
-
-        let Some(reference) = attr(tag, "r") else {
+        let Some(address) = attr(tag, "r") else {
             continue;
         };
+        visit(tag, &xml[body_start..body_end], &address);
+    }
+}
+
+/// 共享公式的「主格」：`si` → (公式文本, 主格地址)。从格只有空的 `<f t="shared" si="N"/>`，
+/// 公式本体在主格上，靠这里取回来再按本格地址平移。
+fn shared_masters(xml: &str) -> BTreeMap<String, (String, String)> {
+    let mut out = BTreeMap::new();
+    each_cell(xml, |tag, body, address| {
+        if attr(tag, "t").as_deref() == Some("shared") {
+            return;
+        }
+        let Some(at) = find_open(body, 0, "<f") else {
+            return;
+        };
+        let Some(end) = body[at..].find('>') else {
+            return;
+        };
+        let ftag = &body[at..at + end];
+        if attr(ftag, "t").as_deref() != Some("shared") || ftag.ends_with('/') {
+            return;
+        }
+        let Some(si) = attr(ftag, "si") else {
+            return;
+        };
+        if let Some(text) = formula_text(body) {
+            out.insert(si, (text, address.to_string()));
+        }
+    });
+    out
+}
+
+fn sheet_cells(
+    xml: &str,
+    shared: &[String],
+    styles: &Styles,
+) -> (Vec<(String, String)>, BTreeMap<String, f64>) {
+    let masters = shared_masters(xml);
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut numbers: BTreeMap<String, f64> = BTreeMap::new();
+    each_cell(xml, |tag, body, address| {
         let kind = attr(tag, "t").unwrap_or_default();
         let value = if kind == "s" {
             raw_value(body)
@@ -650,21 +1062,361 @@ fn sheet_cells(xml: &str, shared: &[String]) -> Vec<(String, String)> {
         } else {
             raw_value(body).unwrap_or_default()
         };
-        let formula = formula_text(body);
+        // 数字格：先按样式里的数字格式显示，再记下原始数值供容差比较。
+        let mut shown = None;
+        if kind.is_empty() || kind == "n" {
+            if let Ok(number) = value.trim().parse::<f64>() {
+                numbers.insert(address.to_string(), number);
+                shown = match styles
+                    .code_of(attr(tag, "s").and_then(|index| index.parse::<usize>().ok()))
+                {
+                    Some(code) => format_number(&value, &code),
+                    None => Some(general_display(&value)),
+                };
+            }
+        }
+        let shown = shown.unwrap_or_else(|| unescape(&value));
+
+        // 从格没有自己的公式文本，用主格的公式按地址平移出来，显示「它其实是什么公式」。
+        let formula = formula_text(body).or_else(|| {
+            let at = find_open(body, 0, "<f")?;
+            let end = body[at..].find('>')? + at;
+            let ftag = &body[at..at + end];
+            if attr(ftag, "t").as_deref() != Some("shared") || !ftag.ends_with('/') {
+                return None;
+            }
+            let (master, master_address) = masters.get(&attr(ftag, "si")?)?;
+            Some(shift_formula(master, master_address, address))
+        });
 
         // A cell whose value and formula are both empty carries no
         // information worth a row.
         if value.is_empty() && formula.is_none() {
-            continue;
+            return;
         }
         let display = match formula {
             Some(formula) if value.is_empty() => format!("={formula}"),
-            Some(formula) => format!("={formula} ⇒ {}", unescape(&value)),
-            None => unescape(&value),
+            Some(formula) => format!("={formula} ⇒ {shown}"),
+            None => shown,
         };
-        out.push((reference, display));
+        out.push((address.to_string(), display));
+    });
+    (out, numbers)
+}
+
+/// General 格式：按 15 位有效数字抹掉浮点尾差——Excel 就是这么显示的，
+/// `0.1+0.2` 存下来的 `0.30000000000000004` 人眼看到的是 `0.3`。
+/// 整数原样，超出 15 位整数或极小的数原样返回。
+fn general_display(raw: &str) -> String {
+    let Ok(value) = raw.trim().parse::<f64>() else {
+        return unescape(raw);
+    };
+    if !value.is_finite() {
+        return raw.to_string();
+    }
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let magnitude = value.abs().log10().floor() as i64 + 1;
+    if !(-15..=15).contains(&magnitude) {
+        return raw.to_string();
+    }
+    let decimals = (15 - magnitude).max(0) as usize;
+    let text = format!("{value:.decimals$}");
+    let text = match text.split_once('.') {
+        Some((whole, fraction)) => {
+            let fraction = fraction.trim_end_matches('0');
+            if fraction.is_empty() {
+                whole.to_string()
+            } else {
+                format!("{whole}.{fraction}")
+            }
+        }
+        None => text,
+    };
+    if text == "-0" {
+        "0".to_string()
+    } else {
+        text
+    }
+}
+
+/// 按数字格式把原始值写成「人看到的样子」。
+///
+/// 认常见的几种：固定小数位、千分位、百分比、日期时间。认不出（科学计数、
+/// 条件段、会计专用那些）返回 `None`，宁可显示原始数也不猜错。
+fn format_number(raw: &str, code: &str) -> Option<String> {
+    let code = code.trim();
+    if code.is_empty() || code.eq_ignore_ascii_case("general") || code.eq_ignore_ascii_case("@") {
+        return None;
+    }
+    let value = raw.trim().parse::<f64>().ok()?;
+    let section = code.split(';').next().unwrap_or(code);
+    let cleaned = strip_format_literals(section);
+    if cleaned.contains("E+") || cleaned.contains("e+") {
+        return None;
+    }
+    let percent = cleaned.contains('%');
+    let has_date = cleaned.chars().any(|c| matches!(c, 'y' | 'Y' | 'd' | 'D'));
+    let has_time = cleaned.chars().any(|c| matches!(c, 'h' | 'H' | 's' | 'S'));
+    if has_date || (has_time && !cleaned.contains('#')) {
+        return Some(format_serial(value, &cleaned));
+    }
+    let decimals = cleaned
+        .split('.')
+        .nth(1)
+        .map(|frac| frac.chars().filter(|c| *c == '0' || *c == '#').count())
+        .unwrap_or(0);
+    let thousands = cleaned.split('.').next().unwrap_or("").contains(',');
+    let scaled = if percent { value * 100.0 } else { value };
+    let text = format!("{scaled:.decimals$}");
+    let text = if thousands {
+        group_thousands(&text)
+    } else {
+        text
+    };
+    Some(if percent { format!("{text}%") } else { text })
+}
+
+/// 去掉格式代码里的字面量（`"年"`）、方括号段（`[$-409]`、`[红]`）和下划线 / 星号对齐符。
+fn strip_format_literals(code: &str) -> String {
+    let mut out = String::new();
+    let mut chars = code.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                for inner in chars.by_ref() {
+                    if inner == '"' {
+                        break;
+                    }
+                }
+            }
+            '[' => {
+                for inner in chars.by_ref() {
+                    if inner == ']' {
+                        break;
+                    }
+                }
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            '_' | '*' => {
+                chars.next();
+            }
+            other => out.push(other),
+        }
     }
     out
+}
+
+/// 为整数部分加千分位逗号（只处理 `-1234.56` 这种形状）。
+fn group_thousands(text: &str) -> String {
+    let (sign, rest) = match text.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", text),
+    };
+    let (whole, fraction) = match rest.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (rest, None),
+    };
+    let mut grouped = String::new();
+    for (index, ch) in whole.chars().enumerate() {
+        if index > 0 && (whole.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    match fraction {
+        Some(fraction) => format!("{sign}{grouped}.{fraction}"),
+        None => format!("{sign}{grouped}"),
+    }
+}
+
+/// 日期序列号（1900 制）按格式代码写成 `YYYY-MM-DD` / `HH:MM:SS` 这类文本。
+fn format_serial(serial: f64, code: &str) -> String {
+    let mut day = serial.floor() as i64;
+    let mut second = ((serial - serial.floor()) * 86_400.0).round() as i64;
+    if second >= 86_400 {
+        second -= 86_400;
+        day += 1;
+    }
+    if second < 0 {
+        second += 86_400;
+        day -= 1;
+    }
+    // 1900 制序列号换到 1970 制：25569 是 1970-01-01 的 Excel 序号。
+    let (year, month, dom) = civil_from_days(day - 25_569);
+    let (hour, minute, sec) = (second / 3600, (second % 3600) / 60, second % 60);
+    let lower = code.to_ascii_lowercase();
+    let has_date = lower.contains('y') || lower.contains('d');
+    let has_time = lower.contains('h') || lower.contains('s');
+    let date = format!("{year:04}-{month:02}-{dom:02}");
+    let time = if lower.contains('s') {
+        format!("{hour:02}:{minute:02}:{sec:02}")
+    } else {
+        format!("{hour:02}:{minute:02}")
+    };
+    match (has_date, has_time) {
+        (true, true) => format!("{date} {time}"),
+        (true, false) => date,
+        _ => time,
+    }
+}
+
+/// 自 1970-01-01 起的天数 → (年, 月, 日)，Howard Hinnant 的 civil_from_days。
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let dom = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, dom)
+}
+
+/// `A1` / `AB12` → (行, 列)，行列都从 1 起。
+fn cell_ref(address: &str) -> Option<(i64, i64)> {
+    let letters: String = address
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    let digits: String = address
+        .chars()
+        .skip_while(|c| c.is_ascii_alphabetic())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if letters.is_empty() || digits.is_empty() {
+        return None;
+    }
+    Some((digits.parse().ok()?, column_of(&letters)))
+}
+
+fn column_of(letters: &str) -> i64 {
+    let mut column = 0i64;
+    for byte in letters.bytes() {
+        column = column * 26 + i64::from(byte.to_ascii_uppercase() - b'A' + 1);
+    }
+    column
+}
+
+fn column_name(mut column: i64) -> String {
+    let mut out = String::new();
+    while column > 0 {
+        let rest = (column - 1) % 26;
+        out.insert(0, char::from(b'A' + rest as u8));
+        column = (column - 1) / 26;
+    }
+    out
+}
+
+/// 共享公式平移：把 `from` 主格上的相对引用按 (行差, 列差) 挪到 `to`。
+/// `$` 钉住的行列不动，字符串字面量与函数名（后面跟 `(`）不动。
+fn shift_formula(formula: &str, from: &str, to: &str) -> String {
+    let (Some((from_row, from_column)), Some((to_row, to_column))) = (cell_ref(from), cell_ref(to))
+    else {
+        return formula.to_string();
+    };
+    let (row_delta, column_delta) = (to_row - from_row, to_column - from_column);
+    if row_delta == 0 && column_delta == 0 {
+        return formula.to_string();
+    }
+    let bytes = formula.as_bytes();
+    let mut out = String::new();
+    let mut emitted = 0usize;
+    let mut in_string = false;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'"' {
+            in_string = !in_string;
+            index += 1;
+            continue;
+        }
+        if in_string || (byte != b'$' && !byte.is_ascii_alphabetic()) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        let mut cursor = index;
+        let column_absolute = bytes[cursor] == b'$';
+        if column_absolute {
+            cursor += 1;
+        }
+        let letters_start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_alphabetic() {
+            cursor += 1;
+        }
+        let letters = cursor - letters_start;
+        let mut row_absolute = false;
+        let mut digits_start = cursor;
+        let mut digits = 0usize;
+        let mut candidate = (1..=3).contains(&letters);
+        if candidate {
+            row_absolute = cursor < bytes.len() && bytes[cursor] == b'$';
+            if row_absolute {
+                cursor += 1;
+            }
+            digits_start = cursor;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            digits = cursor - digits_start;
+            candidate = (1..=7).contains(&digits);
+        }
+        if candidate {
+            let previous = if start == 0 { 0u8 } else { bytes[start - 1] };
+            let next = bytes.get(cursor).copied().unwrap_or(0);
+            candidate = !(previous.is_ascii_alphanumeric()
+                || previous == b'_'
+                || previous == b'$'
+                || previous == b'.')
+                && !(next.is_ascii_alphanumeric() || next == b'_' || next == b'(' || next == b'$');
+        }
+        if candidate {
+            let column = column_of(&formula[letters_start..letters_start + letters]);
+            let row: i64 = formula[digits_start..digits_start + digits]
+                .parse()
+                .unwrap_or(0);
+            let new_column = if column_absolute {
+                column
+            } else {
+                column + column_delta
+            };
+            let new_row = if row_absolute { row } else { row + row_delta };
+            if new_column >= 1 && new_row >= 1 {
+                out.push_str(&formula[emitted..start]);
+                if column_absolute {
+                    out.push('$');
+                }
+                out.push_str(&column_name(new_column));
+                if row_absolute {
+                    out.push('$');
+                }
+                out.push_str(&new_row.to_string());
+                emitted = cursor;
+            }
+            index = cursor;
+            continue;
+        }
+        index = start + 1;
+    }
+    out.push_str(&formula[emitted..]);
+    out
+}
+
+/// 两个数算不算同一个数：浮点尾差（`0.30000000000000004` vs `0.3`）不算差异。
+fn close_enough(left: f64, right: f64) -> bool {
+    if left == right {
+        return true;
+    }
+    let scale = left.abs().max(right.abs()).max(1.0);
+    (left - right).abs() <= 1e-9 * scale
 }
 
 /// Formula text inside `<f>…</f>`. Shared-formula followers have no text of
@@ -805,6 +1557,27 @@ pub fn xlsx_diff(left: &Path, right: &Path) -> std::io::Result<SheetDiff> {
             .flat_map(|sheet| sheet.merges.iter().cloned())
             .collect();
 
+        let left_numbers: BTreeMap<String, f64> = left_sheets
+            .iter()
+            .filter(|sheet| sheet.name == name)
+            .flat_map(|sheet| {
+                sheet
+                    .numbers
+                    .iter()
+                    .map(|(address, value)| (address.clone(), *value))
+            })
+            .collect();
+        let right_numbers: BTreeMap<String, f64> = right_sheets
+            .iter()
+            .filter(|sheet| sheet.name == name)
+            .flat_map(|sheet| {
+                sheet
+                    .numbers
+                    .iter()
+                    .map(|(address, value)| (address.clone(), *value))
+            })
+            .collect();
+
         let mut addresses: Vec<String> = left_cells.keys().cloned().collect();
         for address in right_cells.keys() {
             if !left_cells.contains_key(address) {
@@ -820,8 +1593,22 @@ pub fn xlsx_diff(left: &Path, right: &Path) -> std::io::Result<SheetDiff> {
             }
             let left_value = left_cells.get(&address).cloned();
             let right_value = right_cells.get(&address).cloned();
+            // 显示相同算同；显示不同但原始数值只差浮点尾数，也算同。
+            // 带公式的格子不走数值容差——公式换了但缓存值恰好一样，那是真差异。
+            let equal = match (&left_value, &right_value) {
+                (Some(left), Some(right)) => {
+                    left == right
+                        || (!left.contains('⇒')
+                            && !right.contains('⇒')
+                            && match (left_numbers.get(&address), right_numbers.get(&address)) {
+                                (Some(left), Some(right)) => close_enough(*left, *right),
+                                _ => false,
+                            })
+                }
+                _ => false,
+            };
             let kind = match (&left_value, &right_value) {
-                (Some(a), Some(b)) if a == b => {
+                (Some(_), Some(_)) if equal => {
                     report.same += 1;
                     CellKind::Same
                 }
@@ -996,7 +1783,7 @@ mod tests {
     fn sheet_cells_read_shared_and_inline_strings() {
         let shared = vec!["alpha".to_string(), "beta".to_string()];
         let xml = r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>42</v></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>inline</t></is></c><c r="B2" t="s"><v>1</v></c></row></sheetData></worksheet>"#;
-        let cells = sheet_cells(xml, &shared);
+        let (cells, numbers) = sheet_cells(xml, &shared, &Styles::default());
         assert_eq!(
             cells,
             vec![
@@ -1006,5 +1793,59 @@ mod tests {
                 ("B2".to_string(), "beta".to_string()),
             ]
         );
+        assert_eq!(numbers.get("B1").copied(), Some(42.0));
+        assert!(!numbers.contains_key("A1"));
+    }
+
+    #[test]
+    fn number_formats_change_how_a_value_reads() {
+        let styles = Styles {
+            xfs: vec![0, 2, 10, 14, 4],
+            codes: BTreeMap::from([(164, "0.0\"万\"".to_string())]),
+        };
+        let xml = r#"<worksheet><sheetData><row r="1"><c r="A1" s="1"><v>3.14159</v></c><c r="B1" s="2"><v>0.125</v></c><c r="C1" s="3"><v>44927</v></c><c r="D1" s="4"><v>1234.5</v></c><c r="E1" s="5"><v>2.34</v></c></row></sheetData></worksheet>"#;
+        let mut styles = styles;
+        styles.xfs.push(164);
+        let (cells, numbers) = sheet_cells(xml, &[], &styles);
+        let shown: Vec<&str> = cells.iter().map(|(_, value)| value.as_str()).collect();
+        // 3.14；12.50%；2023-01-01；1,234.50；自定义代码里的字面量不进比较
+        assert_eq!(
+            shown,
+            vec!["3.14", "12.50%", "2023-01-01", "1,234.50", "2.3"]
+        );
+        // 数字本身还在，浮点尾差靠它兜着。
+        assert_eq!(numbers.get("C1").copied(), Some(44927.0));
+    }
+
+    #[test]
+    fn shared_formula_followers_show_the_shifted_formula() {
+        let xml = r#"<worksheet><sheetData><row r="1"><c r="A1"><f t="shared" ref="A1:A2" si="0">SUM(B1:C1)+$D$1</f><v>6</v></c></row><row r="2"><c r="A2"><f t="shared" si="0"/><v>8</v></c></row></sheetData></worksheet>"#;
+        let (cells, _) = sheet_cells(xml, &[], &Styles::default());
+        assert_eq!(cells[0].1, "=SUM(B1:C1)+$D$1 ⇒ 6");
+        // 从格按本格地址平移：行 +1，钉住的行列不动
+        assert_eq!(cells[1].1, "=SUM(B2:C2)+$D$1 ⇒ 8");
+    }
+
+    #[test]
+    fn tracked_changes_show_what_was_inserted_and_deleted() {
+        let xml = r#"<w:body><w:p><w:r><w:t>保留 </w:t></w:r><w:ins w:id="1"><w:r><w:t>新增</w:t></w:r></w:ins><w:del w:id="2"><w:r><w:delText>旧字</w:delText></w:r></w:del></w:p></w:body>"#;
+        assert_eq!(paragraphs(xml), vec!["保留 ⟦+新增⟧⟦-旧字⟧"]);
+    }
+
+    #[test]
+    fn headings_carry_their_level_and_footnotes_stay_separate() {
+        let xml = r#"<w:body><w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>第一章</w:t></w:r></w:p><w:p><w:r><w:t>正文</w:t></w:r></w:p></w:body>"#;
+        let blocks = part_blocks(xml, "", "");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].kind, "标题 2");
+        assert_eq!(blocks[0].depth, 2);
+        assert_eq!(blocks[0].path, "p[1]");
+        assert_eq!(blocks[1].kind, "段落");
+        assert_eq!(blocks[1].depth, 0);
+
+        // 页眉走前缀，不会和正文的 p[1] 撞
+        let header = part_blocks(xml, "hdr[1].", "页眉 1 ");
+        assert_eq!(header[0].path, "hdr[1].p[1]");
+        assert_eq!(header[0].label, "页眉 1 标题 2 #1");
     }
 }

@@ -420,7 +420,7 @@ pub fn json_sides(left: Option<&[u8]>, right: Option<&[u8]>) -> Result<StructSid
 pub struct Block {
     pub label: String,
     pub path: String,
-    pub kind: &'static str,
+    pub kind: String,
     pub depth: usize,
     pub text: String,
 }
@@ -433,7 +433,7 @@ pub fn block_rows(blocks: Vec<Block>) -> Rows {
                 depth: block.depth,
                 label: block.label,
                 path: block.path,
-                kind: block.kind.to_string(),
+                kind: block.kind,
                 value: block.text,
                 // 块在 zip 里的 XML 上，没有「原文区间」可写：区间给空，写回一律拒。
                 span: (0, 0),
@@ -1273,14 +1273,14 @@ mod tests {
             Block {
                 label: "段落 1".to_string(),
                 path: "p[1]".to_string(),
-                kind: "段落",
+                kind: "段落".to_string(),
                 depth: 0,
                 text: "标题".to_string(),
             },
             Block {
                 label: "表 1 行 1 列 1".to_string(),
                 path: "tbl[1].r[1].c[1]".to_string(),
-                kind: "单元格",
+                kind: "单元格".to_string(),
                 depth: 2,
                 text: "1".to_string(),
             },
@@ -1290,14 +1290,14 @@ mod tests {
             Block {
                 label: "段落 1".to_string(),
                 path: "p[1]".to_string(),
-                kind: "段落",
+                kind: "段落".to_string(),
                 depth: 0,
                 text: "标题".to_string(),
             },
             Block {
                 label: "表 1 行 1 列 1".to_string(),
                 path: "tbl[1].r[1].c[1]".to_string(),
-                kind: "单元格",
+                kind: "单元格".to_string(),
                 depth: 2,
                 text: "2".to_string(),
             },
@@ -1310,7 +1310,7 @@ mod tests {
             block_rows(vec![Block {
                 label: "段落 1".to_string(),
                 path: "p[1]".to_string(),
-                kind: "段落",
+                kind: "段落".to_string(),
                 depth: 0,
                 text: "x".to_string(),
             }])
