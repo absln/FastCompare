@@ -1,13 +1,13 @@
-//! 过滤框的 gitignore 语法：`*`、`?`、`**`、行首 `/` 锚定、行尾 `/` 只匹配目录、`!` 取反。
+//! 过滤框的通配语法：`*`、`?`、`**`、行首 `/` 锚定、行尾 `/` 只匹配目录。
 //!
-//! 读法和 `.gitignore` 一样：**写出来的模式就是「排除」**，`!` 开头表示「放回来」。
-//! 不写任何规则 = 不过滤。过滤框里空格或逗号分隔多条规则，先按顺序判定，
-//! 后面的规则覆盖前面的，最后一条说了算；只看规则本身，不读磁盘上的 `.gitignore` 文件。
+//! 只有一种读法：**写出来的模式就是「排除」**，命中就藏起来（UX-26 统一口径）。
+//! 不提供 `!` 取反，也不提供「只看匹配」白名单——`!` 按字面字符匹配，写 `!*.md`
+//! 只会藏掉名字以 `!` 开头、`.md` 结尾的文件。不写任何规则 = 不过滤。
+//! 过滤框里一行一条规则，空格或逗号分隔也认；只看规则本身，不读磁盘上的 `.gitignore`。
 
 /// 一条规则。
 #[derive(Debug, Clone)]
 struct Rule {
-    negate: bool,
     dir_only: bool,
     anchored: bool,
     /// 已经按 `/` 切好的各段，小写。
@@ -27,11 +27,6 @@ impl Patterns {
             let mut token = raw.trim();
             if token.is_empty() || token == "/" {
                 continue;
-            }
-            let mut negate = false;
-            if let Some(rest) = token.strip_prefix('!') {
-                negate = true;
-                token = rest.trim();
             }
             let mut anchored = false;
             if let Some(rest) = token.strip_prefix('/') {
@@ -53,7 +48,6 @@ impl Patterns {
                 continue;
             }
             rules.push(Rule {
-                negate,
                 dir_only,
                 anchored,
                 segments,
@@ -66,42 +60,20 @@ impl Patterns {
         self.rules.is_empty()
     }
 
-    /// 排除用法（默认）：没写规则就全留；写了规则就是「命中即排除」，
-    /// `!` 开头的规则把命中的项重新放回来（和 `.gitignore` 的读法一致）。
+    /// 命中任意一条规则就排除（藏起来）；没写规则、或哪条都没命中就留下。
     pub fn keeps(&self, rel: &str, is_dir: bool) -> bool {
-        // `None`（没有任何规则命中）= 留下，所以默认值是 true。
-        self.last_hit(rel, is_dir).unwrap_or(true)
-    }
-
-    /// 白名单用法（过滤框的「只看匹配」）：写了规则就只留命中的那些，
-    /// `!` 开头表示把命中的排除掉；规则里全是 `!` 时等于什么都留。
-    pub fn picks(&self, rel: &str, is_dir: bool) -> bool {
-        match self.last_hit(rel, is_dir) {
-            None => !self.rules.iter().any(|rule| !rule.negate),
-            Some(negate) => !negate,
-        }
-    }
-
-    /// 按书写顺序求值，返回最后一个命中的规则是不是 `!` 开头（`None` = 没有任何规则命中）。
-    fn last_hit(&self, rel: &str, is_dir: bool) -> Option<bool> {
         if self.rules.is_empty() {
-            return None;
+            return true;
         }
         let path: Vec<String> = rel
             .split(['/', '\\'])
             .filter(|seg| !seg.is_empty())
             .map(|seg| seg.to_lowercase())
             .collect();
-        let mut hit: Option<bool> = None;
-        for rule in &self.rules {
-            if rule.dir_only && !is_dir {
-                continue;
-            }
-            if rule.hits(&path) {
-                hit = Some(rule.negate);
-            }
-        }
-        hit
+        !self
+            .rules
+            .iter()
+            .any(|rule| (!rule.dir_only || is_dir) && rule.hits(&path))
     }
 }
 
@@ -427,37 +399,18 @@ mod tests {
     }
 
     #[test]
-    fn negation_puts_a_match_back() {
-        assert!(keeps("*.rs !main.rs", "main.rs", false));
-        assert!(!keeps("*.rs !main.rs", "lib.rs", false));
-    }
-
-    #[test]
-    fn negation_alone_hides_nothing() {
-        assert!(keeps("!*.md", "README.md", false));
+    fn bang_is_just_a_literal_character() {
+        // UX-26：过滤只有「命中即排除」，`!` 不再取反、也不再放回。
+        assert!(keeps("!*.md", "README.md", false), "带 ! 的规则不该反转");
         assert!(keeps("!*.md", "main.rs", false));
-    }
-
-    #[test]
-    fn later_rules_win() {
-        assert!(!keeps("*.rs !main.rs main.rs", "main.rs", false));
-    }
-
-    #[test]
-    fn picks_is_the_whitelist_reading() {
-        // 「只看匹配」：写了 `*.rs` 就只剩 rs。
-        assert!(Patterns::parse("*.rs").picks("src/main.rs", false));
-        assert!(!Patterns::parse("*.rs").picks("README.md", false));
-        // 目录不命中就被排除，所以写白名单时要记得放回目录（`!*/` 之外用 `!` 通配也行）。
-        assert!(!Patterns::parse("*.rs").picks("src", true));
-        // `!` 在白名单里表示剔除。
-        assert!(!Patterns::parse("*.rs !lib.rs").picks("lib.rs", false));
-        assert!(Patterns::parse("*.rs !lib.rs").picks("main.rs", false));
-        // 只有 `!` 规则时退化成排除用法：命中的剔掉，其余全留。
-        assert!(!Patterns::parse("!*.md").picks("README.md", false));
-        assert!(Patterns::parse("!*.md").picks("main.rs", false));
-        // 空规则全留。
-        assert!(Patterns::parse("").picks("任意.txt", false));
+        // 真的是名字以 `!` 开头才命中：照样排除，没有「放回」。
+        assert!(!keeps("!*.md", "!note.md", false));
+        assert!(keeps("!note.md", "note.md", false));
+        assert!(!keeps("!note.md", "!note.md", false));
+        // 组合起来也一样：命中任意一条就是排除。
+        assert!(!keeps("*.rs !main.rs", "main.rs", false));
+        assert!(!keeps("*.rs !main.rs", "lib.rs", false));
+        assert!(keeps("*.rs !main.rs", "README.md", false));
     }
 
     fn file(left: Option<u64>, right: Option<u64>, mtime: Option<i64>) -> TreeRow {

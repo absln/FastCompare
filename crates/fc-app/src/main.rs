@@ -20,6 +20,7 @@ mod dropzone;
 mod edit;
 mod fileview;
 mod highlight;
+mod i18n;
 mod icons;
 mod instance;
 mod model;
@@ -45,6 +46,7 @@ use gpui::{
     WindowControlArea, WindowOptions, div, img, px, size, uniform_list,
 };
 use highlight::{Lang, changed_mask, pieces};
+use i18n::{tr, trf, trs};
 use model::{LineKind, MAX_ROWS, SectionRow, TreeRow, Verdict, build_rows};
 use shellmenu::{PICK_LEGEND, WITH_LEGEND};
 
@@ -133,9 +135,9 @@ enum ImageMode {
 impl ImageMode {
     fn label(self) -> &'static str {
         match self {
-            ImageMode::Side => "并排",
-            ImageMode::Overlay => "叠加",
-            ImageMode::Heat => "热力图",
+            ImageMode::Side => trs("并排"),
+            ImageMode::Overlay => trs("叠加"),
+            ImageMode::Heat => trs("热力图"),
         }
     }
 }
@@ -213,14 +215,14 @@ impl Filter {
 
     fn label(self) -> &'static str {
         match self {
-            Filter::All => "全部",
-            Filter::Diff => "仅差异",
-            Filter::Only => "仅独有",
-            Filter::LeftOnly => "仅左边独有",
-            Filter::RightOnly => "仅右边独有",
-            Filter::LeftNewer => "左边最新",
-            Filter::RightNewer => "右边最新",
-            Filter::Same => "仅相同",
+            Filter::All => trs("全部"),
+            Filter::Diff => trs("仅差异"),
+            Filter::Only => trs("仅独有"),
+            Filter::LeftOnly => trs("仅左边独有"),
+            Filter::RightOnly => trs("仅右边独有"),
+            Filter::LeftNewer => trs("左边最新"),
+            Filter::RightNewer => trs("右边最新"),
+            Filter::Same => trs("仅相同"),
         }
     }
 }
@@ -246,9 +248,9 @@ enum LineFilter {
 impl LineFilter {
     fn label(self) -> &'static str {
         match self {
-            LineFilter::All => "全部",
-            LineFilter::Diff => "仅差异",
-            LineFilter::Same => "仅相同",
+            LineFilter::All => trs("全部"),
+            LineFilter::Diff => trs("仅差异"),
+            LineFilter::Same => trs("仅相同"),
         }
     }
 
@@ -282,6 +284,87 @@ fn view_is_identical(view: &FileView) -> bool {
             .iter()
             .all(|line| !line.kind.is_change() && line.kind != LineKind::Minor),
         _ => false,
+    }
+}
+
+/// 按过滤框文本筛行：大小 / 时间规则（`size>1M`、`newer:7d`）先摘出来，
+/// 剩下的按通配规则**命中即排除**；目录被排除时整棵子树一起藏，
+/// 否则会出现「父目录没了、孩子还挂在那儿」。没有「只看匹配」档，也不认 `!` 取反（UX-26）。
+fn apply_text_filter(rows: &mut Vec<TreeRow>, text: &str) {
+    let (limits, name_text) = pattern::Limits::take(text);
+    if !limits.is_empty() {
+        rows.retain(|row| limits.keeps(row));
+    }
+    let patterns = pattern::Patterns::parse(&name_text);
+    if patterns.is_empty() {
+        return;
+    }
+    let mut drop = vec![false; rows.len()];
+    let mut cut: Option<usize> = None;
+    for (ix, row) in rows.iter().enumerate() {
+        if let Some(depth) = cut {
+            if row.depth > depth {
+                drop[ix] = true;
+                continue;
+            }
+            cut = None;
+        }
+        if !patterns.keeps(&row.rel, row.is_dir) {
+            drop[ix] = true;
+            if row.is_dir {
+                cut = Some(row.depth);
+            }
+        }
+    }
+    let mut ix = 0;
+    rows.retain(|_| {
+        let keep_it = !drop[ix];
+        ix += 1;
+        keep_it
+    });
+}
+
+/// 浮层菜单的落点：从期望左上角 `(x, y)` 往下弹，右边放不下就翻到点击点左侧，
+/// 下边放不下就翻到点击点上方；翻完仍不足（视口比菜单还小）就贴边留 4 px。
+/// `viewport` 是窗口逻辑尺寸 `(宽, 高)`，返回菜单实际的 `(left, top)`。
+fn place_menu(x: f32, y: f32, w: f32, h: f32, viewport: (f32, f32)) -> (f32, f32) {
+    const GAP: f32 = 4.0;
+    let (vw, vh) = viewport;
+    let mut left = if x + w <= vw - GAP { x } else { x - w };
+    if left + w > vw - GAP {
+        left = vw - w - GAP;
+    }
+    if left < GAP {
+        left = GAP;
+    }
+    let mut top = if y + h <= vh - GAP { y } else { y - h };
+    if top + h > vh - GAP {
+        top = vh - h - GAP;
+    }
+    if top < GAP {
+        top = GAP;
+    }
+    (left, top)
+}
+
+/// `full` 落在 `dir` 里面时返回相对路径（统一用 `/` 分隔）；不在里面返回 `None`。
+/// 用来把文件对标签的结论回填给来源目录标签（两侧路径 = 目录 + 同一个相对路径）。
+fn rel_under(dir: &str, full: &str) -> Option<String> {
+    let norm = |text: &str| {
+        text.trim()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let (dir, full) = (norm(dir), norm(full));
+    if dir.is_empty() || full.is_empty() {
+        return None;
+    }
+    let rest = full.strip_prefix(&dir)?.strip_prefix('/')?;
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.to_string())
     }
 }
 
@@ -383,20 +466,20 @@ impl CompareRule {
 
     fn label(self) -> &'static str {
         match self {
-            CompareRule::Smart => "智能",
-            CompareRule::Fast => "快速",
-            CompareRule::Checksum => "校验和",
-            CompareRule::Strong => "强校验",
+            CompareRule::Smart => trs("智能"),
+            CompareRule::Fast => trs("快速"),
+            CompareRule::Checksum => trs("校验和"),
+            CompareRule::Strong => trs("强校验"),
         }
     }
 
     /// 下拉里补一句人话，说清这一档会付出多少代价。
     fn hint(self) -> &'static str {
         match self {
-            CompareRule::Smart => "先比大小与时间，对不上才读内容 · 推荐",
-            CompareRule::Fast => "只比大小与时间，不读盘 · 最快，可能误判",
-            CompareRule::Checksum => "逐字节比并缓存 CRC32 · 重扫不再读盘",
-            CompareRule::Strong => "SHA-256 逐文件 · 最稳，最慢",
+            CompareRule::Smart => trs("先比大小与时间，对不上才读内容 · 推荐"),
+            CompareRule::Fast => trs("只比大小与时间，不读盘 · 最快，可能误判"),
+            CompareRule::Checksum => trs("逐字节比并缓存 CRC32 · 重扫不再读盘"),
+            CompareRule::Strong => trs("SHA-256 逐文件 · 最稳，最慢"),
         }
     }
 
@@ -769,47 +852,42 @@ impl Job {
 
     fn label(&self) -> String {
         match self {
-            Job::CopyIn { target, rels, .. } => {
-                format!(
-                    "写入 {}（{} 项）",
-                    archive_ops::file_label(target),
-                    rels.len()
-                )
-            }
-            Job::CopyOut { source, rels, .. } => {
-                format!(
-                    "从 {} 取出 {} 项",
-                    archive_ops::file_label(source),
-                    rels.len()
-                )
-            }
-            Job::Remove { target, rels } => {
-                format!(
-                    "删除 {}（{} 项）",
-                    archive_ops::file_label(target),
-                    rels.len()
-                )
-            }
-            Job::Rename { target, from, .. } => {
-                format!("重命名 {from}（{}）", archive_ops::file_label(target))
-            }
+            Job::CopyIn { target, rels, .. } => trf(format!(
+                "写入 {}（{} 项）",
+                archive_ops::file_label(target),
+                rels.len()
+            )),
+            Job::CopyOut { source, rels, .. } => trf(format!(
+                "从 {} 取出 {} 项",
+                archive_ops::file_label(source),
+                rels.len()
+            )),
+            Job::Remove { target, rels } => trf(format!(
+                "删除 {}（{} 项）",
+                archive_ops::file_label(target),
+                rels.len()
+            )),
+            Job::Rename { target, from, .. } => trf(format!(
+                "重命名 {from}（{}）",
+                archive_ops::file_label(target)
+            )),
             Job::Mkdir { target, rel } => {
-                format!("新建 {rel}（{}）", archive_ops::file_label(target))
+                trf(format!("新建 {rel}（{}）", archive_ops::file_label(target)))
             }
             Job::WriteMember { target, rel, .. } => {
-                format!("保存 {rel} 到 {}", archive_ops::file_label(target))
+                trf(format!("保存 {rel} 到 {}", archive_ops::file_label(target)))
             }
         }
     }
 
     fn stage(&self) -> String {
         match self {
-            Job::CopyIn { rels, .. } => format!("写入归档（{} 项）", rels.len()),
-            Job::CopyOut { rels, .. } => format!("从归档取出（{} 项）", rels.len()),
-            Job::Remove { rels, .. } => format!("从归档删除（{} 项）", rels.len()),
-            Job::Rename { from, to, .. } => format!("归档内改名 {from} → {to}"),
-            Job::Mkdir { rel, .. } => format!("归档内新建 {rel}"),
-            Job::WriteMember { rel, .. } => format!("写回成员 {rel}"),
+            Job::CopyIn { rels, .. } => trf(format!("写入归档（{} 项）", rels.len())),
+            Job::CopyOut { rels, .. } => trf(format!("从归档取出（{} 项）", rels.len())),
+            Job::Remove { rels, .. } => trf(format!("从归档删除（{} 项）", rels.len())),
+            Job::Rename { from, to, .. } => trf(format!("归档内改名 {from} → {to}")),
+            Job::Mkdir { rel, .. } => trf(format!("归档内新建 {rel}")),
+            Job::WriteMember { rel, .. } => trf(format!("写回成员 {rel}")),
         }
     }
 
@@ -998,7 +1076,7 @@ impl DiskPlan {
                 let stop = || cancel.load(Ordering::SeqCst);
                 let outcome: std::io::Result<()> = match kind {
                     DiskKind::Copy => to.as_ref().map_or_else(
-                        || Err(std::io::Error::other("缺少目标目录")),
+                        || Err(std::io::Error::other(tr("缺少目标目录"))),
                         |to| {
                             // 目标已有同名项：先备份原件，撤销才能还回去（不是删掉了事）。
                             if let Some(slot) = slots.get(ix) {
@@ -1014,7 +1092,7 @@ impl DiskPlan {
                         },
                     ),
                     DiskKind::Move => to.as_ref().map_or_else(
-                        || Err(std::io::Error::other("缺少目标目录")),
+                        || Err(std::io::Error::other(tr("缺少目标目录"))),
                         |to| {
                             fc_core::ops::copy_until(&from, to, rel, &stop)
                                 .and_then(|_| fc_core::ops::delete(&from, rel).map(|_| ()))
@@ -1023,9 +1101,9 @@ impl DiskPlan {
                     DiskKind::Delete => {
                         let source = from.join(rel);
                         match slots.get(ix) {
-                            None => Err(std::io::Error::other("没有备份槽，不敢删")),
+                            None => Err(std::io::Error::other(tr("没有备份槽，不敢删"))),
                             Some(_) if !source.exists() => {
-                                Err(std::io::Error::other(format!("{rel} 不存在")))
+                                Err(std::io::Error::other(trf(format!("{rel} 不存在"))))
                             }
                             Some(slot) => crate::ops::backup_any(&source, slot)
                                 .map_err(std::io::Error::other)
@@ -1211,7 +1289,7 @@ fn read_side_bytes(base: &std::path::Path, rel: &str, archive: bool) -> Result<V
     } else {
         base.join(rel)
     };
-    std::fs::read(&path).map_err(|err| format!("读不了 {}：{err}", path.display()))
+    std::fs::read(&path).map_err(|err| trf(format!("读不了 {}：{err}", path.display())))
 }
 
 /// 文件视图里右键点某一行后的菜单：位置、它是第几个差异行、点的是哪一栏。
@@ -1262,7 +1340,7 @@ struct Tab {
 impl Tab {
     fn title(&self) -> String {
         if self.blank || self.left.trim().is_empty() && self.right.trim().is_empty() {
-            return "新建比较".to_string();
+            return tr("新建比较").to_string();
         }
         let name = |path: &str| -> String {
             std::path::Path::new(path)
@@ -1396,6 +1474,8 @@ struct Fcmp {
     filter_text: String,
     /// 首页「快捷键」里改过的键位（动作 id → 键位串）；没改的按 `KEY_ACTIONS` 的默认值。
     keys: std::collections::BTreeMap<String, String>,
+    /// 鼠标拖选的行锚点：按下时记住，拖过别的行就把选区拉到那儿，松手清掉。
+    sel_drag: Option<usize>,
     /// 正在等用户按键的那个动作 id（首页点过它之后进入这个状态）。
     key_pick: Option<String>,
     /// 目录比较规则（智能 / 快速 / 校验和 / 强校验），跟着上次的选择走。
@@ -1410,9 +1490,6 @@ struct Fcmp {
     /// 过滤弹层每一行文字在窗口里的位置：渲染时由 canvas 记下，
     /// 鼠标点进某一行就能把光标落到点中的那个字符上（而不是永远跳到行尾）。
     filter_row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
-    /// 过滤框的用法：`false` = 命中就排除（默认，gitignore 的读法），
-    /// `true` = 只看命中（白名单：写了 `*.rs` 就只留 rs）。
-    filter_include: bool,
     /// 目录行的写操作与撤销栈。
     ops: Ops,
     /// 预览面板；Esc 关闭。
@@ -1707,7 +1784,7 @@ impl Fcmp {
             flat: false,
             scan_progress: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             cancel_scan: None,
-            status: "填写左右路径后按回车或点「比较」".into(),
+            status: tr("填写左右路径后按回车或点「比较」").into(),
             busy: false,
             picking: false,
             chain_pick: false,
@@ -1732,12 +1809,12 @@ impl Fcmp {
             filter_text: String::new(),
             keys: std::collections::BTreeMap::new(),
             key_pick: None,
+            sel_drag: None,
             rule: CompareRule::Smart,
             rule_menu: None,
             filter_cursor: (0, 0),
             filter_anchor: None,
             filter_row_bounds: Rc::new(RefCell::new(Vec::new())),
-            filter_include: false,
             ops: Ops::persistent(),
             preview: None,
             hex_start: 0,
@@ -1813,9 +1890,17 @@ impl Fcmp {
         };
         // 会话列表和上次的路径一起读进来。
         app.saved = store::load();
-        // 过滤框跟着上次的规则与用法走（下面那几个 `FCMP_DEBUG_*` 会再盖一次）。
+        // 界面语言：上次的选择；`FCMP_LANG=zh|en` 可临时盖掉（验收 / 脚本用）。
+        if let Some(lang) = i18n::Lang::of(&app.saved.lang) {
+            i18n::set_lang(lang);
+        }
+        if let Ok(fill) = std::env::var("FCMP_LANG")
+            && let Some(lang) = i18n::Lang::of(&fill)
+        {
+            i18n::set_lang(lang);
+        }
+        // 过滤框跟着上次的规则走（下面那个 `FCMP_DEBUG_FILTER_TEXT` 会再盖一次）。
         app.filter_text = app.saved.filter.clone();
-        app.filter_include = app.saved.filter_include;
         // 分段上下文行数也跟着上次走（旧会话文件没有这一项时默认 3）。
         if CONTEXT_CHOICES.contains(&app.saved.context) {
             app.context = app.saved.context;
@@ -1867,13 +1952,11 @@ impl Fcmp {
             _ => {}
         }
 
-        // 截图 / 验收用：`FCMP_DEBUG_FILTER_TEXT=*.rs` 预填过滤框，
-        // 再给一个 `FCMP_DEBUG_FILTER_INCLUDE=1` 直接进「只看匹配」那一档。
+        // 截图 / 验收用：`FCMP_DEBUG_FILTER_TEXT=*.rs` 预填过滤框。
+        // `FCMP_DEBUG_FILTER_INCLUDE` 已废弃（UX-26：过滤统一「命中即排除」），
+        // 旧脚本设了也不再有效。
         if let Ok(text) = std::env::var("FCMP_DEBUG_FILTER_TEXT") {
             app.filter_text = text;
-        }
-        if std::env::var("FCMP_DEBUG_FILTER_INCLUDE").is_ok() {
-            app.filter_include = true;
         }
         // 截图 / 验收用：`FCMP_DEBUG_TABLE=1:0.01` 直接开表格对齐（列从 1 数）。
         if let Ok(spec) = std::env::var("FCMP_DEBUG_TABLE") {
@@ -2047,10 +2130,10 @@ impl Fcmp {
             }
             if let Some(path) = line.strip_prefix("left\t") {
                 self.pending_left = Some(path.to_string());
-                self.status = format!(
+                self.status = trf(format!(
                     "已把 {path} 记为左侧：去{}里对另一项点「{WITH_LEGEND}」",
                     shellmenu::platform_label()
-                )
+                ))
                 .into();
             } else if let Some(path) = line.strip_prefix("with\t") {
                 match self.pending_left.take() {
@@ -2060,7 +2143,8 @@ impl Fcmp {
                     }
                     None => {
                         self.status =
-                            format!("还没有左侧比较项：先对 {path} 点「{PICK_LEGEND}」").into();
+                            trf(format!("还没有左侧比较项：先对 {path} 点「{PICK_LEGEND}」"))
+                                .into();
                     }
                 }
             } else {
@@ -2072,7 +2156,7 @@ impl Fcmp {
                     None => {
                         self.pending_left = Some(line.clone());
                         self.status =
-                            format!("已把 {line} 记为左侧，再给一个路径就开始比较").into();
+                            trf(format!("已把 {line} 记为左侧，再给一个路径就开始比较")).into();
                     }
                 }
             }
@@ -2101,7 +2185,7 @@ impl Fcmp {
     fn drop_into(&mut self, paths: Vec<std::path::PathBuf>, side: Side, cx: &mut Context<Self>) {
         // 正在编辑、还没保存：这一投会把未保存的行冲掉，先挡住，别悄悄丢用户的东西。
         if self.line_edit.is_some() {
-            self.status = "这一行还没保存：先 Ctrl+S 保存或 Esc 取消，再拖进来".into();
+            self.status = tr("这一行还没保存：先 Ctrl+S 保存或 Esc 取消，再拖进来").into();
             cx.notify();
             return;
         }
@@ -2111,7 +2195,7 @@ impl Fcmp {
             self.left_path.clone()
         };
         let Some(plan) = dropzone::plan(&paths, side == Side::Left, &other_side) else {
-            self.status = "拖过来的东西本机找不到，没法比较".into();
+            self.status = tr("拖过来的东西本机找不到，没法比较").into();
             cx.notify();
             return;
         };
@@ -2137,7 +2221,7 @@ impl Fcmp {
             self.leave_file_view();
             if same {
                 self.start_scan(cx);
-                self.status = "就是这对路径，已重新扫描".into();
+                self.status = tr("就是这对路径，已重新扫描").into();
                 return;
             }
             self.open_pair(plan.left, plan.right, cx);
@@ -2174,15 +2258,15 @@ impl Fcmp {
             // 另一侧还没有路径：先离开主页把这一侧摆出来，等第二个路径。
             self.home = false;
             self.view = View::Dir;
-            self.status = format!(
+            self.status = trf(format!(
                 "已把 {} 放到{}：另一侧还没有路径，再拖一个过来",
                 tail_path(&dropped, 40),
                 if side == Side::Left {
-                    "左侧"
+                    tr("左侧")
                 } else {
-                    "右侧"
+                    tr("右侧")
                 }
-            )
+            ))
             .into();
             self.persist();
             cx.notify();
@@ -2216,7 +2300,7 @@ impl Fcmp {
         self.preselect = None;
         self.pending_expanded.clear();
         self.editing = None;
-        self.status = "开始比较…".into();
+        self.status = tr("开始比较…").into();
         self.start_scan(cx);
     }
 
@@ -2230,9 +2314,9 @@ impl Fcmp {
             String::new()
         };
         self.status = if light {
-            "已切到明色主题"
+            tr("已切到明色主题")
         } else {
-            "已切回暗色主题"
+            tr("已切回暗色主题")
         }
         .into();
         self.persist();
@@ -2321,7 +2405,7 @@ impl Fcmp {
                 true
             }
             "refresh" => {
-                self.status = "重新扫描…".into();
+                self.status = tr("重新扫描…").into();
                 self.start_scan(cx);
                 true
             }
@@ -2348,7 +2432,7 @@ impl Fcmp {
         };
         if keystroke.key == "escape" {
             self.key_pick = None;
-            self.status = "已取消改键".into();
+            self.status = tr("已取消改键").into();
             cx.notify();
             return true;
         }
@@ -2361,7 +2445,7 @@ impl Fcmp {
                 .find(|(action, ..)| *action == id)
                 .map(|(_, label, _)| *label)
                 .unwrap_or(id.as_str());
-            self.status = format!("「{label}」已恢复默认：{}", default_key(&id)).into();
+            self.status = trf(format!("「{label}」已恢复默认：{}", default_key(&id))).into();
             self.persist();
             cx.notify();
             return true;
@@ -2376,7 +2460,10 @@ impl Fcmp {
             .find(|(action, ..)| *action != id && self.binding(action) == combo)
         {
             let _ = other;
-            self.status = format!("{combo} 已经给了「{label}」，换一个键位，或先把它改掉").into();
+            self.status = trf(format!(
+                "{combo} 已经给了「{label}」，换一个键位，或先把它改掉"
+            ))
+            .into();
             cx.notify();
             return true;
         }
@@ -2387,7 +2474,7 @@ impl Fcmp {
             .find(|(action, ..)| *action == id)
             .map(|(_, label, _)| *label)
             .unwrap_or(id.as_str());
-        self.status = format!("「{label}」已改成 {combo}").into();
+        self.status = trf(format!("「{label}」已改成 {combo}")).into();
         self.persist();
         cx.notify();
         true
@@ -2404,12 +2491,12 @@ impl Fcmp {
             Ok(()) => {
                 self.menu_installed = !self.menu_installed;
                 self.status = if self.menu_installed {
-                    format!(
+                    trf(format!(
                         "已加进右键菜单：先对一项点「{PICK_LEGEND}」，再对另一项点「{WITH_LEGEND}」"
-                    )
+                    ))
                     .into()
                 } else {
-                    format!("已从{}菜单移除", shellmenu::platform_label()).into()
+                    trf(format!("已从{}菜单移除", shellmenu::platform_label())).into()
                 };
                 shellmenu::set_with_visible(self.menu_installed && self.pending_left.is_some());
             }
@@ -2484,7 +2571,7 @@ impl Fcmp {
                         return false;
                     }
                     this.refresh_stamp();
-                    this.status = "检测到外部改动，正在重新比较…".into();
+                    this.status = tr("检测到外部改动，正在重新比较…").into();
                     this.pending_expanded = expanded_list(&this.expanded);
                     this.preselect = this.selected.clone();
                     this.start_scan(cx);
@@ -2562,9 +2649,8 @@ impl Fcmp {
             tab: self.active,
             sessions,
             theme: self.saved.theme.clone(),
-            // 过滤规则与用法一起存：重启后照旧生效，不用每次重敲。
+            // 过滤规则一起存：重启后照旧生效，不用每次重敲。
             filter: self.filter_text.clone(),
-            filter_include: self.filter_include,
             context: self.context,
             // 文件视图的「全部 / 仅差异 / 仅相同」也记住，下次打开别的文件照旧。
             line_filter: self.line_filter.key().to_string(),
@@ -2572,6 +2658,8 @@ impl Fcmp {
             keys: self.keys.clone(),
             // 目录比较规则：下次开一对新目录照这一档走。
             compare_rule: self.rule.key().to_string(),
+            // 界面语言也跟着存：重启后照旧。
+            lang: i18n::lang().key().to_string(),
         });
     }
 
@@ -2648,7 +2736,7 @@ impl Fcmp {
         // 展开状态等扫描完再套回去（扫描开始会先清空）。
         self.pending_expanded = tab.expanded.clone();
         if self.left_path.trim().is_empty() && self.right_path.trim().is_empty() {
-            self.status = "填写左右路径后按回车或点「比较」".into();
+            self.status = tr("填写左右路径后按回车或点「比较」").into();
             self.persist();
             cx.notify();
         } else if let Some(cached) = tab.cache.clone() {
@@ -2661,7 +2749,7 @@ impl Fcmp {
             self.busy = false;
             self.rebuild_rows();
             self.refresh_stamp();
-            self.status = "已切回这个标签：沿用上次的比较结果，F5 才重新比较".into();
+            self.status = tr("已切回这个标签：沿用上次的比较结果，F5 才重新比较").into();
             self.persist();
             cx.notify();
         } else {
@@ -2684,7 +2772,7 @@ impl Fcmp {
             self.right_path.clear();
             self.selected = None;
             self.editing = None;
-            self.status = "已关闭最后一个比较标签，回到主页".into();
+            self.status = tr("已关闭最后一个比较标签，回到主页").into();
             self.persist();
             cx.notify();
             return;
@@ -2719,7 +2807,7 @@ impl Fcmp {
         self.preselect = None;
         self.path_backup = Some((Side::Left, String::new()));
         self.editing = Some(Side::Left);
-        self.status = "填写左右路径后按回车或点「比较」".into();
+        self.status = tr("填写左右路径后按回车或点「比较」").into();
         self.persist();
         cx.notify();
     }
@@ -2742,73 +2830,15 @@ impl Fcmp {
                 let filter = self.filter;
                 self.rows
                     .retain(|row| filter.matches(row, self.ignore_minor));
-                // 过滤文本里除了通配，还可以写大小 / 时间（`size>1M`、`newer:7d`），
-                // 这些先被摘出来，剩下的一段才是 gitignore 风格的通配规则。
-                let (limits, name_text) = pattern::Limits::take(&self.filter_text);
-                if !limits.is_empty() {
-                    self.rows.retain(|row| limits.keeps(row));
-                }
-                let patterns = pattern::Patterns::parse(&name_text);
-                if !patterns.is_empty() {
-                    if self.filter_include {
-                        // 白名单（只看匹配）：命中行留下，同时留下它的祖先目录，否则看不出层级。
-                        let mut keep = vec![false; self.rows.len()];
-                        for (ix, row) in self.rows.iter().enumerate() {
-                            if patterns.picks(&row.rel, row.is_dir) {
-                                keep[ix] = true;
-                                let mut depth = row.depth;
-                                let mut at = ix;
-                                while depth > 0 && at > 0 {
-                                    at -= 1;
-                                    if self.rows[at].depth < depth {
-                                        keep[at] = true;
-                                        depth = self.rows[at].depth;
-                                    }
-                                }
-                            }
-                        }
-                        let mut ix = 0;
-                        self.rows.retain(|_| {
-                            let keep_it = keep[ix];
-                            ix += 1;
-                            keep_it
-                        });
-                    } else {
-                        // 排除语义：命中规则的行藏掉，目录被排除时整棵子树一起藏
-                        // （否则会出现「父目录没了、孩子还挂在那儿」）。
-                        let mut drop = vec![false; self.rows.len()];
-                        let mut cut: Option<usize> = None;
-                        for (ix, row) in self.rows.iter().enumerate() {
-                            if let Some(depth) = cut {
-                                if row.depth > depth {
-                                    drop[ix] = true;
-                                    continue;
-                                }
-                                cut = None;
-                            }
-                            if !patterns.keeps(&row.rel, row.is_dir) {
-                                drop[ix] = true;
-                                if row.is_dir {
-                                    cut = Some(row.depth);
-                                }
-                            }
-                        }
-                        let mut ix = 0;
-                        self.rows.retain(|_| {
-                            let keep_it = !drop[ix];
-                            ix += 1;
-                            keep_it
-                        });
-                    }
-                }
+                apply_text_filter(&mut self.rows, &self.filter_text);
             }
             None => self.rows.clear(),
         }
         // 行数到顶时把话说清楚——不提示的话，看起来就像「有些东西不见了」。
         if self.rows.len() >= MAX_ROWS {
-            self.status = format!(
+            self.status = trf(format!(
                 "列表已到 {MAX_ROWS} 行显示上限，更深的内容没有铺进来（收起一些目录再展开别处即可）"
-            )
+            ))
             .into();
         }
     }
@@ -2828,9 +2858,9 @@ impl Fcmp {
         let empty = rules.is_empty();
         // 一行一条的规则在按钮里放不下：显示第一条 + 还有几条，点开就能逐行改。
         let shown = match (rules.first(), rules.len()) {
-            (None, _) => "文件过滤（通配）…".to_string(),
+            (None, _) => tr("文件过滤（通配）…").to_string(),
             (Some(first), 1) => first.to_string(),
-            (Some(first), n) => format!("{first}  +{} 条", n - 1),
+            (Some(first), n) => trf(format!("{first}  +{} 条", n - 1)),
         };
         div()
             .id("filter-box")
@@ -2849,27 +2879,15 @@ impl Fcmp {
             .text_xs()
             .text_color(rgb(if empty { DIM } else { FG }))
             .cursor_text()
-            // 有规则时在左边挂一枚小标记，一眼看出现在是「排除」还是「只看」。
+            // 有规则时在左边挂一枚小标记：过滤只有「排除」一种读法（UX-26）。
             .when(!empty, |this| {
                 this.child(
                     div()
                         .px_1()
                         .rounded_sm()
-                        .bg(rgb(if self.filter_include {
-                            0x1f4d33
-                        } else {
-                            0x4a2a24
-                        }))
-                        .text_color(rgb(if self.filter_include {
-                            0x7fdc9b
-                        } else {
-                            0xf0a08a
-                        }))
-                        .child(if self.filter_include {
-                            "只看"
-                        } else {
-                            "排除"
-                        }),
+                        .bg(rgb(0x4a2a24))
+                        .text_color(rgb(0xf0a08a))
+                        .child(tr("排除")),
                 )
             })
             .child(
@@ -2920,42 +2938,9 @@ impl Fcmp {
             .into_any_element()
     }
 
-    /// 过滤弹层里的模式药丸：`排除匹配`（默认）与`只看匹配`（白名单）。
-    fn filter_mode_pill(&self, include: bool, label: &str, cx: &mut Context<Self>) -> AnyElement {
-        let on = self.filter_include == include;
-        div()
-            .id(if include {
-                "filter-mode-include"
-            } else {
-                "filter-mode-exclude"
-            })
-            .px_2()
-            .py_0p5()
-            .rounded_full()
-            .border_1()
-            .border_color(rgb(if on { ACCENT } else { BORDER }))
-            .bg(rgb(if on { ACCENT } else { FIELD }))
-            .text_xs()
-            .text_color(rgb(if on { 0xffffff } else { DIM }))
-            .cursor_pointer()
-            .child(SharedString::from(label.to_string()))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _event, window, cx| {
-                    this.filter_include = include;
-                    this.rebuild_rows();
-                    this.persist();
-                    window.focus(&this.focus);
-                    cx.notify();
-                }),
-            )
-            .into_any_element()
-    }
-
     /// 过滤规则弹层：一行一条，直接改、改完立刻重扫。
     /// 右上角 `×`、点弹层外面、「完成」三个出口都能关（不再只能靠 Esc）。
     fn filter_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
-        let include = self.filter_include;
         let lines: Vec<String> = rule_lines(&self.filter_text)
             .iter()
             .map(|line| line.to_string())
@@ -3023,9 +3008,9 @@ impl Fcmp {
                 if focused {
                     body = body.child(caret());
                     // 占位提示只画在光标那一行，空白行多了也不会满屏灰字。
-                    body = body.child(div().text_color(rgb(DIM)).child(SharedString::from(
+                    body = body.child(div().text_color(rgb(DIM)).child(SharedString::from(tr(
                         "一行一条规则：*.bak、/build、!keep.txt、size>1M…",
-                    )));
+                    ))));
                 }
             } else {
                 match sel {
@@ -3256,10 +3241,10 @@ impl Fcmp {
                                         div()
                                             .text_sm()
                                             .text_color(rgb(FG))
-                                            .child("文件过滤（通配）· 一行一条规则"),
+                                            .child(tr("文件过滤（通配）· 一行一条规则")),
                                     )
                                     .child(div().text_xs().text_color(rgb(DIM)).child(
-                                        SharedString::from(format!("{} 条", lines.len())),
+                                        SharedString::from(trf(format!("{} 条", lines.len()))),
                                     )),
                             )
                             .child(
@@ -3267,15 +3252,6 @@ impl Fcmp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    // 两枚药丸：排除匹配（默认，gitignore 读法）/ 只看匹配（白名单）。
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(self.filter_mode_pill(false, "排除匹配", cx))
-                                            .child(self.filter_mode_pill(true, "只看匹配", cx)),
-                                    )
                                     .child(
                                         div()
                                             .id("filter-close")
@@ -3333,7 +3309,7 @@ impl Fcmp {
                                     .text_color(rgb(FG))
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(0x2a2f38)))
-                                    .child("＋ 新规则")
+                                    .child(tr("＋ 新规则"))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _event, window, cx| {
@@ -3361,7 +3337,7 @@ impl Fcmp {
                                     .text_xs()
                                     .text_color(rgb(0xffffff))
                                     .cursor_pointer()
-                                    .child("完成")
+                                    .child(tr("完成"))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _event, _window, cx| {
@@ -3375,11 +3351,9 @@ impl Fcmp {
                         div()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child(if include {
-                                "↑↓ 换行 · ←→ 走光标 · Enter 换行 · Ctrl+Enter / Esc 关闭 · 这档只留命中的行（目录按祖先自动补回）· ! 开头剔除 · 也认 size>1M / newer:7d"
-                            } else {
-                                "↑↓ 换行 · ←→ 走光标 · Enter 换行 · Ctrl+Enter / Esc 关闭 · 这档命中就排除 · ! 开头放回 · 支持 size>1M、newer:7d、older:30d · 右键「排除」自动加一行"
-                            }),
+                            .child(
+                                tr("↑↓ 换行 · ←→ 走光标 · Enter 换行 · Ctrl+Enter / Esc 关闭 · 命中即排除（不支持 ! 取反）· 支持 size>1M、newer:7d、older:30d · 右键「排除」自动加一行"),
+                            ),
                     ),
             )
             .into_any_element()
@@ -3421,9 +3395,9 @@ impl Fcmp {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().text_sm().text_color(rgb(FG)).child("编辑会话"))
+                            .child(div().text_sm().text_color(rgb(FG)).child(tr("编辑会话")))
                             .child(div().text_xs().text_color(rgb(DIM)).child(
-                                "名字、两侧路径、过滤规则都能改；改完回车应用，当前这对会按新设置重扫",
+                                tr("名字、两侧路径、过滤规则都能改；改完回车应用，当前这对会按新设置重扫"),
                             )),
                     )
                     .child(
@@ -3447,12 +3421,12 @@ impl Fcmp {
             )
             .child(self.session_field_row(
                 0,
-                "名称",
-                "留空 = 按两侧文件夹名自动取名",
+                trs("名称"),
+                trs("留空 = 按两侧文件夹名自动取名"),
                 cx,
             ))
-            .child(self.session_field_row(1, "左侧", "左边要比的目录或文件", cx))
-            .child(self.session_field_row(2, "右侧", "右边要比的目录或文件", cx))
+            .child(self.session_field_row(1, trs("左侧"), trs("左边要比的目录或文件"), cx))
+            .child(self.session_field_row(2, trs("右侧"), trs("右边要比的目录或文件"), cx))
             .child(self.session_filter_rows(cx))
             .child(
                 div()
@@ -3469,7 +3443,7 @@ impl Fcmp {
                             .text_color(rgb(DIM))
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
-                            .child("取消")
+                            .child(tr("取消"))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _event, _window, cx| {
@@ -3491,7 +3465,7 @@ impl Fcmp {
                             .text_xs()
                             .text_color(rgb(0xffffff))
                             .cursor_pointer()
-                            .child("应用")
+                            .child(tr("应用"))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _event, _window, cx| {
@@ -3502,7 +3476,7 @@ impl Fcmp {
                     ),
             )
             .child(div().text_xs().text_color(rgb(DIM)).child(
-                "Tab 换段 · ↑↓ 换段（规则里换行）· Enter 应用 · Esc 取消 · 规则一行一条，! 开头是放回，也认 size>1M / newer:7d",
+                tr("Tab 换段 · ↑↓ 换段（规则里换行）· Enter 应用 · Esc 取消 · 规则一行一条，命中即排除，也认 size>1M / newer:7d"),
             ));
 
         div()
@@ -3660,7 +3634,7 @@ impl Fcmp {
                 .text_color(rgb(if line.trim().is_empty() { DIM } else { FG }));
             if line.trim().is_empty() {
                 body = body.child(SharedString::from(
-                    "新规则：*.bak、/build、!keep.txt、size>1M…".to_string(),
+                    tr("新规则：*.bak、/build、!keep.txt、size>1M…").to_string(),
                 ));
             } else {
                 if !before.is_empty() {
@@ -3761,17 +3735,13 @@ impl Fcmp {
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("过滤"),
+                            .child(tr("过滤")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(0x8a93a0))
-                            .child(SharedString::from(if self.filter_include {
-                                "只看匹配 · 一行一条".to_string()
-                            } else {
-                                "排除匹配 · 一行一条".to_string()
-                            })),
+                            .child(SharedString::from(tr("排除匹配 · 一行一条"))),
                     )
                     .child(div().flex_1())
                     .child(
@@ -3786,7 +3756,7 @@ impl Fcmp {
                             .text_color(rgb(FG))
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(0x2a2f38)))
-                            .child("+ 新增一行")
+                            .child(tr("+ 新增一行"))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _event, window, cx| {
@@ -3898,27 +3868,27 @@ impl Fcmp {
                         div()
                             .text_sm()
                             .text_color(rgb(FG))
-                            .child("表格对齐：按主键配对行、数值按容差判等"),
+                            .child(tr("表格对齐：按主键配对行、数值按容差判等")),
                     )
                     .child(field(
-                        "主键列",
-                        "第几列（1 起，和 Excel 的列号一致）",
+                        trs("主键列"),
+                        trs("第几列（1 起，和 Excel 的列号一致）"),
                         &self.table_key_text,
                         self.table_field == 0,
                         0,
                         cx,
                     ))
                     .child(field(
-                        "数值容差",
-                        "差在这个数以内算相同，0 = 必须完全相等",
+                        trs("数值容差"),
+                        trs("差在这个数以内算相同，0 = 必须完全相等"),
                         &self.table_tol_text,
                         self.table_field == 1,
                         1,
                         cx,
                     ))
                     .child(field(
-                        "列映射",
-                        "左列:右列，逗号分隔，1 起；留空 = 按表头名自动",
+                        trs("列映射"),
+                        trs("左列:右列，逗号分隔，1 起；留空 = 按表头名自动"),
                         &self.table_map_text,
                         self.table_field == 2,
                         2,
@@ -3940,7 +3910,7 @@ impl Fcmp {
                                     .text_sm()
                                     .text_color(rgb(0xffffff))
                                     .cursor_pointer()
-                                    .child("按这套对齐重比")
+                                    .child(tr("按这套对齐重比"))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _event, _window, cx| {
@@ -3959,7 +3929,7 @@ impl Fcmp {
                                     .text_sm()
                                     .text_color(rgb(DIM))
                                     .cursor_pointer()
-                                    .child("取消")
+                                    .child(tr("取消"))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _event, _window, cx| {
@@ -3969,9 +3939,9 @@ impl Fcmp {
                                     ),
                             ),
                     )
-                    .child(div().text_xs().text_color(rgb(DIM)).child(
+                    .child(div().text_xs().text_color(rgb(DIM)).child(tr(
                         "回车确认 · Tab 换一格 · Esc 关闭 · 列映射写「左:右」，逗号分隔，1 起",
-                    )),
+                    ))),
             )
             .into_any_element()
     }
@@ -4002,7 +3972,7 @@ impl Fcmp {
             }
         }
         if dirs.is_empty() {
-            self.status = "当前列表里没有可展开的目录".into();
+            self.status = tr("当前列表里没有可展开的目录").into();
             cx.notify();
             return;
         }
@@ -4010,9 +3980,12 @@ impl Fcmp {
         self.expanded.extend(dirs);
         self.rebuild_rows();
         self.status = if count >= 400 {
-            format!("已展开前 {count} 个目录（超过 400 个的部分不自动展开）").into()
+            trf(format!(
+                "已展开前 {count} 个目录（超过 400 个的部分不自动展开）"
+            ))
+            .into()
         } else {
-            format!("展开 {count} 个目录").into()
+            trf(format!("展开 {count} 个目录")).into()
         };
         cx.notify();
     }
@@ -4022,7 +3995,7 @@ impl Fcmp {
         let count = self.expanded.len();
         self.expanded.clear();
         self.rebuild_rows();
-        self.status = format!("折叠 {count} 个目录").into();
+        self.status = trf(format!("折叠 {count} 个目录")).into();
         cx.notify();
     }
 
@@ -4040,7 +4013,7 @@ impl Fcmp {
         let left = PathBuf::from(self.left_path.trim());
         let right = PathBuf::from(self.right_path.trim());
         if self.left_path.trim().is_empty() || self.right_path.trim().is_empty() {
-            self.status = "左右两边都要有路径".into();
+            self.status = tr("左右两边都要有路径").into();
             cx.notify();
             return;
         }
@@ -4052,7 +4025,7 @@ impl Fcmp {
         }
         self.pair = false;
         if left.is_file() != right.is_file() {
-            self.status = "两侧要同为文件，或同为目录 / 归档".into();
+            self.status = tr("两侧要同为文件，或同为目录 / 归档").into();
             self.busy = false;
             cx.notify();
             return;
@@ -4095,8 +4068,10 @@ impl Fcmp {
             self.session = Some(session);
             self.apply_pending_expanded();
             self.rebuild_rows();
-            self.status =
-                format!("先用上次的扫描清单（左 {l} 项 / 右 {r} 项），后台核对中…").into();
+            self.status = trf(format!(
+                "先用上次的扫描清单（左 {l} 项 / 右 {r} 项），后台核对中…"
+            ))
+            .into();
             seeded = true;
             debug_event("scan-cache: 命中，先铺旧清单");
         }
@@ -4106,9 +4081,9 @@ impl Fcmp {
             self.expanded.clear();
             self.selected = None;
             self.file = None;
-            self.status = "正在读取首层…".into();
+            self.status = tr("正在读取首层…").into();
         } else if !seeded {
-            self.status = "路径有变动，正在重新扫描（列表暂时保留旧的）…".into();
+            self.status = tr("路径有变动，正在重新扫描（列表暂时保留旧的）…").into();
         }
 
         let shallow_left = left.clone();
@@ -4196,7 +4171,7 @@ impl Fcmp {
             }
             match deepest {
                 Some(session) => Ok(session),
-                None => Err("取消".to_string()),
+                None => Err(tr("取消").to_string()),
             }
         });
 
@@ -4224,7 +4199,7 @@ impl Fcmp {
                             this.apply_pending_expanded();
                             this.rebuild_rows();
                             this.status =
-                                format!("已扫到 {} 行，继续往深走…", this.rows.len()).into();
+                                trf(format!("已扫到 {} 行，继续往深走…", this.rows.len())).into();
                             cx.notify();
                             return false;
                         }
@@ -4233,19 +4208,21 @@ impl Fcmp {
                             .as_ref()
                             .is_some_and(|cancel| cancel.load(Ordering::Relaxed));
                         if stopping {
-                            this.status = "正在中止比较…".into();
+                            this.status = tr("正在中止比较…").into();
                             cx.notify();
                             return false;
                         }
                         if n > 0 {
                             this.status = match this.content {
-                                ContentMode::Quick => format!("后台扫描：{n} 项…").into(),
+                                ContentMode::Quick => trf(format!("后台扫描：{n} 项…")).into(),
                                 ContentMode::Binary => {
-                                    format!("后台扫描 / 二进制校验：{n} 项…").into()
+                                    trf(format!("后台扫描 / 二进制校验：{n} 项…")).into()
                                 }
-                                ContentMode::Crc => format!("后台扫描 / CRC 校验：{n} 项…").into(),
+                                ContentMode::Crc => {
+                                    trf(format!("后台扫描 / CRC 校验：{n} 项…")).into()
+                                }
                                 ContentMode::Sha => {
-                                    format!("后台扫描 / SHA-256 校验：{n} 项…").into()
+                                    trf(format!("后台扫描 / SHA-256 校验：{n} 项…")).into()
                                 }
                             };
                             cx.notify();
@@ -4300,17 +4277,17 @@ impl Fcmp {
                             return;
                         }
                         debug_event("shallow-ok: 首层已挂上");
-                        this.status = format!(
+                        this.status = trf(format!(
                             "首层已就绪（左 {} 项，右 {} 项），后台继续…",
                             session.left_total, session.right_total
-                        )
+                        ))
                         .into();
                         this.session = Some(session);
                         this.apply_pending_expanded();
                         this.rebuild_rows();
                     }
                     Err(err) => {
-                        let cancelled = err.contains("取消");
+                        let cancelled = err.contains(trs("取消"));
                         debug_event(if cancelled {
                             "shallow-cancelled: 首层被中止"
                         } else {
@@ -4323,9 +4300,9 @@ impl Fcmp {
                         }
                         this.busy = false;
                         this.status = if cancelled {
-                            "已中止比较（已经扫出来的行还留着）".into()
+                            tr("已中止比较（已经扫出来的行还留着）").into()
                         } else {
-                            format!("无法读取：{err}").into()
+                            trf(format!("无法读取：{err}")).into()
                         };
                         if cancelled {
                             // 中止后把指纹对齐到当下，否则「自动重新比较」会把这
@@ -4349,23 +4326,21 @@ impl Fcmp {
                         let stats = session.stats();
                         let mode = match session.content_mode() {
                             ContentMode::Quick => {
-                                " · 快速档（大小 + 修改时间，没读内容）".to_string()
+                                tr(" · 快速档（大小 + 修改时间，没读内容）").to_string()
                             }
                             ContentMode::Binary => {
-                                format!(" · 二进制校验 {} 个文件", session.content_read())
+                                trf(format!(" · 二进制校验 {} 个文件", session.content_read()))
                             }
-                            ContentMode::Crc => format!(
-                                " · CRC 校验 {} 个文件（缓存命中 {}）",
+                            ContentMode::Crc => trf(format!(" · CRC 校验 {} 个文件（缓存命中 {}）",
                                 session.content_read(),
                                 session.content_from_cache()
-                            ),
-                            ContentMode::Sha => format!(
-                                " · SHA-256 校验 {} 个文件（缓存命中 {}）",
+                            )),
+                            ContentMode::Sha => trf(format!(" · SHA-256 校验 {} 个文件（缓存命中 {}）",
                                 session.content_read(),
                                 session.content_from_cache()
-                            ),
+                            )),
                         };
-                        this.status = format!(
+                        this.status = trf(format!(
                             "左 {} 项 / 右 {} 项，{} 毫秒 · 相同 {}，不同 {}，仅左 {}，仅右 {}{}",
                             session.left_total,
                             session.right_total,
@@ -4375,15 +4350,14 @@ impl Fcmp {
                             stats.left_only,
                             stats.right_only,
                             mode
-                        )
+                        ))
                         .into();
                         // 到扫描上限时明说，别让人以为是目录自己少了（目录骨架是保留的，
                         // 丢的只是超预算的文件）。
                         if session.truncated {
-                            this.status = format!(
-                                "{} · 已到扫描上限 {} 项，超出预算的文件未列出（目录仍在，可用 FCMP_SCAN_LIMIT 调高）",
+                            this.status = trf(format!("{} · 已到扫描上限 {} 项，超出预算的文件未列出（目录仍在，可用 FCMP_SCAN_LIMIT 调高）",
                                 this.status, limit
-                            )
+                            ))
                             .into();
                         }
                         // 扫描清单落盘：下次同一对路径先进来先铺列表，再后台核对。
@@ -4414,10 +4388,9 @@ impl Fcmp {
                                 this.multi = files.clone();
                                 this.multi_anchor = files.first().cloned();
                                 this.selected = files.first().cloned();
-                                this.status = format!(
-                                    "已选 {} 项 · 操作条上的复制 / 移动 / 删除对全部生效",
+                                this.status = trf(format!("已选 {} 项 · 操作条上的复制 / 移动 / 删除对全部生效",
                                     files.len()
-                                )
+                                ))
                                 .into();
                             }
                         } else {
@@ -4481,16 +4454,16 @@ impl Fcmp {
                         }
                     }
                     Err(err) => {
-                        let cancelled = err.contains("取消");
+                        let cancelled = err.contains(trs("取消"));
                         debug_event(if cancelled {
                             "full-cancelled: 全量扫描被中止"
                         } else {
                             "full-err: 全量扫描失败"
                         });
                         this.status = if cancelled {
-                            "已中止比较（已经扫出来的行还留着）".into()
+                            tr("已中止比较（已经扫出来的行还留着）").into()
                         } else {
-                            format!("扫描失败：{err}").into()
+                            trf(format!("扫描失败：{err}")).into()
                         };
                         if cancelled {
                             // 同首层：让自动重新比较从「现在」重新算指纹。
@@ -4513,7 +4486,7 @@ impl Fcmp {
             return;
         };
         cancel.store(true, Ordering::Relaxed);
-        self.status = "正在中止比较…".into();
+        self.status = tr("正在中止比较…").into();
         cx.notify();
     }
 
@@ -4546,7 +4519,7 @@ impl Fcmp {
             .or_else(|| self.rows.iter().position(|row| row.rel.ends_with(&want)));
         if let Some(ix) = found {
             if self.rows[ix].is_dir {
-                self.status = format!("{want} 是目录，用鼠标点开即可").into();
+                self.status = trf(format!("{want} 是目录，用鼠标点开即可")).into();
                 cx.notify();
                 return;
             }
@@ -4574,7 +4547,7 @@ impl Fcmp {
                 }
             }
         } else {
-            self.status = format!("{want} 不在两侧的结果里").into();
+            self.status = trf(format!("{want} 不在两侧的结果里")).into();
             cx.notify();
         }
     }
@@ -4635,7 +4608,7 @@ impl Fcmp {
                 self.expanded.insert(row.rel.clone());
                 self.rebuild_rows();
             }
-            self.status = format!("{} · 已展开（{} 项）", row.rel, row.children).into();
+            self.status = trf(format!("{} · 已展开（{} 项）", row.rel, row.children)).into();
             cx.notify();
             return;
         }
@@ -4666,7 +4639,7 @@ impl Fcmp {
             None => return,
         };
         if in_archive {
-            self.status = format!("{rel} 在归档里，只能在当前标签里比").into();
+            self.status = trf(format!("{rel} 在归档里，只能在当前标签里比")).into();
             self.open_diff(index, cx);
             return;
         }
@@ -4675,13 +4648,13 @@ impl Fcmp {
         if !(left.is_file() && right.is_file()) {
             // 只在一侧存在：就地打开，缺口那一栏照样看得见，状态行写清楚开的是哪一侧。
             let only = if left.is_file() {
-                "左侧"
+                tr("左侧")
             } else if right.is_file() {
-                "右侧"
+                tr("右侧")
             } else {
-                "两侧都"
+                tr("两侧都")
             };
-            self.status = format!("{only}有 {rel}，另一侧没有，就地打开").into();
+            self.status = trf(format!("{only}有 {rel}，另一侧没有，就地打开")).into();
             self.open_diff(index, cx);
             return;
         }
@@ -4776,9 +4749,12 @@ impl Fcmp {
             self.selected_side = Some(side);
             let count = self.multi.len();
             self.status = if count > 1 {
-                format!("已选 {count} 项 · 操作条上的复制 / 移动 / 删除对全部生效").into()
+                trf(format!(
+                    "已选 {count} 项 · 操作条上的复制 / 移动 / 删除对全部生效"
+                ))
+                .into()
             } else {
-                format!("已选 {count} 项").into()
+                trf(format!("已选 {count} 项")).into()
             };
             cx.notify();
             return;
@@ -4799,12 +4775,16 @@ impl Fcmp {
                 true
             };
             self.rebuild_rows();
-            self.status = format!(
+            self.status = trf(format!(
                 "{} · {}（{} 项）",
                 row.rel,
-                if opened { "已展开" } else { "已收起" },
+                if opened {
+                    tr("已展开")
+                } else {
+                    tr("已收起")
+                },
                 row.children
-            )
+            ))
             .into();
             cx.notify();
             return;
@@ -4820,7 +4800,7 @@ impl Fcmp {
             self.overrides.clear();
             self.line_edit = None;
         }
-        self.status = format!("{} · 双击在新标签里打开对比", row.rel).into();
+        self.status = trf(format!("{} · 双击在新标签里打开对比", row.rel)).into();
         cx.notify();
     }
 
@@ -4855,7 +4835,7 @@ impl Fcmp {
             .file_name()
             .map(|name| name.to_string_lossy().to_string());
         self.selected_side = Some(Side::Left);
-        self.status = "读取…".into();
+        self.status = tr("读取…").into();
         self.refresh_sheets();
         self.persist();
         cx.notify();
@@ -4879,7 +4859,9 @@ impl Fcmp {
                 match fileview::struct_grid(kind, &sides.0, &sides.1, struct_filter) {
                     Ok(view) => return view,
                     // 语法坏了不是错误页面，退回文本比，并在摘要里说一句为什么。
-                    Err(err) => json_note = Some(format!("{} 结构视图没开（{err}）", kind.label())),
+                    Err(err) => {
+                        json_note = Some(trf(format!("{} 结构视图没开（{err}）", kind.label())))
+                    }
                 }
             }
             let mut view = match table {
@@ -4963,7 +4945,7 @@ impl Fcmp {
         let left = side_of(&session.left_label);
         let right = side_of(&session.right_label);
         let overrides = self.overrides.clone();
-        self.status = format!("读取 {rel} …").into();
+        self.status = trf(format!("读取 {rel} …")).into();
         self.file = None;
         // 换了文件，上一张热力图作废。
         self.heat = None;
@@ -4989,7 +4971,9 @@ impl Fcmp {
             {
                 match fileview::struct_grid(kind, &left, &right, struct_filter) {
                     Ok(view) => return view,
-                    Err(err) => json_note = Some(format!("{} 结构视图没开（{err}）", kind.label())),
+                    Err(err) => {
+                        json_note = Some(trf(format!("{} 结构视图没开（{err}）", kind.label())))
+                    }
                 }
             }
             // 表格对齐（O5）：两侧都在磁盘上、且都是 CSV / TSV 才走表格视图。
@@ -5188,13 +5172,13 @@ impl Fcmp {
                         self.commit_cell_edit(pos, col, side, value, cx)
                     }
                     _ => {
-                        self.status = "结构化视图里才这样改".into();
+                        self.status = tr("结构化视图里才这样改").into();
                         cx.notify();
                     }
                 }
             }
             _ => {
-                self.status = format!("FCMP_DEBUG_STRUCT 认不出「{what}」").into();
+                self.status = trf(format!("FCMP_DEBUG_STRUCT 认不出「{what}」")).into();
                 cx.notify();
             }
         }
@@ -5236,7 +5220,7 @@ impl Fcmp {
             "copy" | "move" => {
                 let rels = self.batch_rels();
                 if rels.is_empty() {
-                    self.status = "没有选中的行".into();
+                    self.status = tr("没有选中的行").into();
                     cx.notify();
                     return;
                 }
@@ -5270,7 +5254,7 @@ impl Fcmp {
                 self.commit_prompt(cx);
             }
             other => {
-                self.status = format!("未知的 FCMP_DEBUG_ARCHIVE：{other}").into();
+                self.status = trf(format!("未知的 FCMP_DEBUG_ARCHIVE：{other}")).into();
                 cx.notify();
             }
         }
@@ -5327,6 +5311,17 @@ impl Fcmp {
         let double = matches!(self.last_file_click, Some((at, ix, s))
             if ix == diff_ix && s == side && now.duration_since(at).as_millis() < 450);
         self.last_file_click = Some((now, diff_ix, side));
+        // 鼠标按住拖过别的行：整段选上，不当成单击换行（拖完松手在行上清掉锚点）。
+        if let Some(anchor) = self.sel_drag {
+            self.sel = Some((anchor, pos));
+            self.line_focus = pos;
+            self.selected_side = Some(side);
+            self.focus_side = Some(side);
+            let note = self.selection_note();
+            self.status = note.into();
+            cx.notify();
+            return;
+        }
         self.line_focus = pos;
         self.selected_side = Some(side);
         // 点哪一栏，焦点就落到哪一栏（UX-07）：`F2` 跟着编辑这一侧。
@@ -5388,11 +5383,11 @@ impl Fcmp {
         let count = a.max(b) - a.min(b) + 1;
         let hunks = self.selected_hunks().len();
         let where_to = if hunks == 0 {
-            "选中的行里没有差异".to_string()
+            tr("选中的行里没有差异").to_string()
         } else {
-            format!("其中 {hunks} 处差异 · Ctrl+R / Ctrl+L 只写这几段")
+            trf(format!("其中 {hunks} 处差异 · Ctrl+R / Ctrl+L 只写这几段"))
         };
-        format!("已选 {count} 行 · {where_to} · Esc 取消选区")
+        trf(format!("已选 {count} 行 · {where_to} · Esc 取消选区"))
     }
 
     /// 把光标挪到第 `pos` 个可见行；`extend` 时从原位置（没选区就当前行）拉出选区。
@@ -5423,11 +5418,11 @@ impl Fcmp {
             });
             // 只报「现在是第几行」：diff 的行是「左删一行 + 右增一行」分开记的，
             // 拿它当「共几行」会报得比文件实际行数多，不如不报。
-            format!(
+            trf(format!(
                 "第 {} 行 · Shift+↑↓ 拉选区 · F7 跳到下一处差异",
                 no.map(|no| no.to_string())
                     .unwrap_or_else(|| "?".to_string())
-            )
+            ))
         };
         if !note.is_empty() {
             self.status = note.into();
@@ -5445,13 +5440,17 @@ impl Fcmp {
     fn focus_pane(&mut self, side: Side, cx: &mut Context<Self>) {
         self.focus_side = Some(side);
         self.selected_side = Some(side);
-        let label = if side == Side::Left { "左" } else { "右" };
+        let label = if side == Side::Left {
+            tr("左")
+        } else {
+            tr("右")
+        };
         let tail = if matches!(self.file, Some(FileView::Lines { .. })) {
-            " · F2 编辑这一栏的当前行"
+            trs(" · F2 编辑这一栏的当前行")
         } else {
             ""
         };
-        self.status = format!("焦点：{label}侧{tail}").into();
+        self.status = trf(format!("焦点：{label}侧{tail}")).into();
         cx.notify();
     }
 
@@ -5459,7 +5458,7 @@ impl Fcmp {
     fn edit_focused_line(&mut self, cx: &mut Context<Self>) {
         let side = self.focus_side.or(self.selected_side).unwrap_or(Side::Left);
         if !matches!(self.file, Some(FileView::Lines { .. })) {
-            self.status = "行内编辑在文本视图里：Ctrl+G 切过去".into();
+            self.status = tr("行内编辑在文本视图里：Ctrl+G 切过去").into();
             cx.notify();
             return;
         }
@@ -5479,7 +5478,7 @@ impl Fcmp {
             _ => None,
         };
         let Some(ix) = ix else {
-            self.status = "这一行是折叠提示，先展开再编辑".into();
+            self.status = tr("这一行是折叠提示，先展开再编辑").into();
             cx.notify();
             return;
         };
@@ -5489,7 +5488,7 @@ impl Fcmp {
     /// 进入某一行的就地编辑。
     fn start_line_edit(&mut self, diff_ix: usize, side: Side, cx: &mut Context<Self>) {
         let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
-            self.status = "只有文本视图可以编辑".into();
+            self.status = tr("只有文本视图可以编辑").into();
             cx.notify();
             return;
         };
@@ -5501,7 +5500,7 @@ impl Fcmp {
             Side::Right => line.right_no,
         };
         let Some(no) = no else {
-            self.status = "这一行在这一侧没有内容，换一侧编辑，或先在对面添一行".into();
+            self.status = tr("这一行在这一侧没有内容，换一侧编辑，或先在对面添一行").into();
             cx.notify();
             return;
         };
@@ -5528,10 +5527,10 @@ impl Fcmp {
             self.line_scroll
                 .scroll_to_item(self.item_ix(pos), ScrollStrategy::Center);
         }
-        self.status = format!(
+        self.status = trf(format!(
             "编辑第 {no} 行（{}）· Enter 确认 · Ctrl+Enter 下方插行 · Ctrl+Shift+K 删行 · Ctrl+S 保存",
-            if side == Side::Left { "左" } else { "右" }
-        )
+            if side == Side::Left { tr("左") } else { tr("右") }
+        ))
         .into();
         cx.notify();
     }
@@ -5578,7 +5577,7 @@ impl Fcmp {
                 return;
             };
             if live_budget_exceeded(diff.left_total, diff.right_total) {
-                self.status = "文件较大：编辑中不实时重算，按 Enter 立刻重比".into();
+                self.status = tr("文件较大：编辑中不实时重算，按 Enter 立刻重比").into();
                 cx.notify();
                 return;
             }
@@ -5647,10 +5646,10 @@ impl Fcmp {
             .of_mut(edit.side)
             .insert(no, edit.text.clone());
         self.refresh_edited(cx);
-        self.status = format!(
+        self.status = trf(format!(
             "第 {no} 行已改（未保存 {} 行）· Ctrl+S 写回",
             self.overrides.len()
-        )
+        ))
         .into();
         cx.notify();
     }
@@ -5676,7 +5675,7 @@ impl Fcmp {
             Align::Myers => Align::Patience,
             Align::Patience => Align::Standard,
         };
-        self.status = format!("对齐算法：{}", self.align.label()).into();
+        self.status = trf(format!("对齐算法：{}", self.align.label())).into();
         self.remember_rules();
         self.recompare_current(cx);
     }
@@ -5730,7 +5729,7 @@ impl Fcmp {
     /// 就把这两行钉进同一行（同一 hunk，一行显示）。行号换成从 0 数存。
     fn pin_current_line(&mut self, cx: &mut Context<Self>) {
         let Some((side, line_no, _rel)) = self.pointer_line() else {
-            self.status = "先选一行（左右都行）再按 Ctrl+M".into();
+            self.status = tr("先选一行（左右都行）再按 Ctrl+M").into();
             return cx.notify();
         };
         let kind = match self.file.as_ref() {
@@ -5745,28 +5744,32 @@ impl Fcmp {
             _ => None,
         };
         if kind.is_none() {
-            self.status = "这个视图里没有可对齐的行".into();
+            self.status = tr("这个视图里没有可对齐的行").into();
             return cx.notify();
         }
         if kind == Some(LineKind::Same) {
-            self.status = "这一行两侧本来就对上了，不用对齐".into();
+            self.status = tr("这一行两侧本来就对上了，不用对齐").into();
             return cx.notify();
         }
         let side_label = if side == Side::Left {
-            "左侧"
+            tr("左侧")
         } else {
-            "右侧"
+            tr("右侧")
         };
         match self.pin_pick {
             None => {
                 self.pin_pick = Some((side, line_no - 1));
-                self.status =
-                    format!("已选{side_label}第 {line_no} 行，去另一侧选一行按 Ctrl+M 对齐").into();
+                self.status = trf(format!(
+                    "已选{side_label}第 {line_no} 行，去另一侧选一行按 Ctrl+M 对齐"
+                ))
+                .into();
             }
             Some((first_side, _first_no)) if first_side == side => {
                 self.pin_pick = Some((side, line_no - 1));
-                self.status =
-                    format!("改选{side_label}第 {line_no} 行，另一侧选一行按 Ctrl+M").into();
+                self.status = trf(format!(
+                    "改选{side_label}第 {line_no} 行，另一侧选一行按 Ctrl+M"
+                ))
+                .into();
             }
             Some((first_side, first_no)) => {
                 let (left0, right0) = match first_side {
@@ -5778,11 +5781,11 @@ impl Fcmp {
                     self.pins.push((left0, right0));
                 }
                 self.recompare_current(cx);
-                self.status = format!(
+                self.status = trf(format!(
                     "已对齐：左侧第 {} 行 ↔ 右侧第 {} 行（继续 Ctrl+M 可再钉，Esc 取消暂存）",
                     left0 + 1,
                     right0 + 1
-                )
+                ))
                 .into();
                 return cx.notify();
             }
@@ -5795,6 +5798,9 @@ impl Fcmp {
     /// （刚写完盘的那次重读要留住写回提示）。
     fn note_file_same(&mut self, quiet: bool, cx: &mut Context<Self>) {
         if self.pair {
+            // 从目录行双击新开的文件对标签：结论要回填给来源目录标签，
+            // 否则切回目录标签时它用的还是旧会话缓存，子目录仍挂在「仅差异」里。
+            self.note_pair_same(quiet, cx);
             return;
         }
         let Some(rel) = self.selected.clone() else {
@@ -5814,10 +5820,48 @@ impl Fcmp {
         session.mark_content_same(&rel);
         self.rebuild_rows();
         if !quiet {
-            self.status =
-                format!("「{rel}」两边内容一致：目录里按相同处理，「仅差异」下不再列出").into();
+            self.status = trf(format!(
+                "「{rel}」两边内容一致：目录里按相同处理，「仅差异」下不再列出"
+            ))
+            .into();
         }
         cx.notify();
+    }
+
+    /// 文件对标签比完发现两边一致：把「内容相同」回填给来源目录标签的会话缓存。
+    /// 文件对两侧恰好是某个目录标签两侧加上同一个相对路径时认作来源；回填后
+    /// 那个文件与它所在的每一级目录在「仅差异」下都不再出现（UX-24）。
+    fn note_pair_same(&mut self, quiet: bool, cx: &mut Context<Self>) {
+        let left = self.left_path.trim().to_string();
+        let right = self.right_path.trim().to_string();
+        let mut hit: Option<String> = None;
+        for (ix, tab) in self.tabs.iter_mut().enumerate() {
+            if ix == self.active {
+                continue;
+            }
+            let Some(cache) = tab.cache.as_mut() else {
+                continue;
+            };
+            let (Some(rel_l), Some(rel_r)) =
+                (rel_under(&tab.left, &left), rel_under(&tab.right, &right))
+            else {
+                continue;
+            };
+            if rel_l != rel_r || cache.content_of(&rel_l) == Some(true) {
+                continue;
+            }
+            cache.mark_content_same(&rel_l);
+            hit = Some(rel_l);
+        }
+        if let Some(rel) = hit {
+            if !quiet {
+                self.status = trf(format!(
+                    "「{rel}」两边内容一致：目录标签里按相同处理，「仅差异」下不再列出"
+                ))
+                .into();
+            }
+            cx.notify();
+        }
     }
 
     fn recompare_current(&mut self, cx: &mut Context<Self>) {
@@ -5840,9 +5884,9 @@ impl Fcmp {
     fn toggle_ignore_ws(&mut self, cx: &mut Context<Self>) {
         self.ignore_ws = !self.ignore_ws;
         self.status = if self.ignore_ws {
-            "已忽略空白：只差空白的行算次要差异".into()
+            tr("已忽略空白：只差空白的行算次要差异").into()
         } else {
-            "空白参与比较".into()
+            tr("空白参与比较").into()
         };
         self.remember_rules();
         self.recompare_current(cx);
@@ -5851,9 +5895,9 @@ impl Fcmp {
     fn toggle_ignore_case(&mut self, cx: &mut Context<Self>) {
         self.ignore_case = !self.ignore_case;
         self.status = if self.ignore_case {
-            "已忽略大小写：只差大小写的行算次要差异".into()
+            tr("已忽略大小写：只差大小写的行算次要差异").into()
         } else {
-            "大小写参与比较".into()
+            tr("大小写参与比较").into()
         };
         self.remember_rules();
         self.recompare_current(cx);
@@ -5879,16 +5923,16 @@ impl Fcmp {
             .as_ref()
             .map(|view| view.summary_with(self.ignore_minor));
         self.status = if self.ignore_minor {
-            format!(
+            trf(format!(
                 "已忽略次要差异：{minor} 行只差空白 / 大小写，按相同处理 · {}",
                 summary.unwrap_or_default()
-            )
+            ))
             .into()
         } else {
-            format!(
+            trf(format!(
                 "次要差异重新标出来：{minor} 行只差空白 / 大小写 · {}",
                 summary.unwrap_or_default()
-            )
+            ))
             .into()
         };
         cx.notify();
@@ -5907,7 +5951,6 @@ impl Fcmp {
             },
             context: self.context,
             filter: self.filter_text.clone(),
-            filter_include: self.filter_include,
             table: self.table_mode,
             table_key: self.table_key + 1,
             table_tolerance: self.table_tolerance,
@@ -5930,7 +5973,6 @@ impl Fcmp {
             self.context = rules.context;
         }
         self.filter_text = rules.filter.clone();
-        self.filter_include = rules.filter_include;
         // 表格对齐：主键列存的是「1 起」的口径，界面里用 0 起。
         self.table_mode = rules.table;
         self.table_key = rules.table_key.max(1) - 1;
@@ -6050,8 +6092,8 @@ impl Fcmp {
             .sheet_names
             .get(at)
             .cloned()
-            .unwrap_or_else(|| format!("第 {} 张", at + 1));
-        self.status = format!("工作表 {}/{}：{name}", at + 1, total).into();
+            .unwrap_or_else(|| trf(format!("第 {} 张", at + 1)));
+        self.status = trf(format!("工作表 {}/{}：{name}", at + 1, total)).into();
         self.recompare_current(cx);
         cx.notify();
     }
@@ -6068,7 +6110,7 @@ impl Fcmp {
             .sheet_names
             .get(at)
             .cloned()
-            .unwrap_or_else(|| format!("第 {} 张", at + 1));
+            .unwrap_or_else(|| trf(format!("第 {} 张", at + 1)));
         let arrow = |glyph: &'static str, delta: isize, id: &'static str| {
             div()
                 .id(id)
@@ -6107,7 +6149,7 @@ impl Fcmp {
                         .flex_shrink_0()
                         .text_sm()
                         .text_color(rgb(FG))
-                        .child(SharedString::from("工作表")),
+                        .child(SharedString::from(tr("工作表"))),
                 )
                 .child(arrow("‹", -1, "sheet-prev"))
                 .child(
@@ -6163,8 +6205,8 @@ impl Fcmp {
                     .map(|(_, rows)| *rows),
             };
             let label = match count {
-                Some(0) => format!("{name} · 相同"),
-                Some(diffs) => format!("{name} · {diffs} 处"),
+                Some(0) => trf(format!("{name} · 相同")),
+                Some(diffs) => trf(format!("{name} · {diffs} 处")),
                 None => format!("{name} · …"),
             };
             let (bg, fg) = if active {
@@ -6484,11 +6526,11 @@ impl Fcmp {
             Side::Right => row.right_row.is_some(),
         };
         if !exists {
-            self.status = "这一侧这行不存在（对面独有），改不了".into();
+            self.status = tr("这一侧这行不存在（对面独有），改不了").into();
             return cx.notify();
         }
         let Some((base, rel, archive)) = self.grid_target(side) else {
-            self.status = "找不到这一侧的文件".into();
+            self.status = tr("找不到这一侧的文件").into();
             return cx.notify();
         };
         let path = if rel.is_empty() {
@@ -6507,9 +6549,9 @@ impl Fcmp {
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "xlsx" | "xlsm"))
             {
-                "xlsx 网格里不能直接敲值：Ctrl+R / Ctrl+L 把对面这一格搬过来（公式与格式一起），Ctrl+Shift+R/L 整表逐格同步，Ctrl+G 看原文".into()
+                tr("xlsx 网格里不能直接敲值：Ctrl+R / Ctrl+L 把对面这一格搬过来（公式与格式一起），Ctrl+Shift+R/L 整表逐格同步，Ctrl+G 看原文").into()
             } else {
-                format!("{}：网格里只能改 CSV / TSV", name.display()).into()
+                trf(format!("{}：网格里只能改 CSV / TSV", name.display())).into()
             };
             return cx.notify();
         }
@@ -6519,7 +6561,7 @@ impl Fcmp {
             kind: PromptKind::CellEdit { pos, col, side },
             text,
         });
-        self.status = "改这一格：回车写入并重比 · Esc 取消".into();
+        self.status = tr("改这一格：回车写入并重比 · Esc 取消").into();
         cx.notify();
     }
 
@@ -6535,22 +6577,22 @@ impl Fcmp {
         // 结构化视图：写的是「这一处的值原文」，写回走区间替换。
         if self.structural_kind().is_some() {
             if self.structural_kind() == Some(fc_core::structview::Kind::Word) {
-                self.status = "Word 结构视图只读：改内容用 Ctrl+G 看原文".into();
+                self.status = tr("Word 结构视图只读：改内容用 Ctrl+G 看原文").into();
                 return cx.notify();
             }
             // 元素行 / 容器行的区间是整段标签或整棵子树：写下去会把结构写坏，一律拒。
             let guard = match self.file.as_ref() {
                 Some(FileView::Grid(data)) => {
                     let kind_text = Self::row_kind_of(data, pos);
-                    matches!(kind_text.as_str(), "元素")
-                        || kind_text.starts_with("对象")
-                        || kind_text.starts_with("数组")
+                    kind_text == trs("元素")
+                        || kind_text.starts_with(trs("对象"))
+                        || kind_text.starts_with(trs("数组"))
                 }
                 _ => false,
             };
             if guard {
                 self.status =
-                    "这一行只标层级（元素 / 容器），改值请挑它的属性、文本或具体那一项".into();
+                    tr("这一行只标层级（元素 / 容器），改值请挑它的属性、文本或具体那一项").into();
                 return cx.notify();
             }
             let path = match self.file.as_ref() {
@@ -6560,10 +6602,10 @@ impl Fcmp {
                 _ => None,
             };
             let Some(path) = path else {
-                self.status = "找不到这一行的路径，改不了".into();
+                self.status = tr("找不到这一行的路径，改不了").into();
                 return cx.notify();
             };
-            let note = format!("{}侧改结构里的一处", side_label(side));
+            let note = trf(format!("{}侧改结构里的一处", side_label(side)));
             return self.struct_write(side, vec![(path, value)], note, cx);
         }
         let target = (|| -> Option<(usize, usize)> {
@@ -6585,11 +6627,11 @@ impl Fcmp {
             Some((table_row, table_col))
         })();
         let Some((table_row, table_col)) = target else {
-            self.status = "这一侧这行这列在原表里没有，改不了".into();
+            self.status = tr("这一侧这行这列在原表里没有，改不了").into();
             return cx.notify();
         };
         let Some((base, rel, archive)) = self.grid_target(side) else {
-            self.status = "找不到这一侧的文件".into();
+            self.status = tr("找不到这一侧的文件").into();
             return cx.notify();
         };
         let path = if rel.is_empty() {
@@ -6597,31 +6639,35 @@ impl Fcmp {
         } else {
             base.join(&rel)
         };
-        let side_label = if side == Side::Left { "左" } else { "右" };
-        let note = format!(
+        let side_label = if side == Side::Left {
+            tr("左")
+        } else {
+            tr("右")
+        };
+        let note = trf(format!(
             "改 {side_label}侧 {}{}",
             table_col_letter(col),
             self.grid_row_no(pos)
-        );
+        ));
         let bytes = if archive {
             archive_ops::read_any_entry(&base, &rel)
         } else {
-            std::fs::read(&path).map_err(|err| format!("读不了 {}：{err}", path.display()))
+            std::fs::read(&path).map_err(|err| trf(format!("读不了 {}：{err}", path.display())))
         };
         let bytes = match bytes {
             Ok(bytes) => bytes,
             Err(err) => {
-                self.status = format!("{note}失败：{err}").into();
+                self.status = trf(format!("{note}失败：{err}")).into();
                 return cx.notify();
             }
         };
         match edit::cell_bytes(&bytes, table_row, table_col, &value) {
             Ok((_, 0)) => {
-                self.status = format!("{note}：这一格本来就是这个值，没有写").into();
+                self.status = trf(format!("{note}：这一格本来就是这个值，没有写")).into();
                 cx.notify();
             }
             Ok((new_bytes, _)) if archive => {
-                self.status = format!("正在{note}…").into();
+                self.status = trf(format!("正在{note}…")).into();
                 self.grid_restore = Some((pos, col));
                 self.start_jobs(
                     vec![Job::WriteMember {
@@ -6637,7 +6683,8 @@ impl Fcmp {
             Ok((new_bytes, _)) => {
                 match apply::commit(&mut self.ops, &path, new_bytes, note.clone()) {
                     Ok(true) => {
-                        let note_line = format!("{note} · {}（Ctrl+Z 可撤销）", path.display());
+                        let note_line =
+                            trf(format!("{note} · {}（Ctrl+Z 可撤销）", path.display()));
                         self.status = note_line.clone().into();
                         self.sync_pending = None;
                         self.pending_note = Some(note_line.into());
@@ -6657,17 +6704,17 @@ impl Fcmp {
                         }
                     }
                     Ok(false) => {
-                        self.status = format!("{note}：这一格没有变化，没有写").into();
+                        self.status = trf(format!("{note}：这一格没有变化，没有写")).into();
                         cx.notify();
                     }
                     Err(err) => {
-                        self.status = format!("{note}失败：{err}").into();
+                        self.status = trf(format!("{note}失败：{err}")).into();
                         cx.notify();
                     }
                 }
             }
             Err(err) => {
-                self.status = format!("{note}失败：{err}").into();
+                self.status = trf(format!("{note}失败：{err}")).into();
                 cx.notify();
             }
         }
@@ -6680,13 +6727,13 @@ impl Fcmp {
             Side::Right => Side::Left,
         };
         let Some(FileView::Grid(data)) = self.file.as_ref() else {
-            return Err("网格里才能这样同步".into());
+            return Err(tr("网格里才能这样同步").into());
         };
         let Some((tbase, trel, tarchive)) = self.grid_target(target) else {
-            return Err("找不到要写回的文件".into());
+            return Err(tr("找不到要写回的文件").into());
         };
         let Some((sbase, srel, sarchive)) = self.grid_target(from) else {
-            return Err("找不到对照的那一侧文件".into());
+            return Err(tr("找不到对照的那一侧文件").into());
         };
         let tname = if trel.is_empty() {
             tbase.clone()
@@ -6703,14 +6750,14 @@ impl Fcmp {
             let (left_sheet, right_sheet) = data
                 .sheets
                 .clone()
-                .ok_or_else(|| "读不出工作表名，逐格同步不了".to_string())?;
+                .ok_or_else(|| tr("读不出工作表名，逐格同步不了").to_string())?;
             let sheet = if target == Side::Left {
                 left_sheet
             } else {
                 right_sheet
             };
             if sheet.trim().is_empty() {
-                return Err("这一侧是分隔符文本，工作表名是空的".into());
+                return Err(tr("这一侧是分隔符文本，工作表名是空的").into());
             }
             let mut cells: Vec<(String, String)> = Vec::new();
             let mut bytes = 0u64;
@@ -6763,7 +6810,10 @@ impl Fcmp {
             });
         }
         if !fc_core::table::is_table_text(&tname) {
-            return Err(format!("{}：网格里只能同步 CSV / TSV", tname.display()));
+            return Err(trf(format!(
+                "{}：网格里只能同步 CSV / TSV",
+                tname.display()
+            )));
         }
         let tbytes = read_side_bytes(&tbase, &trel, tarchive)?;
         let sbytes = read_side_bytes(&sbase, &srel, sarchive)?;
@@ -6801,7 +6851,7 @@ impl Fcmp {
         data.grid
             .header
             .iter()
-            .position(|name| name.trim() == "值")
+            .position(|name| name.trim() == tr("值"))
             .unwrap_or_else(|| data.grid.columns.saturating_sub(1))
     }
 
@@ -6820,10 +6870,10 @@ impl Fcmp {
     fn struct_side_text(&self, side: Side) -> Result<StructSide, String> {
         let (base, rel, archive) = self
             .grid_target(side)
-            .ok_or_else(|| "找不到这一侧的文件".to_string())?;
+            .ok_or_else(|| tr("找不到这一侧的文件").to_string())?;
         let bytes = read_side_bytes(&base, &rel, archive)?;
         let text = String::from_utf8(bytes)
-            .map_err(|_| "这一侧不是 UTF-8 文本，结构化写回不支持".to_string())?;
+            .map_err(|_| tr("这一侧不是 UTF-8 文本，结构化写回不支持").to_string())?;
         Ok((base, rel, archive, text))
     }
 
@@ -6852,7 +6902,7 @@ impl Fcmp {
         let (base, rel, archive, text) = match self.struct_side_text(target) {
             Ok(pair) => pair,
             Err(msg) => {
-                self.status = format!("{note}失败：{msg}").into();
+                self.status = trf(format!("{note}失败：{msg}")).into();
                 return cx.notify();
             }
         };
@@ -6862,17 +6912,17 @@ impl Fcmp {
         let new_text = match fc_core::structview::patch_values(kind, &text, &spans, &edits) {
             Ok(text) => text,
             Err(msg) => {
-                self.status = format!("{note}失败：{msg}").into();
+                self.status = trf(format!("{note}失败：{msg}")).into();
                 return cx.notify();
             }
         };
         if new_text == text {
-            self.status = format!("{note}：本来就是这个值，没有写").into();
+            self.status = trf(format!("{note}：本来就是这个值，没有写")).into();
             return cx.notify();
         }
         if archive {
             let label = format!("{note} · {rel}");
-            self.status = format!("正在{note}…").into();
+            self.status = trf(format!("正在{note}…")).into();
             self.grid_restore = Some((pos, col));
             let preselect = Some(rel.clone());
             self.start_jobs(
@@ -6908,15 +6958,15 @@ impl Fcmp {
             _ => (None, None),
         };
         let Some(path) = path else {
-            self.status = "光标不在结构行上：先用方向键或 F7 走到有差异的行".into();
+            self.status = tr("光标不在结构行上：先用方向键或 F7 走到有差异的行").into();
             return cx.notify();
         };
         if row_match.is_none() {
-            self.status = "这一侧没有这一处（对面独有），改不了".into();
+            self.status = tr("这一侧没有这一处（对面独有），改不了").into();
             return cx.notify();
         }
         if self.structural_kind() == Some(fc_core::structview::Kind::Word) {
-            self.status = "Word 结构视图只读：改内容用 Ctrl+G 看原文".into();
+            self.status = tr("Word 结构视图只读：改内容用 Ctrl+G 看原文").into();
             return cx.notify();
         }
         let source = match target {
@@ -6926,7 +6976,7 @@ impl Fcmp {
         let (_, _, _, source_text) = match self.struct_side_text(source) {
             Ok(pair) => pair,
             Err(msg) => {
-                self.status = format!("读不了{}侧：{msg}", side_label(source)).into();
+                self.status = trf(format!("读不了{}侧：{msg}", side_label(source))).into();
                 return cx.notify();
             }
         };
@@ -6945,18 +6995,18 @@ impl Fcmp {
             .and_then(|spans| spans.iter().find(|(key, _)| key == &path))
             .map(|(_, span)| *span)
         else {
-            self.status = "对面这一处没有对应的原文区间，改不了".into();
+            self.status = tr("对面这一处没有对应的原文区间，改不了").into();
             return cx.notify();
         };
         let Some(raw) = source_text.get(span.0..span.1) else {
-            self.status = "对面这一处的区间越界了，改不了".into();
+            self.status = tr("对面这一处的区间越界了，改不了").into();
             return cx.notify();
         };
-        let note = format!(
+        let note = trf(format!(
             "{}侧这一处采用{}侧原文",
             side_label(target),
             side_label(source)
-        );
+        ));
         self.struct_write(target, vec![(path, raw.to_string())], note, cx);
     }
 
@@ -6964,14 +7014,14 @@ impl Fcmp {
     fn struct_sync_edits(&self, from: Side) -> Result<StructPlan, String> {
         if self.structural_kind() == Some(fc_core::structview::Kind::Word) {
             return Err(
-                "Word 结构视图只读：块在 zip 的 XML 里，改内容用 Ctrl+G 看原文".to_string(),
+                tr("Word 结构视图只读：块在 zip 的 XML 里，改内容用 Ctrl+G 看原文").to_string(),
             );
         }
         let Some(FileView::Grid(data)) = self.file.as_ref() else {
-            return Err("网格里才能这样同步".to_string());
+            return Err(tr("网格里才能这样同步").to_string());
         };
         let Some(spans) = data.spans.as_ref() else {
-            return Err("这份视图没有原文区间，写不了".to_string());
+            return Err(tr("这份视图没有原文区间，写不了").to_string());
         };
         let target = match from {
             Side::Left => Side::Right,
@@ -7026,21 +7076,22 @@ impl Fcmp {
                     return cx.notify();
                 };
                 if col != value_col {
-                    self.status = "这一列是从原文推出来的：只有「值」能改".into();
+                    self.status = tr("这一列是从原文推出来的：只有「值」能改").into();
                     return cx.notify();
                 }
                 if data.structural == Some(fc_core::structview::Kind::Word) {
-                    self.status = "Word 结构视图只读：改内容用 Ctrl+G 看原文".into();
+                    self.status = tr("Word 结构视图只读：改内容用 Ctrl+G 看原文").into();
                     return cx.notify();
                 }
                 // 元素行 / 容器行没有「值」：改它会连整段标签或整棵子树一起换掉，不干。
                 let kind_text = Self::row_kind_of(data, pos);
-                if matches!(kind_text.as_str(), "元素")
-                    || kind_text.starts_with("对象")
-                    || kind_text.starts_with("数组")
+                if kind_text == trs("元素")
+                    || kind_text.starts_with(trs("对象"))
+                    || kind_text.starts_with(trs("数组"))
                 {
                     self.status =
-                        "这一行只标层级（元素 / 容器），改值请挑它的属性、文本或具体那一项".into();
+                        tr("这一行只标层级（元素 / 容器），改值请挑它的属性、文本或具体那一项")
+                            .into();
                     return cx.notify();
                 }
                 let exists = match side {
@@ -7057,7 +7108,7 @@ impl Fcmp {
             _ => return cx.notify(),
         };
         if !exists {
-            self.status = "这一侧没有这一处（对面独有），改不了".into();
+            self.status = tr("这一侧没有这一处（对面独有），改不了").into();
             return cx.notify();
         }
         // 预填**原文**（带引号 / 数字写法），这样「改一格」看到的就是文件里那一段。
@@ -7094,7 +7145,8 @@ impl Fcmp {
             },
             text,
         });
-        self.status = "改这一处（按 JSON 写法，字符串要带引号）：回车写入并重比 · Esc 取消".into();
+        self.status =
+            tr("改这一处（按 JSON 写法，字符串要带引号）：回车写入并重比 · Esc 取消").into();
         cx.notify();
     }
 
@@ -7123,7 +7175,9 @@ impl Fcmp {
         };
         let unsaved = self.overrides.len();
         let heads_up = if unsaved > 0 {
-            format!("；未保存的 {unsaved} 处行内改动会先丢掉（以磁盘内容为准）")
+            trf(format!(
+                "；未保存的 {unsaved} 处行内改动会先丢掉（以磁盘内容为准）"
+            ))
         } else {
             String::new()
         };
@@ -7134,13 +7188,16 @@ impl Fcmp {
                 bytes,
             } => {
                 if changes.is_empty() {
-                    self.status =
-                        format!("按当前表格规则，{}侧没有要改的行", side_label(target)).into();
+                    self.status = trf(format!(
+                        "按当前表格规则，{}侧没有要改的行",
+                        side_label(target)
+                    ))
+                    .into();
                     return cx.notify();
                 }
                 let rows = changes.len();
                 let skipped = if orphan > 0 {
-                    format!("；另有 {orphan} 行对面没有对应行，写不了")
+                    trf(format!("；另有 {orphan} 行对面没有对应行，写不了"))
                 } else {
                     String::new()
                 };
@@ -7150,14 +7207,14 @@ impl Fcmp {
                     files: 1,
                     bytes,
                 });
-                self.status = format!(
+                self.status = trf(format!(
                     "再点一次确认：把{}侧按{}侧原文改写 {rows} 行（1 个文件 · 约 {}{skipped}；列数 / 分隔符不同时{}侧会跟{}侧一致；Ctrl+Z 可整体撤销{heads_up}）",
                     side_label(target),
                     side_label(from),
                     apply::human_bytes(bytes),
                     side_label(target),
                     side_label(from),
-                )
+                ))
                 .into();
             }
             GridPlan::Cells {
@@ -7166,13 +7223,16 @@ impl Fcmp {
                 bytes,
             } => {
                 if cells.is_empty() {
-                    self.status =
-                        format!("按当前表格规则，{}侧没有要改的格子", side_label(target)).into();
+                    self.status = trf(format!(
+                        "按当前表格规则，{}侧没有要改的格子",
+                        side_label(target)
+                    ))
+                    .into();
                     return cx.notify();
                 }
                 let count = cells.len();
                 let skipped = if orphan > 0 {
-                    format!("；另有 {orphan} 行对面没有对应行，写不了")
+                    trf(format!("；另有 {orphan} 行对面没有对应行，写不了"))
                 } else {
                     String::new()
                 };
@@ -7182,12 +7242,12 @@ impl Fcmp {
                     files: 1,
                     bytes,
                 });
-                self.status = format!(
+                self.status = trf(format!(
                     "再点一次确认：把{}侧按{}侧逐格改写 {count} 格（公式 / 数字格式一起搬；1 个文件 · 约 {}{skipped}；别的格、样式表、合并区都不动；Ctrl+Z 可整体撤销{heads_up}）",
                     side_label(target),
                     side_label(from),
                     apply::human_bytes(bytes),
-                )
+                ))
                 .into();
             }
         }
@@ -7214,11 +7274,15 @@ impl Fcmp {
             }
         };
         if edits.is_empty() {
-            self.status = format!("按结构对齐，{}侧没有要改的地方", side_label(target)).into();
+            self.status = trf(format!(
+                "按结构对齐，{}侧没有要改的地方",
+                side_label(target)
+            ))
+            .into();
             return cx.notify();
         }
         let skipped = if orphan > 0 {
-            format!("；另有 {orphan} 处对面没有对应位置，写不了")
+            trf(format!("；另有 {orphan} 处对面没有对应位置，写不了"))
         } else {
             String::new()
         };
@@ -7228,13 +7292,13 @@ impl Fcmp {
             files: 1,
             bytes,
         });
-        self.status = format!(
+        self.status = trf(format!(
             "再点一次确认：把{}侧按{}侧原文改写 {} 处（1 个文件 · 约 {}{skipped}；只替换那几段字节，键顺序 / 缩进 / 换行都不动；Ctrl+Z 可整体撤销）",
             side_label(target),
             side_label(from),
             edits.len(),
             apply::human_bytes(bytes),
-        )
+        ))
         .into();
         cx.notify();
     }
@@ -7250,19 +7314,19 @@ impl Fcmp {
             }
         };
         if edits.is_empty() {
-            self.status = "这些位置已经一样，没有要写的".into();
+            self.status = tr("这些位置已经一样，没有要写的").into();
             return cx.notify();
         }
         let target = match from {
             Side::Left => Side::Right,
             Side::Right => Side::Left,
         };
-        let note = format!(
+        let note = trf(format!(
             "使两侧相同（结构）：{} → {}（{} 处）",
             side_label(from),
             side_label(target),
             edits.len()
-        );
+        ));
         self.struct_write(target, edits, note, cx);
     }
 
@@ -7284,11 +7348,11 @@ impl Fcmp {
             }
         };
         let Some((tbase, trel, tarchive)) = self.grid_target(target) else {
-            self.status = "找不到要写回的文件".into();
+            self.status = tr("找不到要写回的文件").into();
             return cx.notify();
         };
         let Some((sbase, srel, sarchive)) = self.grid_target(from) else {
-            self.status = "找不到对照的那一侧文件".into();
+            self.status = tr("找不到对照的那一侧文件").into();
             return cx.notify();
         };
         let pos_col = self.grid_cursor;
@@ -7297,30 +7361,33 @@ impl Fcmp {
                 let tbytes = match read_side_bytes(&tbase, &trel, tarchive) {
                     Ok(bytes) => bytes,
                     Err(msg) => {
-                        self.status = format!("同步失败：{msg}").into();
+                        self.status = trf(format!("同步失败：{msg}")).into();
                         return cx.notify();
                     }
                 };
                 let (new_bytes, rows) = match edit::patched_bytes(&tbytes, &changes) {
                     Ok(pair) => pair,
                     Err(msg) => {
-                        self.status = format!("同步失败：{msg}").into();
+                        self.status = trf(format!("同步失败：{msg}")).into();
                         return cx.notify();
                     }
                 };
                 if rows == 0 {
-                    self.status =
-                        format!("{}侧这些行已经一样，没有要写的", side_label(target)).into();
+                    self.status = trf(format!(
+                        "{}侧这些行已经一样，没有要写的",
+                        side_label(target)
+                    ))
+                    .into();
                     return cx.notify();
                 }
-                let note = format!(
+                let note = trf(format!(
                     "使两侧相同（表格）：{} → {}（{rows} 行）",
                     side_label(from),
                     side_label(target)
-                );
+                ));
                 if tarchive {
                     let label = format!("{note} · {trel}");
-                    self.status = format!("正在{note}…").into();
+                    self.status = trf(format!("正在{note}…")).into();
                     self.grid_restore = Some(pos_col);
                     let preselect = Some(trel.clone());
                     self.start_jobs(
@@ -7341,14 +7408,14 @@ impl Fcmp {
                 let tbytes = match read_side_bytes(&tbase, &trel, tarchive) {
                     Ok(bytes) => bytes,
                     Err(msg) => {
-                        self.status = format!("同步失败：{msg}").into();
+                        self.status = trf(format!("同步失败：{msg}")).into();
                         return cx.notify();
                     }
                 };
                 let sbytes = match read_side_bytes(&sbase, &srel, sarchive) {
                     Ok(bytes) => bytes,
                     Err(msg) => {
-                        self.status = format!("同步失败：{msg}").into();
+                        self.status = trf(format!("同步失败：{msg}")).into();
                         return cx.notify();
                     }
                 };
@@ -7356,27 +7423,27 @@ impl Fcmp {
                 let new_bytes = match fc_core::office::copy_cells_bytes(&sbytes, &tbytes, &cells) {
                     Ok(Some(bytes)) => bytes,
                     Ok(None) => {
-                        self.status = format!(
+                        self.status = trf(format!(
                             "{}侧这些格子已经和{}侧一样，没有要写的",
                             side_label(target),
                             side_label(from)
-                        )
+                        ))
                         .into();
                         return cx.notify();
                     }
                     Err(msg) => {
-                        self.status = format!("同步失败：{msg}").into();
+                        self.status = trf(format!("同步失败：{msg}")).into();
                         return cx.notify();
                     }
                 };
-                let note = format!(
+                let note = trf(format!(
                     "使两侧相同（表格逐格）：{} → {}（{count} 格）",
                     side_label(from),
                     side_label(target)
-                );
+                ));
                 if tarchive {
                     let label = format!("{note} · {trel}");
-                    self.status = format!("正在{note}…").into();
+                    self.status = trf(format!("正在{note}…")).into();
                     self.grid_restore = Some(pos_col);
                     let preselect = Some(trel.clone());
                     self.start_jobs(
@@ -7413,15 +7480,15 @@ impl Fcmp {
         };
         match apply::commit(&mut self.ops, &path, bytes, note.clone()) {
             Ok(true) => {
-                let done = format!("{note} · {}（Ctrl+Z 可撤销）", path.display());
+                let done = trf(format!("{note} · {}（Ctrl+Z 可撤销）", path.display()));
                 self.after_grid_write(done, pos_col.0, pos_col.1, cx);
             }
             Ok(false) => {
-                self.status = format!("{note}：写出来的内容跟原来一样，没有写").into();
+                self.status = trf(format!("{note}：写出来的内容跟原来一样，没有写")).into();
                 cx.notify();
             }
             Err(err) => {
-                self.status = format!("{note}失败：{err}").into();
+                self.status = trf(format!("{note}失败：{err}")).into();
                 cx.notify();
             }
         }
@@ -7465,7 +7532,7 @@ impl Fcmp {
         };
         let (pos, col) = self.grid_cursor;
         let Some(row) = data.grid.rows.get(pos) else {
-            self.status = "光标不在表体里：先用方向键或 F7 走到有差异的行".into();
+            self.status = tr("光标不在表体里：先用方向键或 F7 走到有差异的行").into();
             return cx.notify();
         };
         let source_left = target == Side::Right;
@@ -7494,11 +7561,11 @@ impl Fcmp {
                 row.left.len(),
                 row.right.len()
             ));
-            self.status = "这一侧没有对应的行或列（对面独有），改不了".into();
+            self.status = tr("这一侧没有对应的行或列（对面独有），改不了").into();
             return cx.notify();
         };
         let Some((base, rel, archive)) = self.grid_target(target) else {
-            self.status = "找不到这一侧的文件".into();
+            self.status = tr("找不到这一侧的文件").into();
             return cx.notify();
         };
         let name = if rel.is_empty() {
@@ -7508,7 +7575,7 @@ impl Fcmp {
         };
         if is_excel_name(&name) {
             let Some((sheet, address)) = Self::grid_excel_cell(data, target, pos, col) else {
-                self.status = "这一侧读不出工作表名（或这一行对面独有），逐格写回不了".into();
+                self.status = tr("这一侧读不出工作表名（或这一行对面独有），逐格写回不了").into();
                 return cx.notify();
             };
             return self.grid_adopt_excel(
@@ -7523,30 +7590,30 @@ impl Fcmp {
             );
         }
         if !fc_core::table::is_table_text(&name) {
-            self.status = format!("{}：网格里只能改 CSV / TSV", name.display()).into();
+            self.status = trf(format!("{}：网格里只能改 CSV / TSV", name.display())).into();
             return cx.notify();
         }
-        let note = format!(
+        let note = trf(format!(
             "{}侧 {}采用{}侧这一格",
             side_label(target),
             table_col_letter(col),
             side_label(if source_left { Side::Left } else { Side::Right })
-        );
+        ));
         let bytes = match read_side_bytes(&base, &rel, archive) {
             Ok(bytes) => bytes,
             Err(msg) => {
-                self.status = format!("{note}失败：{msg}").into();
+                self.status = trf(format!("{note}失败：{msg}")).into();
                 return cx.notify();
             }
         };
         match edit::cell_bytes(&bytes, table_row, table_col, &value) {
             Ok((_, 0)) => {
-                self.status = format!("{note}：这一格本来就是这个值，没有写").into();
+                self.status = trf(format!("{note}：这一格本来就是这个值，没有写")).into();
                 cx.notify();
             }
             Ok((new_bytes, _)) if archive => {
                 let label = format!("{note} · {rel}");
-                self.status = format!("正在{note}…").into();
+                self.status = trf(format!("正在{note}…")).into();
                 self.grid_restore = Some((pos, col));
                 let preselect = Some(rel.clone());
                 self.start_jobs(
@@ -7564,7 +7631,7 @@ impl Fcmp {
                 self.commit_grid_bytes(&base, &rel, new_bytes, note, (pos, col), cx);
             }
             Err(msg) => {
-                self.status = format!("{note}失败：{msg}").into();
+                self.status = trf(format!("{note}失败：{msg}")).into();
                 cx.notify();
             }
         }
@@ -7620,37 +7687,37 @@ impl Fcmp {
             Side::Left
         };
         let Some((sbase, srel, sarchive)) = self.grid_target(source) else {
-            self.status = "找不到对照的那一侧文件".into();
+            self.status = tr("找不到对照的那一侧文件").into();
             return cx.notify();
         };
-        let note = format!(
+        let note = trf(format!(
             "{}侧 {sheet}!{address} 采用{}侧这一格",
             side_label(target),
             side_label(source)
-        );
+        ));
         let tbytes = match read_side_bytes(base, rel, archive) {
             Ok(bytes) => bytes,
             Err(msg) => {
-                self.status = format!("{note}失败：{msg}").into();
+                self.status = trf(format!("{note}失败：{msg}")).into();
                 return cx.notify();
             }
         };
         let sbytes = match read_side_bytes(&sbase, &srel, sarchive) {
             Ok(bytes) => bytes,
             Err(msg) => {
-                self.status = format!("{note}失败：{msg}").into();
+                self.status = trf(format!("{note}失败：{msg}")).into();
                 return cx.notify();
             }
         };
         let cells = [(sheet.to_string(), address.to_string())];
         match fc_core::office::copy_cells_bytes(&sbytes, &tbytes, &cells) {
             Ok(None) => {
-                self.status = format!("{note}：这一格本来就和对面一样，没有写").into();
+                self.status = trf(format!("{note}：这一格本来就和对面一样，没有写")).into();
                 cx.notify();
             }
             Ok(Some(new_bytes)) if archive => {
                 let label = format!("{note} · {rel}");
-                self.status = format!("正在{note}…").into();
+                self.status = trf(format!("正在{note}…")).into();
                 self.grid_restore = Some(pos_col);
                 let preselect = Some(rel.to_string());
                 self.start_jobs(
@@ -7668,7 +7735,7 @@ impl Fcmp {
                 self.commit_grid_bytes(base, rel, new_bytes, note, pos_col, cx);
             }
             Err(msg) => {
-                self.status = format!("{note}失败：{msg}").into();
+                self.status = trf(format!("{note}失败：{msg}")).into();
                 cx.notify();
             }
         }
@@ -7686,7 +7753,7 @@ impl Fcmp {
         let show = |text: &str| -> String {
             let text = text.trim();
             if text.is_empty() {
-                return "（空）".to_string();
+                return tr("（空）").to_string();
             }
             if text.chars().count() > 40 {
                 let head: String = text.chars().take(40).collect();
@@ -7699,24 +7766,24 @@ impl Fcmp {
             .or_else(|| right.split_once(" ⇒ "))
             .map(|(formula, value)| (formula.to_string(), value.to_string()));
         let kind = if formula.is_some() {
-            "公式"
+            tr("公式")
         } else {
             let probe = if !left.trim().is_empty() { left } else { right };
             let probe = probe.trim().replace(',', "");
             if probe.is_empty() {
-                "空"
+                tr("空")
             } else if probe.parse::<f64>().is_ok() {
-                "数值"
+                tr("数值")
             } else {
-                "文本"
+                tr("文本")
             }
         };
         let (state, color) = if left.trim() == right.trim() {
-            ("两侧相同", DIM)
+            (tr("两侧相同"), DIM)
         } else if row.diff_cols.contains(&col) {
-            ("这一格不同", 0xd9645f)
+            (tr("这一格不同"), 0xd9645f)
         } else {
-            ("只这一侧有", 0x8a93a1)
+            (tr("只这一侧有"), 0x8a93a1)
         };
         let mut bar = div()
             .id("grid-detail")
@@ -7750,18 +7817,18 @@ impl Fcmp {
         }
         let side_text = |label: &str, no: Option<usize>, text: &str| -> String {
             match no {
-                Some(no) => format!("{label} {no} 行 {text}"),
+                Some(no) => trf(format!("{label} {no} 行 {text}")),
                 None => format!("{label} — {text}"),
             }
         };
         bar = bar
             .child(div().child(SharedString::from(side_text(
-                "左",
+                trs("左"),
                 row.left_row.map(|no| no + 1),
                 &show(left),
             ))))
             .child(div().child(SharedString::from(side_text(
-                "右",
+                trs("右"),
                 row.right_row.map(|no| no + 1),
                 &show(right),
             ))));
@@ -7785,18 +7852,18 @@ impl Fcmp {
     fn toggle_table_mode(&mut self, cx: &mut Context<Self>) {
         self.table_mode = !self.table_mode;
         self.status = if self.table_mode {
-            format!(
+            trf(format!(
                 "表格对齐：按第 {} 列主键配对{}",
                 self.table_key + 1,
                 if self.table_tolerance > 0.0 {
-                    format!("，数值容差 {}", self.table_tolerance)
+                    trf(format!("，数值容差 {}", self.table_tolerance))
                 } else {
                     String::new()
                 }
-            )
+            ))
             .into()
         } else {
-            "表格对齐已关：按行位置逐行比".into()
+            tr("表格对齐已关：按行位置逐行比").into()
         };
         self.recompare_current(cx);
         self.remember_rules();
@@ -7835,24 +7902,24 @@ impl Fcmp {
             String::new()
         } else if map.is_empty() {
             // 写了但一条都认不出来：别静默按自动比，用户会以为映射生效了。
-            self.status = format!(
+            self.status = trf(format!(
                 "列映射「{map_text}」认不出来（写法：左列:右列，逗号分隔，1 起），先按自动对齐"
-            )
+            ))
             .into();
             cx.notify();
             self.recompare_current(cx);
             return;
         } else {
-            format!("，列映射 {} 对", map.len())
+            trf(format!("，列映射 {} 对", map.len()))
         };
-        self.status = format!(
+        self.status = trf(format!(
             "表格对齐：按第 {key} 列主键配对{}{map_note}",
             if tolerance > 0.0 {
-                format!("，数值容差 {tolerance}")
+                trf(format!("，数值容差 {tolerance}"))
             } else {
                 String::new()
             }
-        )
+        ))
         .into();
         self.recompare_current(cx);
         self.remember_rules();
@@ -7862,9 +7929,9 @@ impl Fcmp {
     fn toggle_html_text(&mut self, cx: &mut Context<Self>) {
         self.html_text = !self.html_text;
         self.status = if self.html_text {
-            "HTML 按内容比：去掉标签、解实体后逐行比较".into()
+            tr("HTML 按内容比：去掉标签、解实体后逐行比较").into()
         } else {
-            "HTML 按源码比".into()
+            tr("HTML 按源码比").into()
         };
         self.recompare_current(cx);
     }
@@ -7928,7 +7995,7 @@ impl Fcmp {
     /// Ctrl+S：把两侧的改动按行号写回各自文件（目录直接写，归档成员整份换）。
     fn save_edits(&mut self, cx: &mut Context<Self>) {
         if self.overrides.is_empty() {
-            self.status = "没有要保存的修改".into();
+            self.status = tr("没有要保存的修改").into();
             cx.notify();
             return;
         }
@@ -7944,21 +8011,25 @@ impl Fcmp {
                 if changes.is_empty() {
                     continue;
                 }
-                let name = if side == Side::Left { "左" } else { "右" };
+                let name = if side == Side::Left {
+                    tr("左")
+                } else {
+                    tr("右")
+                };
                 let wrote = std::fs::read(&path)
-                    .map_err(|err| format!("读不了 {}：{err}", path.display()))
+                    .map_err(|err| trf(format!("读不了 {}：{err}", path.display())))
                     .and_then(|bytes| edit::patched_bytes(&bytes, &changes))
                     .and_then(|(bytes, count)| {
                         apply::commit(
                             &mut self.ops,
                             &path,
                             bytes,
-                            format!("保存行编辑（{name} {count} 行）"),
+                            trf(format!("保存行编辑（{name} {count} 行）")),
                         )
                         .map(|wrote| (wrote, count))
                     });
                 match wrote {
-                    Ok((true, count)) => saved.push(format!("{name} {count} 行")),
+                    Ok((true, count)) => saved.push(trf(format!("{name} {count} 行"))),
                     Ok((false, _)) => {}
                     Err(err) => failed.push(format!("{name}：{err}")),
                 }
@@ -7966,11 +8037,11 @@ impl Fcmp {
             self.overrides.clear();
             self.line_edit = None;
             if !failed.is_empty() {
-                self.status = format!("保存失败：{}", failed.join("；")).into();
+                self.status = trf(format!("保存失败：{}", failed.join("；"))).into();
                 cx.notify();
                 return;
             }
-            self.status = format!("已保存（{}）", saved.join("，")).into();
+            self.status = trf(format!("已保存（{}）", saved.join("，"))).into();
             self.open_files(
                 PathBuf::from(self.left_path.trim()),
                 PathBuf::from(self.right_path.trim()),
@@ -7991,7 +8062,11 @@ impl Fcmp {
             if changes.is_empty() {
                 continue;
             }
-            let name = if side == Side::Left { "左" } else { "右" };
+            let name = if side == Side::Left {
+                tr("左")
+            } else {
+                tr("右")
+            };
             if archive_ops::is_archive(base) {
                 // 归档成员：读出原字节 → 套改动 → 整份写回成员。
                 match archive_ops::read_any_entry(base, &rel)
@@ -7999,7 +8074,7 @@ impl Fcmp {
                 {
                     Ok((_, 0)) => {}
                     Ok((bytes, count)) => {
-                        saved.push(format!("{name} {count} 行"));
+                        saved.push(trf(format!("{name} {count} 行")));
                         jobs.push(Job::WriteMember {
                             target: base.clone(),
                             rel: rel.clone(),
@@ -8011,19 +8086,19 @@ impl Fcmp {
             } else {
                 let path = base.join(&rel);
                 let wrote = std::fs::read(&path)
-                    .map_err(|err| format!("读不了 {}：{err}", path.display()))
+                    .map_err(|err| trf(format!("读不了 {}：{err}", path.display())))
                     .and_then(|bytes| edit::patched_bytes(&bytes, &changes))
                     .and_then(|(bytes, count)| {
                         apply::commit(
                             &mut self.ops,
                             &path,
                             bytes,
-                            format!("保存行编辑（{name} {count} 行）"),
+                            trf(format!("保存行编辑（{name} {count} 行）")),
                         )
                         .map(|wrote| (wrote, count))
                     });
                 match wrote {
-                    Ok((true, count)) => saved.push(format!("{name} {count} 行")),
+                    Ok((true, count)) => saved.push(trf(format!("{name} {count} 行"))),
                     Ok((false, _)) => {}
                     Err(err) => failed.push(err),
                 }
@@ -8032,14 +8107,14 @@ impl Fcmp {
         self.overrides.clear();
         self.line_edit = None;
         if !failed.is_empty() {
-            self.status = format!("保存失败：{}", failed.join("；")).into();
+            self.status = trf(format!("保存失败：{}", failed.join("；"))).into();
             cx.notify();
             return;
         }
         if !jobs.is_empty() {
             self.start_jobs(
                 jobs,
-                format!("保存到归档（{}）", saved.join("，")),
+                trf(format!("保存到归档（{}）", saved.join("，"))),
                 Some(rel),
                 cx,
             );
@@ -8048,10 +8123,10 @@ impl Fcmp {
         if let Some(index) = self.cursor_index() {
             self.open_diff(index, cx);
         }
-        self.status = format!(
+        self.status = trf(format!(
             "已保存：{} · 原文备份在 %TEMP%\\fcmp-undo",
             saved.join("，")
-        )
+        ))
         .into();
         cx.notify();
     }
@@ -8066,7 +8141,7 @@ impl Fcmp {
         if let Some(index) = self.cursor_index() {
             self.open_diff(index, cx);
         }
-        self.status = "已放弃未保存的改动".into();
+        self.status = tr("已放弃未保存的改动").into();
         cx.notify();
     }
 
@@ -8126,7 +8201,7 @@ impl Fcmp {
             return;
         }
         if self.archive_busy() {
-            self.status = "上一件归档写入还没结束，稍等".into();
+            self.status = tr("上一件归档写入还没结束，稍等").into();
             cx.notify();
             return;
         }
@@ -8153,10 +8228,10 @@ impl Fcmp {
     fn next_job(&mut self, cx: &mut Context<Self>) {
         // 暂停只在件与件之间生效：当前件做完就停，后面的一件不许开始。
         if self.archive_paused {
-            self.status = format!(
+            self.status = trf(format!(
                 "已暂停 · 队列还有 {} 件，点「继续」接着做",
                 self.archive_queue.len()
-            )
+            ))
             .into();
             cx.notify();
             return;
@@ -8172,7 +8247,7 @@ impl Fcmp {
             && let Err(err) = self.ops.note_archive_write(target, label.clone())
         {
             self.archive_queue.clear();
-            self.status = format!("无法备份归档，未写入：{err}").into();
+            self.status = trf(format!("无法备份归档，未写入：{err}")).into();
             cx.notify();
             return;
         }
@@ -8190,7 +8265,7 @@ impl Fcmp {
             label: label.clone(),
             started: std::time::Instant::now(),
         });
-        self.status = format!("{label}：准备写入…").into();
+        self.status = trf(format!("{label}：准备写入…")).into();
         cx.notify();
 
         // 从队列里摘下来交给线程（`archive_queue` 剩下的接着排）。
@@ -8217,7 +8292,12 @@ impl Fcmp {
             };
             let result = next.run(&mut tick);
             if let Ok(mut slot) = thread_shared.lock() {
-                slot.stage = if result.is_ok() { "完成" } else { "失败" }.to_string();
+                slot.stage = if result.is_ok() {
+                    tr("完成")
+                } else {
+                    tr("失败")
+                }
+                .to_string();
             }
             if let Ok(mut slot) = thread_outcome.lock() {
                 *slot = Some(result);
@@ -8268,7 +8348,7 @@ impl Fcmp {
             cx.notify();
             return false;
         }
-        let run = self.archive_run.take().expect("run 刚检查过");
+        let run = self.archive_run.take().expect(trs("run 刚检查过"));
         let outcome = run
             .outcome
             .lock()
@@ -8286,7 +8366,7 @@ impl Fcmp {
                     self.ops.forget_last();
                 }
                 self.archive_queue.clear();
-                self.status = format!("{}失败：{err}", run.label).into();
+                self.status = trf(format!("{}失败：{err}", run.label)).into();
                 self.preselect = self.selected.clone();
                 self.start_scan(cx);
                 return true;
@@ -8305,7 +8385,7 @@ impl Fcmp {
             let label = std::mem::take(&mut self.archive_queue_label);
             let keep = self.archive_queue_preselect.take();
             self.preselect = keep.or_else(|| self.selected.clone());
-            self.status = format!("{label}：完成（Ctrl+Z 整份退回）").into();
+            self.status = trf(format!("{label}：完成（Ctrl+Z 整份退回）")).into();
             self.start_scan(cx);
         } else {
             self.next_job(cx);
@@ -8321,10 +8401,10 @@ impl Fcmp {
             plan.pause.store(false, Ordering::SeqCst);
             let left = plan.left();
             self.archive_paused = false;
-            self.status = SharedString::from(format!(
+            self.status = SharedString::from(trf(format!(
                 "正在取消{}…（手上这一项做完就停，剩下的 {left} 项不动，不会留半成品）",
                 plan.label
-            ));
+            )));
             cx.notify();
             return;
         }
@@ -8333,7 +8413,7 @@ impl Fcmp {
         }
         self.archive_queue.clear();
         self.archive_paused = false;
-        self.status = "正在取消归档写入…（原归档不会改动）".into();
+        self.status = tr("正在取消归档写入…（原归档不会改动）").into();
         cx.notify();
     }
 
@@ -8343,15 +8423,15 @@ impl Fcmp {
         self.archive_paused = true;
         if let Some(plan) = self.disk_plan.as_ref() {
             plan.pause.store(true, Ordering::SeqCst);
-            self.status = SharedString::from(format!(
+            self.status = SharedString::from(trf(format!(
                 "已暂停 · 还有 {} 项，点「继续」接着做",
                 plan.left()
-            ));
+            )));
             cx.notify();
             return;
         }
         let left = self.archive_queue.len() + usize::from(self.archive_run.is_some());
-        self.status = format!("已暂停：当前这件做完就停，队列还剩 {left} 件").into();
+        self.status = trf(format!("已暂停：当前这件做完就停，队列还剩 {left} 件")).into();
         cx.notify();
     }
 
@@ -8360,7 +8440,7 @@ impl Fcmp {
         self.archive_paused = false;
         if let Some(plan) = self.disk_plan.as_ref() {
             plan.pause.store(false, Ordering::SeqCst);
-            self.status = "已继续".into();
+            self.status = tr("已继续").into();
             cx.notify();
             return;
         }
@@ -8368,7 +8448,7 @@ impl Fcmp {
             self.next_job(cx);
             return;
         }
-        self.status = "已继续".into();
+        self.status = tr("已继续").into();
         cx.notify();
     }
 
@@ -8379,7 +8459,7 @@ impl Fcmp {
             return;
         }
         if self.archive_busy() {
-            self.status = "上一批还没做完（可暂停 / 取消），等它结束再来".into();
+            self.status = tr("上一批还没做完（可暂停 / 取消），等它结束再来").into();
             cx.notify();
             return;
         }
@@ -8397,11 +8477,11 @@ impl Fcmp {
             plan.slots = rels.iter().map(|rel| self.ops.reserve_slot(rel)).collect();
         }
         self.archive_paused = false;
-        self.status = SharedString::from(format!(
+        self.status = SharedString::from(trf(format!(
             "{}：0/{} 项开始（可暂停 / 取消）",
             plan.label,
             plan.total()
-        ));
+        )));
         let runner = DiskPlan::new(
             plan.kind,
             plan.from.clone(),
@@ -8461,16 +8541,16 @@ impl Fcmp {
         let finished = plan.finished.load(Ordering::SeqCst);
         let (label, done, total) = (plan.label.clone(), plan.done(), plan.total());
         if !finished {
-            self.status = SharedString::from(format!(
+            self.status = SharedString::from(trf(format!(
                 "{label}：{done}/{total} 项{}",
                 if self.archive_paused {
-                    " · 已暂停"
+                    tr(" · 已暂停")
                 } else if plan.canceled() {
-                    " · 正在收手"
+                    tr(" · 正在收手")
                 } else {
-                    "（可暂停 / 取消）"
+                    tr("（可暂停 / 取消）")
                 }
-            ));
+            )));
             cx.notify();
             return false;
         }
@@ -8519,19 +8599,22 @@ impl Fcmp {
         self.archive_paused = false;
         self.preselect = plan.preselect.clone().or_else(|| self.selected.clone());
         let message = if canceled {
-            SharedString::from(format!(
+            SharedString::from(trf(format!(
                 "已取消{}：做完 {done} 项，剩下的 {left} 项没动（做过的可 Ctrl+Z 撤销）",
                 plan.label
-            ))
+            )))
         } else if errors.is_empty() {
-            SharedString::from(format!("{}完成 {done} 项（Ctrl+Z 逐条撤销）", plan.label))
+            SharedString::from(trf(format!(
+                "{}完成 {done} 项（Ctrl+Z 逐条撤销）",
+                plan.label
+            )))
         } else {
-            SharedString::from(format!(
+            SharedString::from(trf(format!(
                 "{}完成 {done} 项，失败 {} 项：{}",
                 plan.label,
                 errors.len(),
                 errors.join("；")
-            ))
+            )))
         };
         self.start_scan(cx);
         // 重扫自己会往状态行写「正在扫描…」，这句得写在它后面，否则用户
@@ -8545,19 +8628,19 @@ impl Fcmp {
     /// 归档写入和目录搬运共用这一条：用户只要学会一个地方就够了。
     fn archive_progress(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(plan) = self.disk_plan.as_ref() {
-            let text = format!(
+            let text = trf(format!(
                 "{} {}/{} 项{}",
                 plan.label,
                 plan.done(),
                 plan.total(),
                 if self.archive_paused {
-                    " · 已暂停"
+                    trs(" · 已暂停")
                 } else if plan.canceled() {
-                    " · 正在收手"
+                    trs(" · 正在收手")
                 } else {
                     ""
                 }
-            );
+            ));
             return self.job_bar(SharedString::from(text), plan.ratio(), cx);
         }
         let queue = self.archive_queue.len();
@@ -8583,7 +8666,9 @@ impl Fcmp {
                     div()
                         .text_xs()
                         .text_color(rgb(FG))
-                        .child(SharedString::from(format!("已暂停 · 队列还有 {queue} 件"))),
+                        .child(SharedString::from(trf(format!(
+                            "已暂停 · 队列还有 {queue} 件"
+                        )))),
                 )
                 .child(
                     div()
@@ -8597,7 +8682,7 @@ impl Fcmp {
                         .text_color(rgb(ACCENT))
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                        .child("继续")
+                        .child(tr("继续"))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _event, _window, cx| this.resume_archive(cx)),
@@ -8677,9 +8762,9 @@ impl Fcmp {
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
                     .child(if self.archive_paused {
-                        "继续"
+                        tr("继续")
                     } else {
-                        "暂停"
+                        tr("暂停")
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -8705,7 +8790,7 @@ impl Fcmp {
                     .text_color(rgb(0xe0a55c))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child("取消")
+                    .child(tr("取消"))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| this.cancel_archive(cx)),
@@ -8724,7 +8809,7 @@ impl Fcmp {
         move_it: bool,
     ) -> (Vec<Job>, Option<DiskPlan>, Vec<String>) {
         let (Some(from_base), Some(to_base)) = (self.base(from), self.base(to)) else {
-            return (Vec::new(), None, vec!["还没有扫描结果".to_string()]);
+            return (Vec::new(), None, vec![tr("还没有扫描结果").to_string()]);
         };
         let mut jobs = Vec::new();
         let errors = Vec::new();
@@ -8738,7 +8823,7 @@ impl Fcmp {
                 .cloned()
                 .collect();
             if real.is_empty() {
-                return (jobs, None, vec!["这些行在来源侧都不存在".to_string()]);
+                return (jobs, None, vec![tr("这些行在来源侧都不存在").to_string()]);
             }
             let preselect = real.first().cloned();
             let plan = DiskPlan::new(
@@ -8750,7 +8835,11 @@ impl Fcmp {
                 from_base,
                 Some(to_base),
                 real,
-                if move_it { "移动" } else { "复制" },
+                if move_it {
+                    trs("移动")
+                } else {
+                    trs("复制")
+                },
                 preselect,
                 Vec::new(),
             );
@@ -8763,7 +8852,7 @@ impl Fcmp {
             .cloned()
             .collect();
         if real.is_empty() {
-            return (jobs, None, vec!["这些行在来源侧都不存在".to_string()]);
+            return (jobs, None, vec![tr("这些行在来源侧都不存在").to_string()]);
         }
         if to_archive {
             jobs.push(Job::CopyIn {
@@ -8973,18 +9062,18 @@ impl Fcmp {
 
     /// 概览条刻度的悬停气泡文字（r44）：第几处、第几行、什么性质。
     fn band_tip(at: usize, total: usize, no: Option<usize>, kind: HunkKind) -> String {
-        format!(
+        trf(format!(
             "第 {}/{} 处差异 · 第 {} 行 · {}",
             at + 1,
             total,
             no.map(|no| no.to_string())
                 .unwrap_or_else(|| "?".to_string()),
             match kind {
-                HunkKind::Changed => "两边都改了",
-                HunkKind::Removed => "只在左边删掉",
-                HunkKind::Added => "只在右边新增",
+                HunkKind::Changed => tr("两边都改了"),
+                HunkKind::Removed => tr("只在左边删掉"),
+                HunkKind::Added => tr("只在右边新增"),
             }
-        )
+        ))
     }
 
     /// 离光标最近的一段（光标落在相同行时用，r46）。按文件行算距离，
@@ -9068,7 +9157,7 @@ impl Fcmp {
         diff: &model::FileDiff,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        const BAR_W: f32 = 12.0;
+        const BAR_W: f32 = 8.0;
         let total = diff.lines.len().max(1);
         let bands = Self::hunk_bands(rows, diff);
         let here = self.current_band(&bands);
@@ -9357,9 +9446,9 @@ impl Fcmp {
         let bands = Self::hunk_bands(&rows, diff);
         if bands.is_empty() {
             self.status = if matches!(self.line_filter, LineFilter::Same) {
-                "当前只看「相同」，差异行被隐藏了 —— 切回「全部」或「仅差异」再点概览条".into()
+                tr("当前只看「相同」，差异行被隐藏了 —— 切回「全部」或「仅差异」再点概览条").into()
             } else {
-                "这份文件只有相同行，没有可跳的差异段".into()
+                tr("这份文件只有相同行，没有可跳的差异段").into()
             };
             cx.notify();
             return;
@@ -9376,7 +9465,7 @@ impl Fcmp {
             .enumerate()
             .min_by_key(|(_, band)| gap_to(band))
             .map(|(at, band)| (at, *band))
-            .expect("bands 非空");
+            .expect(trs("bands 非空"));
         self.line_focus = band.start;
         self.line_scroll
             .scroll_to_item(self.item_ix(band.start), ScrollStrategy::Top);
@@ -9386,13 +9475,13 @@ impl Fcmp {
             _ => None,
         });
         let no = no.and_then(|line| line.left_no.or(line.right_no));
-        self.status = format!(
+        self.status = trf(format!(
             "第 {}/{} 处差异 · 第 {} 行",
             at + 1,
             bands.len(),
             no.map(|no| no.to_string())
                 .unwrap_or_else(|| "?".to_string())
-        )
+        ))
         .into();
         cx.notify();
     }
@@ -9425,7 +9514,7 @@ impl Fcmp {
     /// 一段文件行的区间说法，跟折叠条（`fold_row` / 展开条）一字不差 ——
     /// 都用「第 a–b 行」这套段内序号，两处说法不一样只会让人更糊涂。
     fn gap_span_text(start: usize, len: usize) -> String {
-        format!("第 {}–{} 行", start + 1, start + len.max(1))
+        trf(format!("第 {}–{} 行", start + 1, start + len.max(1)))
     }
 
     /// 这条文件行落在哪个折叠段上、那段多长（没被折叠就不返回）。
@@ -9463,7 +9552,7 @@ impl Fcmp {
         self.find_note.clear();
         if self.find_text.is_empty() {
             self.status =
-                "查找：输入要搜的文字，Enter 下一个 / Shift+Enter 上一个 / Esc 关闭".into();
+                tr("查找：输入要搜的文字，Enter 下一个 / Shift+Enter 上一个 / Esc 关闭").into();
             cx.notify();
             return;
         }
@@ -9472,8 +9561,11 @@ impl Fcmp {
         if let Some(FileView::Grid(data)) = self.file.as_ref() {
             self.grid_hits = Self::grid_hits_in(&data.grid, &needle);
             if self.grid_hits.is_empty() {
-                self.status =
-                    format!("查找「{}」：这张表里没有匹配的单元格", self.find_text).into();
+                self.status = trf(format!(
+                    "查找「{}」：这张表里没有匹配的单元格",
+                    self.find_text
+                ))
+                .into();
                 cx.notify();
                 return;
             }
@@ -9486,7 +9578,7 @@ impl Fcmp {
         };
         self.find_hits = Self::find_hits_in(&diff.lines, &needle);
         if self.find_hits.is_empty() {
-            self.status = format!("查找「{}」：这份文件里没有匹配", self.find_text).into();
+            self.status = trf(format!("查找「{}」：这份文件里没有匹配", self.find_text)).into();
             cx.notify();
             return;
         }
@@ -9511,7 +9603,7 @@ impl Fcmp {
             pos = self.find_row_pos(file_ix);
             if pos.is_some() {
                 // 说清视图为什么忽然变长了，别让人以为是乱滚。
-                self.find_note = format!("已展开{}", Self::gap_span_text(start, len));
+                self.find_note = trf(format!("已展开{}", Self::gap_span_text(start, len)));
             }
         }
         if pos.is_none() && !matches!(self.line_filter, LineFilter::All) {
@@ -9519,7 +9611,7 @@ impl Fcmp {
             self.line_focus = 0;
             pos = self.find_row_pos(file_ix);
             if pos.is_some() {
-                self.find_note = "已切回「全部」".to_string();
+                self.find_note = tr("已切回「全部」").to_string();
             }
         }
         let no = self.file.as_ref().and_then(|file| match file {
@@ -9531,12 +9623,12 @@ impl Fcmp {
         });
         let total = self.find_hits.len();
         let Some(pos) = pos else {
-            self.status = format!(
+            self.status = trf(format!(
                 "查找「{}」· 第 {}/{} 个匹配 · 这一行现在不在视图里（切回「全部」或展开折叠段再看）",
                 self.find_text,
                 i + 1,
                 total
-            )
+            ))
             .into();
             cx.notify();
             return;
@@ -9544,14 +9636,14 @@ impl Fcmp {
         self.line_focus = pos;
         self.line_scroll
             .scroll_to_item(self.item_ix(pos), ScrollStrategy::Center);
-        self.status = format!(
+        self.status = trf(format!(
             "查找「{}」· 第 {}/{} 个匹配 · 第 {} 行",
             self.find_text,
             i + 1,
             total,
             no.map(|no| no.to_string())
                 .unwrap_or_else(|| "?".to_string())
-        )
+        ))
         .into();
         cx.notify();
     }
@@ -9619,14 +9711,14 @@ impl Fcmp {
         self.selected_side.get_or_insert(Side::Left);
         self.grid_scroll.scroll_to_item(row, ScrollStrategy::Center);
         let total = self.grid_hits.len();
-        self.status = format!(
+        self.status = trf(format!(
             "查找「{}」· 第 {}/{} 个匹配 · 第 {} 行第 {} 列",
             self.find_text,
             i + 1,
             total,
             row + 1,
             col + 1
-        )
+        ))
         .into();
         cx.notify();
     }
@@ -9716,7 +9808,7 @@ impl Fcmp {
     /// 只进内存（`overrides`），按 Ctrl+S 才写回文件 —— 跟行内编辑一致。
     fn replace_hit(&mut self, all: bool, cx: &mut Context<Self>) {
         if self.find_text.is_empty() {
-            self.status = "替换：先在查找框里输入要找的文字".into();
+            self.status = tr("替换：先在查找框里输入要找的文字").into();
             cx.notify();
             return;
         }
@@ -9731,7 +9823,7 @@ impl Fcmp {
                 .collect()
         };
         if targets.is_empty() {
-            self.status = "替换：没有命中，先按 Enter 找一处".into();
+            self.status = tr("替换：没有命中，先按 Enter 找一处").into();
             cx.notify();
             return;
         }
@@ -9765,10 +9857,14 @@ impl Fcmp {
             }
         }
         if edits.is_empty() {
-            self.status = format!(
+            self.status = trf(format!(
                 "替换：{} 栏这些命中行里没有可换的文字（换一侧或先选中那一栏）",
-                if side == Side::Left { "左" } else { "右" }
-            )
+                if side == Side::Left {
+                    tr("左")
+                } else {
+                    tr("右")
+                }
+            ))
             .into();
             cx.notify();
             return;
@@ -9791,10 +9887,10 @@ impl Fcmp {
             None if !self.find_hits.is_empty() => self.find_goto(0, cx),
             None => cx.notify(),
         }
-        self.status = format!(
+        self.status = trf(format!(
             "已替换 {hits} 处（{count} 行，未保存 {} 行）· Ctrl+S 写回",
             self.overrides.len()
-        )
+        ))
         .into();
         cx.notify();
     }
@@ -9847,7 +9943,7 @@ impl Fcmp {
     /// Ctrl+F2：给当前行挂书签 / 摘掉书签。书签跨重启保留。
     fn toggle_bookmark(&mut self, cx: &mut Context<Self>) {
         let Some((side, no, rel)) = self.pointer_line() else {
-            self.status = "先选中一行再加书签".into();
+            self.status = tr("先选中一行再加书签").into();
             cx.notify();
             return;
         };
@@ -9858,12 +9954,15 @@ impl Fcmp {
         match hit {
             Some(pos) => {
                 self.bookmarks.remove(pos);
-                self.status = format!("已去掉第 {no} 行的书签").into();
+                self.status = trf(format!("已去掉第 {no} 行的书签")).into();
             }
             None => {
                 self.bookmarks
                     .push(bookmarks::Mark::new(side, no, &rel, &file));
-                self.status = format!("已加书签：第 {no} 行（F8 下一个 · Shift+F8 上一个）").into();
+                self.status = trf(format!(
+                    "已加书签：第 {no} 行（F8 下一个 · Shift+F8 上一个）"
+                ))
+                .into();
             }
         }
         bookmarks::save(&self.bookmarks);
@@ -9883,7 +9982,7 @@ impl Fcmp {
             .map(|mark| (mark.side, mark.line))
             .collect();
         if lines.is_empty() {
-            self.status = "这份文件没有书签：选中一行按 Ctrl+F2 加".into();
+            self.status = tr("这份文件没有书签：选中一行按 Ctrl+F2 加").into();
             cx.notify();
             return;
         }
@@ -9901,7 +10000,7 @@ impl Fcmp {
                 .rev()
                 .copied()
                 .find(|(_, no)| *no < cur)
-                .unwrap_or(*lines.last().expect("非空")),
+                .unwrap_or(*lines.last().expect(trs("非空"))),
             (_, None) => lines[0],
         };
         let (target_side, target) = target;
@@ -9913,12 +10012,12 @@ impl Fcmp {
             Side::Left => line.left_no == Some(target),
             Side::Right => line.right_no == Some(target),
         }) else {
-            self.status = format!("书签第 {target} 行现在不在差异里，可能文件改过了").into();
+            self.status = trf(format!("书签第 {target} 行现在不在差异里，可能文件改过了")).into();
             cx.notify();
             return;
         };
         let Some(pos) = self.find_row_pos(file_ix) else {
-            self.status = format!("书签第 {target} 行被折叠或筛掉了，先展开再看").into();
+            self.status = trf(format!("书签第 {target} 行被折叠或筛掉了，先展开再看")).into();
             cx.notify();
             return;
         };
@@ -9932,15 +10031,15 @@ impl Fcmp {
         self.line_focus = pos;
         self.line_scroll
             .scroll_to_item(self.item_ix(pos), ScrollStrategy::Center);
-        self.status = format!(
+        self.status = trf(format!(
             "书签 {which}/{} · {}第 {target} 行",
             lines.len(),
             if target_side == Side::Left {
-                "左"
+                tr("左")
             } else {
-                "右"
+                tr("右")
             }
-        )
+        ))
         .into();
         cx.notify();
     }
@@ -9956,15 +10055,15 @@ impl Fcmp {
             (self.find_hits.len(), self.find_at)
         };
         let count = if self.find_text.is_empty() {
-            "输入要搜的文字".to_string()
+            tr("输入要搜的文字").to_string()
         } else if self.find_stale {
-            "换了文件，按 Enter 重新查找".to_string()
+            tr("换了文件，按 Enter 重新查找").to_string()
         } else if hits_len == 0 {
-            "没有匹配".to_string()
+            tr("没有匹配").to_string()
         } else if grid_view {
-            format!("第 {}/{} 个（按单元格）", at + 1, hits_len)
+            trf(format!("第 {}/{} 个（按单元格）", at + 1, hits_len))
         } else {
-            format!("第 {}/{} 个匹配", at + 1, hits_len)
+            trf(format!("第 {}/{} 个匹配", at + 1, hits_len))
         };
         let nav = |id: &'static str, label: &'static str, dir: i32, cx: &mut Context<Self>| {
             div()
@@ -10004,7 +10103,7 @@ impl Fcmp {
             .px_3()
             .py_1()
             .text_xs()
-            .child(div().text_color(rgb(DIM)).child("查找"))
+            .child(div().text_color(rgb(DIM)).child(tr("查找")))
             .child(
                 field_style(!self.replace_focus)
                     .id("find-field")
@@ -10019,11 +10118,11 @@ impl Fcmp {
             )
             .child(div().text_color(rgb(DIM)).child(SharedString::from(count)))
             // 有命中时提一句可按 F3 接着找（r50），不用手一直敲 Enter。
-            .child(
-                div()
-                    .text_color(rgb(DIM))
-                    .child(if hits_len == 0 { "" } else { "F3 继续" }),
-            )
+            .child(div().text_color(rgb(DIM)).child(if hits_len == 0 {
+                ""
+            } else {
+                trs("F3 继续")
+            }))
             // 上一次跳转顺手展开了什么 / 切回了什么（r51）：写在条上，比挤进
             // 状态行清楚 —— 状态行右边被工具栏按钮压着，再加字就被裁掉了。
             .child(
@@ -10041,11 +10140,11 @@ impl Fcmp {
                     .rounded_md()
                     .text_color(rgb(DIM))
                     .opacity(0.45)
-                    .child("替换（文本视图）")
+                    .child(tr("替换（文本视图）"))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| {
-                            this.status = "替换在文本视图里：Ctrl+G 切过去".into();
+                            this.status = tr("替换在文本视图里：Ctrl+G 切过去").into();
                             cx.notify();
                         }),
                     )
@@ -10059,7 +10158,7 @@ impl Fcmp {
                     .cursor_pointer()
                     .text_color(rgb(if self.replace_open { ACCENT } else { DIM }))
                     .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child("替换")
+                    .child(tr("替换"))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| {
@@ -10087,7 +10186,7 @@ impl Fcmp {
                         cx.listener(|this, _event, _window, cx| {
                             this.find_open = false;
                             this.find_hits.clear();
-                            this.status = "已关闭查找".into();
+                            this.status = tr("已关闭查找").into();
                             cx.notify();
                         }),
                     ),
@@ -10144,14 +10243,14 @@ impl Fcmp {
                         div()
                             .text_color(rgb(DIM))
                             .child(if self.selected_side.is_some() {
-                                "改选中那一栏"
+                                tr("改选中那一栏")
                             } else {
-                                "改左栏"
+                                tr("改左栏")
                             }),
                     )
-                    .child(div().text_color(rgb(DIM)).child("Enter 替一个"))
-                    .child(action("replace-one", "替换", false, cx))
-                    .child(action("replace-all", "全部替换", true, cx)),
+                    .child(div().text_color(rgb(DIM)).child(tr("Enter 替一个")))
+                    .child(action("replace-one", trs("替换"), false, cx))
+                    .child(action("replace-all", trs("全部替换"), true, cx)),
             );
         }
         col.child(row).into_any_element()
@@ -10184,7 +10283,8 @@ impl Fcmp {
             return;
         }
         if matches!(self.line_filter, LineFilter::Same) {
-            self.status = "当前只看「相同」，差异行被隐藏了 —— 切回「全部」或「仅差异」再跳".into();
+            self.status =
+                tr("当前只看「相同」，差异行被隐藏了 —— 切回「全部」或「仅差异」再跳").into();
             cx.notify();
             return;
         }
@@ -10213,10 +10313,10 @@ impl Fcmp {
             SectionRow::Gap { .. } | SectionRow::Fold { .. } | SectionRow::More { .. } => false,
         }) else {
             // 分段视图下段首一定在列表里；走到这里说明被某个筛选挡住了。
-            self.status = format!(
+            self.status = trf(format!(
                 "这处差异被当前筛选（{}）挡住了，改回「全部」再看",
                 self.line_filter.label()
-            )
+            ))
             .into();
             cx.notify();
             return;
@@ -10229,7 +10329,7 @@ impl Fcmp {
             .position(|start| *start == target)
             .unwrap_or(0);
         let no = diff.lines[target].left_no.or(diff.lines[target].right_no);
-        self.status = format!(
+        self.status = trf(format!(
             "第 {}/{} 处差异 · 第 {} 行{}{}",
             at + 1,
             starts.len(),
@@ -10238,14 +10338,14 @@ impl Fcmp {
             "",
             if wrapped {
                 if forward {
-                    "（已回到第一处）"
+                    trs("（已回到第一处）")
                 } else {
-                    "（已回到最后一处）"
+                    trs("（已回到最后一处）")
                 }
             } else {
                 ""
             }
-        )
+        ))
         .into();
         cx.notify();
     }
@@ -10276,13 +10376,21 @@ impl Fcmp {
     /// 跨文件跳差异：打开相邻的差异文件，到位后自动滚到第一处（或最后一处）差异。
     fn jump_next_file(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(index) = self.next_diff_file(forward) else {
-            self.status = "没有其它有差异的文件了".into();
+            self.status = tr("没有其它有差异的文件了").into();
             cx.notify();
             return;
         };
         let rel = self.rows[index].rel.clone();
         self.jump_after_load = Some(forward);
-        self.status = format!("跳到 {} · {rel}", if forward { "下一个" } else { "上一个" }).into();
+        self.status = trf(format!(
+            "跳到 {} · {rel}",
+            if forward {
+                tr("下一个")
+            } else {
+                tr("上一个")
+            }
+        ))
+        .into();
         self.open_diff(index, cx);
     }
 
@@ -10403,11 +10511,11 @@ impl Fcmp {
             .text_color(rgb(DIM))
             .cursor_pointer()
             .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(FG)))
-            .child(SharedString::from(format!(
+            .child(SharedString::from(trf(format!(
                 "⋯ 第 {}–{} 行相同（{len} 行），点击展开",
                 start + 1,
                 start + len
-            )))
+            ))))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _event, _window, cx| this.open_gap(start, cx)),
@@ -10432,11 +10540,11 @@ impl Fcmp {
             .text_color(rgb(DIM))
             .cursor_pointer()
             .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(FG)))
-            .child(SharedString::from(format!(
+            .child(SharedString::from(trf(format!(
                 "▴ 收起下面这 {len} 行相同（第 {}–{} 行）",
                 start + 1,
                 start + len
-            )))
+            ))))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _event, _window, cx| this.close_gap(start, cx)),
@@ -10476,10 +10584,10 @@ impl Fcmp {
                     .px_2()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(FG)))
-                    .child(SharedString::from(format!(
+                    .child(SharedString::from(trf(format!(
                         "▾ 再展开 {} 行（还剩 {left} 行）",
                         FOLD_STEP.min(left)
-                    )))
+                    ))))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _event, _window, cx| {
@@ -10495,7 +10603,7 @@ impl Fcmp {
                     .cursor_pointer()
                     .text_color(rgb(0x6f8fb5))
                     .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(ACCENT)))
-                    .child(SharedString::from("这一段全部展开"))
+                    .child(SharedString::from(tr("这一段全部展开")))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _event, _window, cx| {
@@ -10521,16 +10629,18 @@ impl Fcmp {
                 (right, left)
             };
             let label = if to_right {
-                "复制到右侧"
+                tr("复制到右侧")
             } else {
-                "复制到左侧"
+                tr("复制到左侧")
             };
             // 目标已存在就走统一事务：先备份、进撤销栈、原子写。
             // 目标还不存在时保留 fs::copy（新建出来的文件没有「旧内容」可救）。
             let written = if to.exists() {
                 std::fs::read(&from)
-                    .map_err(|err| format!("读不了 {}：{err}", from.display()))
-                    .and_then(|bytes| apply::commit(&mut self.ops, &to, bytes, label).map(|_| ()))
+                    .map_err(|err| trf(format!("读不了 {}：{err}", from.display())))
+                    .and_then(|bytes| {
+                        apply::commit(&mut self.ops, &to, bytes, label.as_str()).map(|_| ())
+                    })
             } else {
                 std::fs::copy(&from, &to)
                     .map(|_| ())
@@ -10538,7 +10648,7 @@ impl Fcmp {
             };
             return match written {
                 Ok(()) => {
-                    let done = format!("{label}：{}（Ctrl+Z 可撤销）", to.display());
+                    let done = trf(format!("{label}：{}（Ctrl+Z 可撤销）", to.display()));
                     self.overrides.clear();
                     self.pending_note = Some(done.into());
                     self.open_files(
@@ -10548,7 +10658,7 @@ impl Fcmp {
                     );
                 }
                 Err(err) => {
-                    self.status = format!("复制失败：{err}").into();
+                    self.status = trf(format!("复制失败：{err}")).into();
                     cx.notify();
                 }
             };
@@ -10559,14 +10669,14 @@ impl Fcmp {
         let from = self.base(if to_right { Side::Left } else { Side::Right });
         let to = self.base(if to_right { Side::Right } else { Side::Left });
         let (Some(from), Some(to)) = (from, to) else {
-            self.status = "还没有扫描结果".into();
+            self.status = tr("还没有扫描结果").into();
             cx.notify();
             return;
         };
         let label = if to_right {
-            "复制到右侧"
+            tr("复制到右侧")
         } else {
-            "复制到左侧"
+            tr("复制到左侧")
         };
         let to_archive = archive_ops::is_archive(&to);
         if to_archive || archive_ops::is_archive(&from) {
@@ -10590,7 +10700,7 @@ impl Fcmp {
                         }
                         // 归档成员 → 本地：目标已存在时必须走事务（备份 + 撤销 + 原子写）。
                         let written = if path.exists() {
-                            apply::commit(&mut self.ops, &path, bytes, label).map(|_| ())
+                            apply::commit(&mut self.ops, &path, bytes, label.as_str()).map(|_| ())
                         } else {
                             std::fs::write(&path, bytes).map_err(|err| err.to_string())
                         };
@@ -10601,27 +10711,27 @@ impl Fcmp {
                                 self.start_scan(cx);
                             }
                             Err(err) => {
-                                self.status = format!("复制失败：{err}").into();
+                                self.status = trf(format!("复制失败：{err}")).into();
                                 cx.notify();
                             }
                         }
                     }
                 }
                 Err(err) => {
-                    self.status = format!("复制失败：{err}").into();
+                    self.status = trf(format!("复制失败：{err}")).into();
                     cx.notify();
                 }
             }
             return;
         }
-        match self.ops.copy(&from, &to, &rel, label) {
+        match self.ops.copy(&from, &to, &rel, &label) {
             Ok(message) => {
                 self.status = message.into();
                 self.preselect = Some(rel);
                 self.start_scan(cx);
             }
             Err(err) => {
-                self.status = format!("复制失败：{err}").into();
+                self.status = trf(format!("复制失败：{err}")).into();
                 cx.notify();
             }
         }
@@ -10698,7 +10808,7 @@ impl Fcmp {
             this.update(cx, |this, cx| match found {
                 Some(row) => this.seek_hex(row, cx),
                 None => {
-                    this.status = "这一侧后面没有更多差异了".into();
+                    this.status = tr("这一侧后面没有更多差异了").into();
                     cx.notify();
                 }
             })
@@ -10755,7 +10865,7 @@ impl Fcmp {
             kind: PromptKind::NewFolder { parent },
             text: String::new(),
         });
-        self.status = "输入新文件夹名称，回车确定，Esc 取消".into();
+        self.status = tr("输入新文件夹名称，回车确定，Esc 取消").into();
         cx.notify();
     }
 
@@ -10763,7 +10873,7 @@ impl Fcmp {
     /// `side` 明确给定时就只改那一侧，不再「这一侧没有就换另一侧」。
     fn open_rename(&mut self, side: Option<Side>, cx: &mut Context<Self>) {
         let Some(rel) = self.selected.clone() else {
-            self.status = "先选中一行再重命名".into();
+            self.status = tr("先选中一行再重命名").into();
             cx.notify();
             return;
         };
@@ -10771,7 +10881,7 @@ impl Fcmp {
             self.selected_side = Some(side);
         }
         let Some(side) = side.or_else(|| self.write_side(&rel)) else {
-            self.status = "还没有比较目录".into();
+            self.status = tr("还没有比较目录").into();
             cx.notify();
             return;
         };
@@ -10785,7 +10895,7 @@ impl Fcmp {
             kind: PromptKind::Rename { rel, side },
             text: name,
         });
-        self.status = "改名后回车确定，Esc 取消".into();
+        self.status = tr("改名后回车确定，Esc 取消").into();
         cx.notify();
     }
 
@@ -10796,17 +10906,17 @@ impl Fcmp {
         let mut errors = Vec::new();
         let mut jobs = Vec::new();
         let where_ = if side == Side::Left {
-            "左侧"
+            tr("左侧")
         } else {
-            "右侧"
+            tr("右侧")
         };
         for rel in rels {
             let Some(base) = self.base(side) else {
-                errors.push(format!("{where_}还没有目录"));
+                errors.push(trf(format!("{where_}还没有目录")));
                 continue;
             };
             if !self.side_has(&base, rel) {
-                errors.push(format!("{where_}没有 {rel}"));
+                errors.push(trf(format!("{where_}没有 {rel}")));
                 continue;
             }
             if archive_ops::is_archive(&base) {
@@ -10824,13 +10934,13 @@ impl Fcmp {
         if !jobs.is_empty() {
             // 归档成员删掉后没有回收站，但能 Ctrl+Z。
             let keep = rels.first().cloned();
-            self.start_jobs(jobs, format!("删除归档内 {} 项", rels.len()), keep, cx);
+            self.start_jobs(jobs, trf(format!("删除归档内 {} 项", rels.len())), keep, cx);
             return;
         }
         if errors.is_empty() {
-            self.status = format!("已把 {done} 项移入回收站").into();
+            self.status = trf(format!("已把 {done} 项移入回收站")).into();
         } else {
-            self.status = format!("回收站：完成 {done} 项；{}", errors.join("；")).into();
+            self.status = trf(format!("回收站：完成 {done} 项；{}", errors.join("；"))).into();
         }
         self.multi.clear();
         self.multi_anchor = None;
@@ -10850,7 +10960,7 @@ impl Fcmp {
         }
         let text = prompt.text.trim().to_string();
         if text.is_empty() {
-            self.status = "名称不能为空".into();
+            self.status = tr("名称不能为空").into();
             self.prompt = Some(prompt);
             cx.notify();
             return;
@@ -10870,21 +10980,21 @@ impl Fcmp {
                             if !parent.is_empty()
                                 && !archive_ops::tree_is_dir(&base, &parent).unwrap_or(false)
                             {
-                                return Err(format!("{parent} 不是目录"));
+                                return Err(trf(format!("{parent} 不是目录")));
                             }
                             if archive_ops::tree_exists(&base, &new_rel)? {
-                                return Err(format!("{new_rel} 已经存在"));
+                                return Err(trf(format!("{new_rel} 已经存在")));
                             }
                             self.start_jobs(
                                 vec![Job::Mkdir {
                                     target: base.clone(),
                                     rel: new_rel.clone(),
                                 }],
-                                "新建文件夹".to_string(),
+                                tr("新建文件夹").to_string(),
                                 Some(new_rel.clone()),
                                 cx,
                             );
-                            Ok((format!("正在新建 {new_rel} …"), Some(new_rel)))
+                            Ok((trf(format!("正在新建 {new_rel} …")), Some(new_rel)))
                         })
                     }
                     Some(base) => self.ops.create_dir(&base, &parent, &text).map(|message| {
@@ -10895,17 +11005,17 @@ impl Fcmp {
                         };
                         (message, Some(rel))
                     }),
-                    None => Err("还没有比较目录".to_string()),
+                    None => Err(tr("还没有比较目录").to_string()),
                 }
             }
             PromptKind::Rename { rel, side } => self
                 .base(side)
-                .ok_or_else(|| "还没有比较目录".to_string())
+                .ok_or_else(|| tr("还没有比较目录").to_string())
                 .and_then(|base| {
                     if archive_ops::is_archive(&base) {
                         let new_rel = archive_ops::renamed_rel(&rel, &text)?;
                         if archive_ops::tree_exists(&base, &new_rel)? {
-                            return Err(format!("{new_rel} 已经存在"));
+                            return Err(trf(format!("{new_rel} 已经存在")));
                         }
                         self.start_jobs(
                             vec![Job::Rename {
@@ -10913,11 +11023,14 @@ impl Fcmp {
                                 from: rel.clone(),
                                 to: new_rel.clone(),
                             }],
-                            "重命名".to_string(),
+                            tr("重命名").to_string(),
                             Some(new_rel.clone()),
                             cx,
                         );
-                        return Ok((format!("正在重命名 {rel} → {new_rel} …"), Some(new_rel)));
+                        return Ok((
+                            trf(format!("正在重命名 {rel} → {new_rel} …")),
+                            Some(new_rel),
+                        ));
                     }
                     self.ops.rename(&base, &rel, &text).map(|message| {
                         let parent = parent_of_dir(&rel);
@@ -10938,7 +11051,7 @@ impl Fcmp {
                 }
             }
             Err(err) => {
-                self.status = format!("操作失败：{err}").into();
+                self.status = trf(format!("操作失败：{err}")).into();
                 cx.notify();
             }
         }
@@ -10951,102 +11064,123 @@ impl Fcmp {
     fn help_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
         let groups: [(&str, &[(&str, &str)]); 5] = [
             (
-                "找差异",
+                trs("找差异"),
                 &[
-                    ("下一处 / 上一处差异", "F7 / Shift+F7（或 Ctrl+N / Ctrl+P）"),
-                    ("下一个 / 上一个书签", "F8 / Shift+F8"),
-                    ("给当前行挂 / 摘书签", "Ctrl+F2"),
-                    ("下一个 / 上一个查找命中", "F3 / Shift+F3"),
                     (
-                        "差异列表（点一行跳过去）",
-                        "Ctrl+Shift+L（或点状态栏的「已处理 x/N」）",
+                        trs("下一处 / 上一处差异"),
+                        trs("F7 / Shift+F7（或 Ctrl+N / Ctrl+P）"),
+                    ),
+                    (trs("下一个 / 上一个书签"), "F8 / Shift+F8"),
+                    (trs("给当前行挂 / 摘书签"), "Ctrl+F2"),
+                    (trs("下一个 / 上一个查找命中"), "F3 / Shift+F3"),
+                    (
+                        trs("差异列表（点一行跳过去）"),
+                        trs("Ctrl+Shift+L（或点状态栏的「已处理 x/N」）"),
                     ),
                     (
-                        "下一对 / 上一对差异文件",
-                        "Alt+↓ / Alt+↑（在目录里找下一个有差异的文件）",
+                        trs("下一对 / 上一对差异文件"),
+                        trs("Alt+↓ / Alt+↑（在目录里找下一个有差异的文件）"),
                     ),
                     (
-                        "文本：选多行进选区 / 全选 / 取消",
-                        "Shift+↑↓（或 Shift+点）/ Ctrl+A / Esc",
+                        trs("文本：选多行进选区 / 全选 / 取消"),
+                        trs("Shift+↑↓（或 Shift+点）/ Ctrl+A / Esc"),
                     ),
                 ],
             ),
             (
-                "写回与编辑",
+                trs("写回与编辑"),
                 &[
-                    ("当前这处写到右侧 / 左侧", "Ctrl+R / Ctrl+L"),
+                    (trs("当前这处写到右侧 / 左侧"), "Ctrl+R / Ctrl+L"),
                     (
-                        "只写选区盖住的那几段",
-                        "先 Shift+↑↓ 选好，再 Ctrl+R / Ctrl+L（一次落盘、一步撤销）",
+                        trs("只写选区盖住的那几段"),
+                        trs("先 Shift+↑↓ 选好，再 Ctrl+R / Ctrl+L（一次落盘、一步撤销）"),
                     ),
                     (
-                        "使两侧相同（先确认再写）",
-                        "Ctrl+Shift+R/L（或 Ctrl+Alt+R/L）；表格里 CSV 按行、xlsx 按格",
+                        trs("使两侧相同（先确认再写）"),
+                        trs("Ctrl+Shift+R/L（或 Ctrl+Alt+R/L）；表格里 CSV 按行、xlsx 按格"),
                     ),
-                    ("手动对齐一对行", "Ctrl+M"),
-                    ("编辑这一行 / 保存", "Enter（或右键「编辑」）/ Ctrl+S"),
+                    (trs("手动对齐一对行"), "Ctrl+M"),
                     (
-                        "行编辑：下方插一行 / 删掉这一行",
+                        trs("编辑这一行 / 保存"),
+                        trs("Enter（或右键「编辑」）/ Ctrl+S"),
+                    ),
+                    (
+                        trs("行编辑：下方插一行 / 删掉这一行"),
                         "Ctrl+Enter / Ctrl+Shift+K",
                     ),
-                    ("撤销 / 重做", "Ctrl+Z / Ctrl+Shift+Z（或 Ctrl+Y）"),
+                    (
+                        trs("撤销 / 重做"),
+                        trs("Ctrl+Z / Ctrl+Shift+Z（或 Ctrl+Y）"),
+                    ),
                 ],
             ),
             (
-                "查找与视图",
+                trs("查找与视图"),
                 &[
-                    ("查找 / 替换", "Ctrl+F / Ctrl+H（Esc 收起）"),
-                    ("文本：移行 / 翻页 / 到头", "↑↓ / PgUp PgDn / Home End"),
+                    (trs("查找 / 替换"), trs("Ctrl+F / Ctrl+H（Esc 收起）")),
+                    (trs("文本：移行 / 翻页 / 到头"), "↑↓ / PgUp PgDn / Home End"),
                     (
-                        "换焦点侧（决定 F2 编辑哪一栏）",
-                        "Alt+← / Alt+→；F2 编辑焦点侧这一行",
+                        trs("换焦点侧（决定 F2 编辑哪一栏）"),
+                        trs("Alt+← / Alt+→；F2 编辑焦点侧这一行"),
                     ),
-                    ("表格：网格 / 文本视图互换", "Ctrl+G"),
-                    ("结构视图（JSON / HTML / Word）：只看差异", "Ctrl+D"),
-                    ("结构视图：按层折叠（1 → 2 → 3 → 全部）", "Ctrl+E"),
-                    ("网格：整块横向滚动", "Ctrl+← / Ctrl+→"),
-                    ("网格：改这一格（CSV / TSV）", "双击 / F2"),
+                    (trs("表格：网格 / 文本视图互换"), "Ctrl+G"),
+                    (trs("结构视图（JSON / HTML / Word）：只看差异"), "Ctrl+D"),
+                    (trs("结构视图：按层折叠（1 → 2 → 3 → 全部）"), "Ctrl+E"),
+                    (trs("网格：整块横向滚动"), "Ctrl+← / Ctrl+→"),
+                    (trs("网格：改这一格（CSV / TSV）"), trs("双击 / F2")),
                     (
-                        "工作簿：上一张 / 下一张工作表",
-                        "Ctrl+PgUp / Ctrl+PgDn（或点顶上标签）",
+                        trs("工作簿：上一张 / 下一张工作表"),
+                        trs("Ctrl+PgUp / Ctrl+PgDn（或点顶上标签）"),
                     ),
-                    ("重新扫描这一对", "F5（切标签不会重扫，沿用上次结果）"),
-                    ("左右对调", "Ctrl+U"),
-                    ("关掉弹层 / 取消确认", "Esc"),
-                    ("键位速查", "F1"),
+                    (
+                        trs("重新扫描这一对"),
+                        trs("F5（切标签不会重扫，沿用上次结果）"),
+                    ),
+                    (trs("左右对调"), "Ctrl+U"),
+                    (trs("关掉弹层 / 取消确认"), "Esc"),
+                    (trs("键位速查"), "F1"),
                 ],
             ),
             (
-                "目录与标签",
+                trs("目录与标签"),
                 &[
-                    ("选上一行 / 下一行", "↑ / ↓（Shift 连选，Ctrl+A 全选）"),
-                    ("和选中的那一行开新比较", "空格（Compare to）"),
-                    ("打开 / 展开这一行", "Enter"),
-                    ("重命名 / 新建文件夹", "F2 / Ctrl+Shift+N"),
-                    ("路径框：改完比较 / 放弃", "Enter / Esc（Tab 换到另一侧）"),
-                    ("拖文件或文件夹进来", "落左半栏进左侧、落右半栏进右侧"),
+                    (
+                        trs("选上一行 / 下一行"),
+                        trs("↑ / ↓（Shift 连选，Ctrl+A 全选）"),
+                    ),
+                    (trs("和选中的那一行开新比较"), trs("空格（Compare to）")),
+                    (trs("打开 / 展开这一行"), "Enter"),
+                    (trs("重命名 / 新建文件夹"), "F2 / Ctrl+Shift+N"),
+                    (
+                        trs("路径框：改完比较 / 放弃"),
+                        trs("Enter / Esc（Tab 换到另一侧）"),
+                    ),
+                    (
+                        trs("拖文件或文件夹进来"),
+                        trs("落左半栏进左侧、落右半栏进右侧"),
+                    ),
                 ],
             ),
             (
-                "鼠标",
+                trs("鼠标"),
                 &[
-                    ("这一段写到右 / 左", "差异段首行行首的 → / ←"),
+                    (trs("这一段写到右 / 左"), trs("差异段首行行首的 → / ←")),
                     (
-                        "把多出来的那一行删掉",
-                        "只有一侧有内容时，空着那侧行首的 → / ←（等于删对面这行）",
+                        trs("把多出来的那一行删掉"),
+                        trs("只有一侧有内容时，空着那侧行首的 → / ←（等于删对面这行）"),
                     ),
-                    ("打开文件比较 / 展开目录", "双击目录里的行"),
+                    (trs("打开文件比较 / 展开目录"), trs("双击目录里的行")),
                     (
-                        "排除 / 复制路径 / 在本侧改名…",
-                        "行上右键（只作用于点的那一侧）",
-                    ),
-                    (
-                        "表格网格：选格 / 框选",
-                        "单击 / Shift+单击，Ctrl+C 复制成 TSV",
+                        trs("排除 / 复制路径 / 在本侧改名…"),
+                        trs("行上右键（只作用于点的那一侧）"),
                     ),
                     (
-                        "表格网格：调列宽 / 横滚",
-                        "拖表头列边界 / 底边滚动条、Shift+滚轮",
+                        trs("表格网格：选格 / 框选"),
+                        trs("单击 / Shift+单击，Ctrl+C 复制成 TSV"),
+                    ),
+                    (
+                        trs("表格网格：调列宽 / 横滚"),
+                        trs("拖表头列边界 / 底边滚动条、Shift+滚轮"),
                     ),
                 ],
             ),
@@ -11069,12 +11203,12 @@ impl Fcmp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().text_color(rgb(FG)).child("键位速查"))
+                    .child(div().text_sm().text_color(rgb(FG)).child(tr("键位速查")))
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("Esc 或再按一次 F1 关闭"),
+                            .child(tr("Esc 或再按一次 F1 关闭")),
                     ),
             );
         for (title, rows) in groups.iter() {
@@ -11142,27 +11276,27 @@ impl Fcmp {
         let title = match &prompt.kind {
             PromptKind::NewFolder { parent } => {
                 if parent.is_empty() {
-                    SharedString::from("新建文件夹（在根目录）")
+                    SharedString::from(tr("新建文件夹（在根目录）"))
                 } else {
-                    SharedString::from(format!("新建文件夹（在 {parent} 下）"))
+                    SharedString::from(trf(format!("新建文件夹（在 {parent} 下）")))
                 }
             }
-            PromptKind::Rename { rel, .. } => SharedString::from(format!("重命名 {rel}")),
+            PromptKind::Rename { rel, .. } => SharedString::from(trf(format!("重命名 {rel}"))),
             PromptKind::CellEdit { pos, col, side } => {
                 let name = match side {
-                    Side::Left => "左",
-                    Side::Right => "右",
+                    Side::Left => tr("左"),
+                    Side::Right => tr("右"),
                 };
-                SharedString::from(format!(
+                SharedString::from(trf(format!(
                     "改 {name}侧 {}{}",
                     table_col_letter(*col),
                     self.grid_row_no(*pos)
-                ))
+                )))
             }
         };
         let hint: &str = match &prompt.kind {
-            PromptKind::CellEdit { .. } => "回车写入并重新比较 · Esc 取消 · 空内容＝清空格子",
-            _ => "回车确定 · Esc 取消 · 名称不能带 \\ / : * ? \" < > |",
+            PromptKind::CellEdit { .. } => trs("回车写入并重新比较 · Esc 取消 · 空内容＝清空格子"),
+            _ => trs("回车确定 · Esc 取消 · 名称不能带 \\ / : * ? \" < > |"),
         };
         let text = SharedString::from(prompt.text.clone());
 
@@ -11218,12 +11352,12 @@ impl Fcmp {
                                     .text_color(rgb(DIM))
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                                    .child("取消")
+                                    .child(tr("取消"))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _event, _window, cx| {
                                             this.prompt = None;
-                                            this.status = "已取消".into();
+                                            this.status = tr("已取消").into();
                                             cx.notify();
                                         }),
                                     ),
@@ -11239,7 +11373,7 @@ impl Fcmp {
                                     .text_color(rgb(0x101216))
                                     .cursor_pointer()
                                     .hover(|style| style.opacity(0.9))
-                                    .child("确定")
+                                    .child(tr("确定"))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _event, _window, cx| {
@@ -11280,9 +11414,9 @@ impl Fcmp {
         };
         let keep = rels.first().cloned();
         let name = match action {
-            Action::CopyToRight | Action::CopyToLeft => "复制",
-            Action::MoveToRight | Action::MoveToLeft => "移动",
-            _ => "删除",
+            Action::CopyToRight | Action::CopyToLeft => tr("复制"),
+            Action::MoveToRight | Action::MoveToLeft => tr("移动"),
+            _ => tr("删除"),
         };
         let mut jobs: Vec<Job> = Vec::new();
         let mut disk: Option<DiskPlan> = None;
@@ -11309,9 +11443,9 @@ impl Fcmp {
                 // 批量删除也只动选中那一侧（r36）。
                 let side = self.selected_side.unwrap_or(Side::Left);
                 let where_ = if side == Side::Left {
-                    "左侧"
+                    tr("左侧")
                 } else {
-                    "右侧"
+                    tr("右侧")
                 };
                 let base = if side == Side::Left {
                     left_base.clone()
@@ -11324,7 +11458,7 @@ impl Fcmp {
                     if self.side_has(&base, rel) {
                         hits.push(rel.clone());
                     } else {
-                        errors.push(format!("{where_}没有 {rel}"));
+                        errors.push(trf(format!("{where_}没有 {rel}")));
                     }
                 }
                 if !hits.is_empty() {
@@ -11341,7 +11475,7 @@ impl Fcmp {
                             base,
                             None,
                             hits,
-                            "删除",
+                            trs("删除"),
                             preselect,
                             Vec::new(),
                         ));
@@ -11357,18 +11491,18 @@ impl Fcmp {
             return;
         }
         if !jobs.is_empty() {
-            self.start_jobs(jobs, format!("批量{name} {} 项", rels.len()), keep, cx);
+            self.start_jobs(jobs, trf(format!("批量{name} {} 项", rels.len())), keep, cx);
             return;
         }
         self.preselect = keep;
         self.status = if errors.is_empty() {
-            format!("批量{name}完成 {done} 项（Ctrl+Z 逐条撤销）").into()
+            trf(format!("批量{name}完成 {done} 项（Ctrl+Z 逐条撤销）")).into()
         } else {
-            format!(
+            trf(format!(
                 "批量{name}完成 {done} 项，失败 {} 项：{}",
                 errors.len(),
                 errors.join("；")
-            )
+            ))
             .into()
         };
         self.start_scan(cx);
@@ -11384,10 +11518,10 @@ impl Fcmp {
         cx: &mut Context<Self>,
     ) {
         let keep = rels.first().cloned().or_else(|| self.selected.clone());
-        let name = if move_it { "移动" } else { "复制" };
+        let name = if move_it { tr("移动") } else { tr("复制") };
         let (mut jobs, disk, errors) = self.transfer_plan(from, to, &rels, move_it);
         if !errors.is_empty() {
-            self.status = format!("{name}失败：{}", errors.join("；")).into();
+            self.status = trf(format!("{name}失败：{}", errors.join("；"))).into();
             cx.notify();
             return;
         }
@@ -11399,13 +11533,13 @@ impl Fcmp {
         }
         if jobs.is_empty() {
             self.preselect = keep;
-            self.status = format!("{name}完成 {} 项（Ctrl+Z 逐条撤销）", rels.len()).into();
+            self.status = trf(format!("{name}完成 {} 项（Ctrl+Z 逐条撤销）", rels.len())).into();
             self.start_scan(cx);
             return;
         }
         self.multi.clear();
         self.multi_anchor = None;
-        let label = format!("{name}到归档");
+        let label = trf(format!("{name}到归档"));
         self.start_jobs(std::mem::take(&mut jobs), label, keep, cx);
     }
 
@@ -11425,7 +11559,7 @@ impl Fcmp {
             }
         }
         let Some(row) = self.selected_row() else {
-            self.status = "先选中一行".into();
+            self.status = tr("先选中一行").into();
             cx.notify();
             return;
         };
@@ -11462,12 +11596,12 @@ impl Fcmp {
                     right_base.clone()
                 };
                 let where_ = if side == Side::Left {
-                    "左侧"
+                    tr("左侧")
                 } else {
-                    "右侧"
+                    tr("右侧")
                 };
                 if base.as_os_str().is_empty() || !self.side_has(&base, &rel) {
-                    Err(format!("{where_}没有 {rel}"))
+                    Err(trf(format!("{where_}没有 {rel}")))
                 } else if archive_ops::is_archive(&base) {
                     self.multi.clear();
                     self.multi_anchor = None;
@@ -11476,7 +11610,7 @@ impl Fcmp {
                             target: base,
                             rels: vec![rel.clone()],
                         }],
-                        "删除".to_string(),
+                        tr("删除").to_string(),
                         Some(rel.clone()),
                         cx,
                     );
@@ -11491,7 +11625,7 @@ impl Fcmp {
                             base,
                             None,
                             vec![rel.clone()],
-                            "删除",
+                            trs("删除"),
                             Some(rel.clone()),
                             Vec::new(),
                         ),
@@ -11528,10 +11662,10 @@ impl Fcmp {
                         }
                         match result {
                             Ok(preview) => {
-                                this.status = format!("预览 {rel}").into();
+                                this.status = trf(format!("预览 {rel}")).into();
                                 this.preview = Some(Box::new(preview));
                             }
-                            Err(err) => this.status = format!("预览失败：{err}").into(),
+                            Err(err) => this.status = trf(format!("预览失败：{err}")).into(),
                         }
                         cx.notify();
                     })
@@ -11551,7 +11685,7 @@ impl Fcmp {
                 self.start_scan(cx);
             }
             Err(err) => {
-                self.status = format!("操作失败：{err}").into();
+                self.status = trf(format!("操作失败：{err}")).into();
                 cx.notify();
             }
         }
@@ -11619,11 +11753,11 @@ impl Fcmp {
     /// 并且严格按「点的是哪一侧」拼：左边点出来的是左边那棵树的路径。
     fn copy_paths(&mut self, rels: &[String], side: Side, cx: &mut Context<Self>) {
         let label = match side {
-            Side::Left => "左侧",
-            Side::Right => "右侧",
+            Side::Left => tr("左侧"),
+            Side::Right => tr("右侧"),
         };
         let Some(base) = self.base(side) else {
-            self.status = format!("{label}还没有根目录").into();
+            self.status = trf(format!("{label}还没有根目录")).into();
             return cx.notify();
         };
         // 归档里的成员拼不出磁盘路径，用「归档::成员」这种一眼能认出来的写法。
@@ -11641,56 +11775,62 @@ impl Fcmp {
             }
         }
         if lines.is_empty() {
-            self.status = format!("{label}这些行在磁盘上已经不存在，没有可复制的路径").into();
+            self.status = trf(format!("{label}这些行在磁盘上已经不存在，没有可复制的路径")).into();
             return cx.notify();
         }
         let text = lines.join("\r\n");
         let count = lines.len();
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.status = if count > 1 {
-            format!("已复制{label} {count} 条路径").into()
+            trf(format!("已复制{label} {count} 条路径")).into()
         } else if missing > 0 {
-            format!("已复制路径 {}（{} 行在{label}已不存在）", lines[0], missing).into()
+            trf(format!(
+                "已复制路径 {}（{} 行在{label}已不存在）",
+                lines[0], missing
+            ))
+            .into()
         } else {
-            format!("已复制路径 {}", lines[0]).into()
+            trf(format!("已复制路径 {}", lines[0])).into()
         };
         cx.notify();
     }
 
     /// 排除：把这一行（或多选整批）写成过滤框里的一条规则，目录 / 文件立刻从
     /// 比较结果里消失；规则原文就在过滤框里，点开删掉就恢复。
-    /// 「排除匹配」模式写 `/rel`，「只看匹配」模式写 `!/rel`（这一档里 `!` 才是剔除），
-    /// 两种用法下「排除」这个动作都是同一个意思。
+    /// 规则一律写 `/rel`（UX-21：过滤框只有「命中即排除」一种读法，不再用 `!` 取反），
+    /// 且**一行一条**：往末尾追加时另起一行，不拼在上一行后面。
     fn exclude_rows(&mut self, rels: &[String], cx: &mut Context<Self>) {
-        let prefix = if self.filter_include { "!/" } else { "/" };
         let mut added = 0usize;
         for rel in rels {
             // 锚定根目录的整条路径；空格在过滤语法里是分隔符，用 `?`（任意单字符）顶掉，语义不变。
-            let token = format!("{prefix}{}", rel.replace('\\', "/").replace(' ', "?"));
+            let token = format!("/{}", rel.replace('\\', "/").replace(' ', "?"));
             let exists = self
                 .filter_text
-                .split([' ', ',', ';', '\t', '\n'])
-                .any(|one| one.trim() == token);
+                .split(['\n', '\r'])
+                .map(|one| one.trim().trim_start_matches('!'))
+                .any(|one| one == token);
             if exists {
                 continue;
             }
-            if !self.filter_text.is_empty() && !self.filter_text.ends_with(' ') {
-                self.filter_text.push(' ');
+            // 一行一条：末尾是半截内容时先换行，再写这一条。
+            if !self.filter_text.is_empty() && !self.filter_text.ends_with('\n') {
+                self.filter_text.push('\n');
             }
             self.filter_text.push_str(&token);
             added += 1;
         }
         if added == 0 {
-            self.status = "这些项已经被排除了".into();
+            self.status = tr("这些项已经被排除了").into();
             return cx.notify();
         }
         // 排除是从比较结果里拿掉，不需要重新扫盘。
         self.rebuild_rows();
         // 这条规则也要跟着会话存下来，重启后还是排除状态。
         self.persist();
-        self.status =
-            format!("已排除 {added} 项（过滤框里多了 {added} 条规则，点开过滤框删掉即恢复）")
-                .into();
+        self.status = trf(format!(
+            "已排除 {added} 项（过滤框里多了 {added} 条规则，点开过滤框删掉即恢复）"
+        ))
+        .into();
         cx.notify();
     }
 
@@ -11699,23 +11839,23 @@ impl Fcmp {
     /// 就不再算差异，统计也跟着变。
     fn verify_content_row(&mut self, rel: &str, cx: &mut Context<Self>) {
         if self.in_archive() {
-            self.status = "归档里的成员没法单独重读，这一对复核不了".into();
+            self.status = tr("归档里的成员没法单独重读，这一对复核不了").into();
             return cx.notify();
         }
         let (Some(left_root), Some(right_root)) = (self.base(Side::Left), self.base(Side::Right))
         else {
-            self.status = "当前没有目录会话".into();
+            self.status = tr("当前没有目录会话").into();
             return cx.notify();
         };
         let left = left_root.join(rel);
         let right = right_root.join(rel);
         if !left.is_file() || !right.is_file() {
-            self.status = format!("{rel} 两侧不都是文件，没法按内容复核").into();
+            self.status = trf(format!("{rel} 两侧不都是文件，没法按内容复核")).into();
             return cx.notify();
         }
         let rel = rel.to_string();
         let token = self.token;
-        self.status = format!("正在按内容复核 {rel} …").into();
+        self.status = trf(format!("正在按内容复核 {rel} …")).into();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let verdict = cx
@@ -11737,12 +11877,12 @@ impl Fcmp {
                         }
                         this.rebuild_rows();
                         this.status = if same {
-                            format!("{rel}：内容相同（复核完，这一行不再算差异）").into()
+                            trf(format!("{rel}：内容相同（复核完，这一行不再算差异）")).into()
                         } else {
-                            format!("{rel}：内容确实不同（{bytes} 字节不一样）").into()
+                            trf(format!("{rel}：内容确实不同（{bytes} 字节不一样）")).into()
                         };
                     }
-                    Err(err) => this.status = format!("复核失败：{err}").into(),
+                    Err(err) => this.status = trf(format!("复核失败：{err}")).into(),
                 }
                 cx.notify();
             });
@@ -11839,17 +11979,18 @@ impl Fcmp {
             MenuAction::Reveal => match self.abs_path(&rel) {
                 Some(path) => {
                     cx.reveal_path(&path);
-                    self.status = format!("已在资源管理器中定位 {rel}").into();
+                    self.status = trf(format!("已在资源管理器中定位 {rel}")).into();
                 }
-                None => self.status = "找不到这一行的路径".into(),
+                None => self.status = tr("找不到这一行的路径").into(),
             },
             MenuAction::PickLeft => match self.abs_path(&rel) {
                 Some(path) => {
                     let text = path.to_string_lossy().to_string();
-                    self.status = format!("已选为左侧：{text}；再右键另一行「与此比较」").into();
+                    self.status =
+                        trf(format!("已选为左侧：{text}；再右键另一行「与此比较」")).into();
                     self.pending_left = Some(text);
                 }
-                None => self.status = "找不到这一行的路径".into(),
+                None => self.status = tr("找不到这一行的路径").into(),
             },
             MenuAction::CompareWith => match (self.pending_left.clone(), self.abs_path(&rel)) {
                 (Some(left), Some(right)) => {
@@ -11876,7 +12017,7 @@ impl Fcmp {
                     self.start_scan(cx);
                     return;
                 }
-                _ => self.status = "先对另一行选「选为左侧比较」".into(),
+                _ => self.status = tr("先对另一行选「选为左侧比较」").into(),
             },
         }
         cx.notify();
@@ -11888,7 +12029,7 @@ impl Fcmp {
             return;
         };
         let Some(path) = self.abs_path(&row.rel) else {
-            self.status = "找不到这一行的路径".into();
+            self.status = tr("找不到这一行的路径").into();
             cx.notify();
             return;
         };
@@ -11896,7 +12037,7 @@ impl Fcmp {
         match self.pending_left.clone() {
             Some(left) if left == text => {
                 self.pending_left = None;
-                self.status = "已取消左侧选择".into();
+                self.status = tr("已取消左侧选择").into();
             }
             Some(left) => {
                 self.sync_tab();
@@ -11922,8 +12063,10 @@ impl Fcmp {
                 return;
             }
             None => {
-                self.status =
-                    format!("已选为左侧：{text} · 再按空格选右侧，或右键「与此比较」").into();
+                self.status = trf(format!(
+                    "已选为左侧：{text} · 再按空格选右侧，或右键「与此比较」"
+                ))
+                .into();
                 self.pending_left = Some(text);
             }
         }
@@ -11957,7 +12100,7 @@ impl Fcmp {
         let left = self.left_path.trim().to_string();
         let right = self.right_path.trim().to_string();
         if left.is_empty() || right.is_empty() {
-            self.status = "两侧路径都填好才能保存会话".into();
+            self.status = tr("两侧路径都填好才能保存会话").into();
             cx.notify();
             return;
         }
@@ -11983,7 +12126,7 @@ impl Fcmp {
         self.persist();
         self.naming = false;
         self.name_text.clear();
-        self.status = format!("已保存会话「{title}」").into();
+        self.status = trf(format!("已保存会话「{title}」")).into();
         cx.notify();
     }
 
@@ -12087,7 +12230,7 @@ impl Fcmp {
         let left = form.left.trim().to_string();
         let right = form.right.trim().to_string();
         if left.is_empty() || right.is_empty() {
-            self.status = "两侧路径都要填：左边和右边".into();
+            self.status = tr("两侧路径都要填：左边和右边").into();
             self.session_form = Some(form);
             cx.notify();
             return;
@@ -12117,7 +12260,7 @@ impl Fcmp {
         let title = item.title();
         self.session_form = None;
         self.persist();
-        let mut note = format!("会话「{title}」已更新");
+        let mut note = trf(format!("会话「{title}」已更新"));
         if was_open {
             let moved = left != open_left || right != open_right;
             self.left_path = left;
@@ -12129,10 +12272,10 @@ impl Fcmp {
                 self.sync_tab();
                 self.reset_compare();
                 self.start_scan(cx);
-                note.push_str("，已按新路径重开比较");
+                note.push_str(trs("，已按新路径重开比较"));
             } else {
                 self.rebuild_rows();
-                note.push_str("，已按新规则重扫");
+                note.push_str(trs("，已按新规则重扫"));
             }
         }
         self.status = note.into();
@@ -12194,7 +12337,7 @@ impl Fcmp {
             .unwrap_or_default();
         self.saved.remove_session(id);
         self.persist();
-        self.status = format!("已删除会话「{name}」").into();
+        self.status = trf(format!("已删除会话「{name}」")).into();
         cx.notify();
     }
 
@@ -12214,7 +12357,7 @@ impl Fcmp {
         if self.rows[next].is_dir {
             self.file = None;
             self.view = View::Dir;
-            self.status = format!("{} · 回车展开或收起", self.rows[next].rel).into();
+            self.status = trf(format!("{} · 回车展开或收起", self.rows[next].rel)).into();
             cx.notify();
             return;
         }
@@ -12223,7 +12366,7 @@ impl Fcmp {
             self.view = View::Dir;
             self.file = None;
         }
-        self.status = format!("{} · 回车在新标签里打开对比", self.rows[next].rel).into();
+        self.status = trf(format!("{} · 回车在新标签里打开对比", self.rows[next].rel)).into();
         cx.notify();
     }
 
@@ -12260,9 +12403,9 @@ impl Fcmp {
                 let left = span.iter().find_map(|line| line.left_no);
                 let right = span.iter().find_map(|line| line.right_no);
                 let kind = match (left.is_some(), right.is_some()) {
-                    (true, true) => "改",
-                    (false, true) => "右增",
-                    (true, false) => "左删",
+                    (true, true) => trs("改"),
+                    (false, true) => trs("右增"),
+                    (true, false) => trs("左删"),
                     (false, false) => "—",
                 };
                 let summary = span
@@ -12276,7 +12419,7 @@ impl Fcmp {
                         }
                         out
                     })
-                    .unwrap_or_else(|| "（空行）".to_string());
+                    .unwrap_or_else(|| tr("（空行）").to_string());
                 DiffEntry {
                     start,
                     kind,
@@ -12299,7 +12442,7 @@ impl Fcmp {
         if let Some(ix) = found {
             self.line_focus = ix;
         } else {
-            self.status = "这一处被当前筛选挡住了：切回「全部」再来".into();
+            self.status = tr("这一处被当前筛选挡住了：切回「全部」再来").into();
         }
         self.diff_list_open = false;
         cx.notify();
@@ -12320,9 +12463,9 @@ impl Fcmp {
         for (index, entry) in entries.into_iter().enumerate() {
             let start = entry.start;
             let pos = match (entry.left, entry.right) {
-                (Some(left), Some(right)) => format!("左 {left} / 右 {right}"),
-                (Some(left), None) => format!("左 {left}"),
-                (None, Some(right)) => format!("右 {right}"),
+                (Some(left), Some(right)) => trf(format!("左 {left} / 右 {right}")),
+                (Some(left), None) => trf(format!("左 {left}")),
+                (None, Some(right)) => trf(format!("右 {right}")),
                 (None, None) => "—".to_string(),
             };
             let row = div()
@@ -12401,14 +12544,14 @@ impl Fcmp {
                         div()
                             .text_sm()
                             .text_color(rgb(FG))
-                            .child(SharedString::from(format!("差异列表 {total} 处"))),
+                            .child(SharedString::from(trf(format!("差异列表 {total} 处")))),
                     )
                     .child(
                         div()
                             .flex_1()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("点一行跳过去 · Esc 关闭"),
+                            .child(tr("点一行跳过去 · Esc 关闭")),
                     )
                     .child(
                         div()
@@ -12432,7 +12575,7 @@ impl Fcmp {
         let hunks = self.all_hunks();
         if hunks.is_empty() {
             self.sync_pending = None;
-            self.status = "两侧已经一样，没有要同步的段".into();
+            self.status = tr("两侧已经一样，没有要同步的段").into();
             cx.notify();
             return;
         }
@@ -12463,20 +12606,21 @@ impl Fcmp {
                         .sum()
                 };
                 let target_label = if target == Side::Left {
-                    "左侧"
+                    tr("左侧")
                 } else {
-                    "右侧"
+                    tr("右侧")
                 };
                 let source_label = if from == Side::Left {
-                    "左侧"
+                    tr("左侧")
                 } else {
-                    "右侧"
+                    tr("右侧")
                 };
                 let unsaved = self.overrides.len();
                 let mut heads_up = String::new();
                 if unsaved > 0 {
-                    heads_up =
-                        format!("；未保存的 {unsaved} 处行内改动会先丢掉（同步以磁盘内容为准）");
+                    heads_up = trf(format!(
+                        "；未保存的 {unsaved} 处行内改动会先丢掉（同步以磁盘内容为准）"
+                    ));
                 }
                 self.sync_pending = Some(SyncPending {
                     from,
@@ -12484,11 +12628,11 @@ impl Fcmp {
                     files: 1,
                     bytes,
                 });
-                self.status = format!(
+                self.status = trf(format!(
                     "再点一次确认：把{target_label}改成与{source_label}一致（{} 处差异 · 1 个文件 · 约 {}{heads_up}；可用 Ctrl+Z 整体撤销）",
                     hunks.len(),
                     apply::human_bytes(bytes)
-                )
+                ))
                 .into();
                 cx.notify();
             }
@@ -12518,12 +12662,12 @@ impl Fcmp {
             }
         };
         let Some((base, rel)) = resolved else {
-            self.status = "找不到要写回的文件".into();
+            self.status = tr("找不到要写回的文件").into();
             cx.notify();
             return;
         };
         if !self.pair && archive_ops::is_archive(&base) {
-            self.status = "归档里的成员暂不支持一次同步：打开成员后逐段写回".into();
+            self.status = tr("归档里的成员暂不支持一次同步：打开成员后逐段写回").into();
             cx.notify();
             return;
         }
@@ -12538,13 +12682,13 @@ impl Fcmp {
                 .map(|(start, end)| span_for(diff, start, end, target))
                 .collect()
         };
-        let label = format!(
+        let label = trf(format!(
             "使两侧相同：{} → {}（{} 段）",
             side_label(from),
             side_label(target),
             spans.len()
-        );
-        self.splice_into(target, &path, &spans, "处差异", label, cx);
+        ));
+        self.splice_into(target, &path, &spans, trs("处差异"), label, cx);
     }
 
     /// 选区里那几段一次写到对面（UX-07）：和「使两侧相同」共用同一条写盘路径，
@@ -12552,7 +12696,7 @@ impl Fcmp {
     fn apply_selection(&mut self, target: Side, cx: &mut Context<Self>) {
         let hunks = self.selected_hunks();
         if hunks.is_empty() {
-            self.status = "选中的这几行里没有差异 —— 用 Shift+↑↓ 多选几行再按".into();
+            self.status = tr("选中的这几行里没有差异 —— 用 Shift+↑↓ 多选几行再按").into();
             cx.notify();
             return;
         }
@@ -12569,12 +12713,12 @@ impl Fcmp {
             }
         };
         let Some((base, rel)) = resolved else {
-            self.status = "找不到要写回的文件".into();
+            self.status = tr("找不到要写回的文件").into();
             cx.notify();
             return;
         };
         if !self.pair && archive_ops::is_archive(&base) {
-            self.status = "归档里的成员暂不支持按选区批量写：打开成员后逐段写回".into();
+            self.status = tr("归档里的成员暂不支持按选区批量写：打开成员后逐段写回").into();
             cx.notify();
             return;
         }
@@ -12598,13 +12742,13 @@ impl Fcmp {
             hunks,
             self.sel
         ));
-        let label = format!(
+        let label = trf(format!(
             "选区应用：{} → {}（{} 段）",
             side_label(source),
             side_label(target),
             spans.len()
-        );
-        if self.splice_into(target, &path, &spans, "段", label, cx) {
+        ));
+        if self.splice_into(target, &path, &spans, trs("段"), label, cx) {
             self.sel = None;
         }
     }
@@ -12626,7 +12770,7 @@ impl Fcmp {
         let mut bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(err) => {
-                self.status = format!("读不了 {}：{err}", path.display()).into();
+                self.status = trf(format!("读不了 {}：{err}", path.display())).into();
                 cx.notify();
                 return false;
             }
@@ -12641,19 +12785,23 @@ impl Fcmp {
                     }
                 }
                 Err(err) => {
-                    self.status = format!("同步失败（第 {} {unit}）：{err}", changed + 1).into();
+                    self.status =
+                        trf(format!("同步失败（第 {} {unit}）：{err}", changed + 1)).into();
                     cx.notify();
                     return false;
                 }
             }
         }
         if changed == 0 {
-            self.status = format!("这一侧这些{unit}已经一样，没有要写的").into();
+            self.status = trf(format!("这一侧这些{unit}已经一样，没有要写的")).into();
             cx.notify();
             return false;
         }
         let skipped = if changed < spans.len() {
-            format!("（另有 {} {unit}已经一样，跳过）", spans.len() - changed)
+            trf(format!(
+                "（另有 {} {unit}已经一样，跳过）",
+                spans.len() - changed
+            ))
         } else {
             String::new()
         };
@@ -12661,10 +12809,10 @@ impl Fcmp {
             Ok(true) => {
                 self.overrides.clear();
                 self.line_edit = None;
-                let done = format!(
+                let done = trf(format!(
                     "已把 {changed} {unit}写成{}{skipped}（Ctrl+Z 可整体撤销）",
                     side_label(target)
-                );
+                ));
                 self.status = done.clone().into();
                 // 同步触发的重读同样要留住完成提示（BUG-11）。
                 self.pending_note = Some(done.into());
@@ -12683,12 +12831,12 @@ impl Fcmp {
                 true
             }
             Ok(false) => {
-                self.status = format!("这一侧这些{unit}已经一样，没有要写的").into();
+                self.status = trf(format!("这一侧这些{unit}已经一样，没有要写的")).into();
                 cx.notify();
                 false
             }
             Err(err) => {
-                self.status = format!("同步失败：{err}").into();
+                self.status = trf(format!("同步失败：{err}")).into();
                 cx.notify();
                 false
             }
@@ -12719,7 +12867,7 @@ impl Fcmp {
     /// 就能一路处理到底，不需要先用 `Ctrl+N` 找位置。
     fn adopt_current(&mut self, target: Side, cx: &mut Context<Self>) {
         let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
-            self.status = "只有文本 / 表格视图能整段写回".into();
+            self.status = tr("只有文本 / 表格视图能整段写回").into();
             cx.notify();
             return;
         };
@@ -12731,7 +12879,7 @@ impl Fcmp {
             {
                 Some((start, _)) => start,
                 None => {
-                    self.status = "后面没有别的差异了 · Ctrl+P 往回找".into();
+                    self.status = tr("后面没有别的差异了 · Ctrl+P 往回找").into();
                     cx.notify();
                     return;
                 }
@@ -12746,7 +12894,7 @@ impl Fcmp {
     fn write_hunk(&mut self, diff_ix: usize, target: Side, cx: &mut Context<Self>) {
         self.line_menu = None;
         let Some((start, end)) = self.hunk_of(diff_ix) else {
-            self.status = "这一行不是差异，没法整段写回".into();
+            self.status = tr("这一行不是差异，没法整段写回").into();
             cx.notify();
             return;
         };
@@ -12758,15 +12906,15 @@ impl Fcmp {
         };
 
         let label = match target {
-            Side::Left => "左",
-            Side::Right => "右",
+            Side::Left => tr("左"),
+            Side::Right => tr("右"),
         };
         let wrote = self.write_span(
             target,
             at,
             until,
             new_lines,
-            format!("把这一段写到{label}侧"),
+            trf(format!("把这一段写到{label}侧")),
             true,
             cx,
         );
@@ -12806,7 +12954,7 @@ impl Fcmp {
             }
         };
         let Some((base, rel)) = resolved else {
-            self.status = "找不到要写回的文件".into();
+            self.status = tr("找不到要写回的文件").into();
             cx.notify();
             return false;
         };
@@ -12821,7 +12969,7 @@ impl Fcmp {
                 .and_then(|bytes| edit::spliced_bytes(&bytes, at, until, &new_lines));
             match spliced {
                 Ok((_, 0)) => {
-                    self.status = format!("{note}：这一侧这一段已经一样，没有写").into();
+                    self.status = trf(format!("{note}：这一侧这一段已经一样，没有写")).into();
                     cx.notify();
                     return false;
                 }
@@ -12838,14 +12986,14 @@ impl Fcmp {
                             rel: rel.clone(),
                             bytes,
                         }],
-                        format!("{note}（{changed} 行）"),
+                        trf(format!("{note}（{changed} 行）")),
                         Some(rel),
                         cx,
                     );
                     return false;
                 }
                 Err(err) => {
-                    self.status = format!("{note}失败：{err}").into();
+                    self.status = trf(format!("{note}失败：{err}")).into();
                     cx.notify();
                     return false;
                 }
@@ -12853,21 +13001,21 @@ impl Fcmp {
         }
         // 磁盘上的文件：读出整份 → 换掉这一段 → 走统一写回事务（备份 + 撤销一步到位）。
         let spliced = std::fs::read(&path)
-            .map_err(|err| format!("读不了 {}：{err}", path.display()))
+            .map_err(|err| trf(format!("读不了 {}：{err}", path.display())))
             .and_then(|bytes| edit::spliced_bytes(&bytes, at, until, &new_lines));
         match spliced {
             Ok((_, 0)) => {
-                self.status = format!("{note}：这一侧这一段已经一样，没有写").into();
+                self.status = trf(format!("{note}：这一侧这一段已经一样，没有写")).into();
                 cx.notify();
                 false
             }
             Ok((bytes, changed)) => {
                 match apply::commit(&mut self.ops, &path, bytes, note.clone()) {
                     Ok(true) => {
-                        let note_line = format!(
+                        let note_line = trf(format!(
                             "{note}（{changed} 行）· {}（Ctrl+Z 可撤销）",
                             path.display()
-                        );
+                        ));
                         self.status = note_line.clone().into();
                         if clear {
                             self.overrides.clear();
@@ -12895,19 +13043,19 @@ impl Fcmp {
                         true
                     }
                     Ok(false) => {
-                        self.status = format!("{note}：这一侧这一段已经一样，没有写").into();
+                        self.status = trf(format!("{note}：这一侧这一段已经一样，没有写")).into();
                         cx.notify();
                         false
                     }
                     Err(err) => {
-                        self.status = format!("{note}失败：{err}").into();
+                        self.status = trf(format!("{note}失败：{err}")).into();
                         cx.notify();
                         false
                     }
                 }
             }
             Err(err) => {
-                self.status = format!("{note}失败：{err}").into();
+                self.status = trf(format!("{note}失败：{err}")).into();
                 cx.notify();
                 false
             }
@@ -12944,15 +13092,19 @@ impl Fcmp {
             Some((no_of(line), no_of(&diff.lines[end])))
         };
         let Some((Some(first), Some(last))) = span else {
-            self.status = "这一段在那一侧没有内容".into();
+            self.status = tr("这一段在那一侧没有内容").into();
             cx.notify();
             return;
         };
-        let label = if held == Side::Left { "左" } else { "右" };
-        let note = if first == last {
-            format!("删掉了{label}侧第 {first} 行")
+        let label = if held == Side::Left {
+            tr("左")
         } else {
-            format!("删掉了{label}侧第 {first}–{last} 行")
+            tr("右")
+        };
+        let note = if first == last {
+            trf(format!("删掉了{label}侧第 {first} 行"))
+        } else {
+            trf(format!("删掉了{label}侧第 {first}–{last} 行"))
         };
         self.write_span(held, first - 1, last, Vec::new(), note, true, cx);
     }
@@ -12969,7 +13121,7 @@ impl Fcmp {
     ) {
         self.line_menu = None;
         let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
-            self.status = "只有文本视图能插行 / 删行".into();
+            self.status = tr("只有文本视图能插行 / 删行").into();
             cx.notify();
             return;
         };
@@ -12982,14 +13134,18 @@ impl Fcmp {
         };
         let original = line.text.clone();
         let Some(no) = no else {
-            self.status = "这一行在这一侧没有内容：换一侧插行，或先把对面那段写过来".into();
+            self.status = tr("这一行在这一侧没有内容：换一侧插行，或先把对面那段写过来").into();
             cx.notify();
             return;
         };
         let current = text
             .or_else(|| self.overrides.of(side).get(&no).cloned())
             .unwrap_or(original);
-        let label = if side == Side::Left { "左" } else { "右" };
+        let label = if side == Side::Left {
+            tr("左")
+        } else {
+            tr("右")
+        };
 
         // 插行：把这一行换成一「新文本 + 空行」，空行就落在 no + 1。
         // 删行：把这一行整行去掉。
@@ -12998,10 +13154,15 @@ impl Fcmp {
                 no - 1,
                 no,
                 vec![current, String::new()],
-                format!("在{label}侧第 {no} 行下方插了一行"),
+                trf(format!("在{label}侧第 {no} 行下方插了一行")),
             )
         } else {
-            (no - 1, no, Vec::new(), format!("删掉了{label}侧第 {no} 行"))
+            (
+                no - 1,
+                no,
+                Vec::new(),
+                trf(format!("删掉了{label}侧第 {no} 行")),
+            )
         };
         // 未保存的其它改动跟着挪位，免得写到错行上。
         let moved: Vec<(usize, String)> = self
@@ -13070,12 +13231,12 @@ impl Fcmp {
         let can_write = self.hunk_of(menu.diff_ix).is_some();
         let can_edit = true;
         let side_label = if menu.side == Side::Left {
-            "左侧"
+            tr("左侧")
         } else {
-            "右侧"
+            tr("右侧")
         };
-        let insert_label = format!("在{side_label}这一行下方插一行");
-        let delete_label = format!("删掉{side_label}这一行");
+        let insert_label = trf(format!("在{side_label}这一行下方插一行"));
+        let delete_label = trf(format!("删掉{side_label}这一行"));
         let item = |label: &str, action: &'static str, enabled: bool| -> AnyElement {
             let mut row = div()
                 .id(SharedString::from(format!("line-menu-{action}")))
@@ -13119,10 +13280,10 @@ impl Fcmp {
                     .or(line.right_no)
                     .unwrap_or(0);
                     let label = match menu.side {
-                        Side::Left => "左",
-                        Side::Right => "右",
+                        Side::Left => tr("左"),
+                        Side::Right => tr("右"),
                     };
-                    format!("{label} 侧 · 第 {no} 行")
+                    trf(format!("{label} 侧 · 第 {no} 行"))
                 })
                 .unwrap_or_default(),
             _ => String::new(),
@@ -13166,16 +13327,16 @@ impl Fcmp {
                             .child(SharedString::from(header)),
                     )
                     .child(sep())
-                    .child(item("把这一段写到左侧", "hunk-left", can_write))
-                    .child(item("把这一段写到右侧", "hunk-right", can_write))
+                    .child(item(trs("把这一段写到左侧"), "hunk-left", can_write))
+                    .child(item(trs("把这一段写到右侧"), "hunk-right", can_write))
                     .child(sep())
-                    .child(item("编辑这一行（左侧）", "edit-left", can_edit))
-                    .child(item("编辑这一行（右侧）", "edit-right", can_edit))
+                    .child(item(trs("编辑这一行（左侧）"), "edit-left", can_edit))
+                    .child(item(trs("编辑这一行（右侧）"), "edit-right", can_edit))
                     .child(sep())
                     .child(item(&insert_label, "ins-line", can_edit))
                     .child(item(&delete_label, "del-line", can_edit))
                     .child(sep())
-                    .child(item("复制这一段文本", "copy-hunk", can_write)),
+                    .child(item(trs("复制这一段文本"), "copy-hunk", can_write)),
             )
             .into_any_element()
     }
@@ -13209,10 +13370,10 @@ impl Fcmp {
                     _ => String::new(),
                 };
                 if text.is_empty() {
-                    self.status = "这一行没有可复制的文本".into();
+                    self.status = tr("这一行没有可复制的文本").into();
                 } else {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.status = "已复制这一段的文本".into();
+                    self.status = tr("已复制这一段的文本").into();
                 }
                 cx.notify();
             }
@@ -13249,7 +13410,7 @@ impl Fcmp {
         match keystroke.key.as_str() {
             "escape" => {
                 close = true;
-                self.status = "已取消这一行的编辑".into();
+                self.status = tr("已取消这一行的编辑").into();
             }
             "enter" => {
                 self.line_edit = Some(edit);
@@ -13393,7 +13554,7 @@ impl Fcmp {
                 "enter" => self.commit_prompt(cx),
                 "escape" => {
                     self.prompt = None;
-                    self.status = "已取消".into();
+                    self.status = tr("已取消").into();
                     cx.notify();
                 }
                 "backspace" => {
@@ -13549,7 +13710,7 @@ impl Fcmp {
                         };
                         if !text.is_empty() {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            self.status = "过滤规则已复制到剪贴板".into();
+                            self.status = tr("过滤规则已复制到剪贴板").into();
                         }
                         cx.notify();
                         return;
@@ -13564,7 +13725,7 @@ impl Fcmp {
                             self.filter_cursor = rule_line_col(&self.filter_text, a);
                             self.filter_anchor = None;
                             self.rebuild_rows();
-                            self.status = "过滤规则已剪切".into();
+                            self.status = tr("过滤规则已剪切").into();
                             cx.notify();
                         }
                         return;
@@ -13800,7 +13961,8 @@ impl Fcmp {
             && keystroke.key == "h"
         {
             self.open_find(true, cx);
-            self.status = "替换要改行文本：Ctrl+G 切文本视图后回车替换，这里先按单元格查".into();
+            self.status =
+                tr("替换要改行文本：Ctrl+G 切文本视图后回车替换，这里先按单元格查").into();
             cx.notify();
             return;
         }
@@ -13827,7 +13989,7 @@ impl Fcmp {
                     return self.grid_adopt_cell(Side::Left, cx);
                 }
                 "m" => {
-                    self.status = "手动对齐只认行：Ctrl+G 切文本视图再 Ctrl+M".into();
+                    self.status = tr("手动对齐只认行：Ctrl+G 切文本视图再 Ctrl+M").into();
                     return cx.notify();
                 }
                 _ => {}
@@ -13837,7 +13999,7 @@ impl Fcmp {
         // Ctrl+Shift+L：差异列表（UX-04）。只在文本 / 表格视图里有意义。
         if keystroke.modifiers.control && keystroke.modifiers.shift && keystroke.key == "l" {
             if !matches!(self.file, Some(FileView::Lines { .. })) {
-                self.status = "差异列表在文件比较视图里：先打开一个文件对比".into();
+                self.status = tr("差异列表在文件比较视图里：先打开一个文件对比").into();
                 return cx.notify();
             }
             self.diff_list_open = !self.diff_list_open;
@@ -13848,7 +14010,7 @@ impl Fcmp {
         // Ctrl+Shift+N：新建文件夹（只在目录列表里有意义）。
         if keystroke.modifiers.control && keystroke.modifiers.shift && keystroke.key == "n" {
             if self.view != View::Dir {
-                self.status = "新建文件夹在目录视图里：先回到目录列表".into();
+                self.status = tr("新建文件夹在目录视图里：先回到目录列表").into();
                 return cx.notify();
             }
             return self.open_new_folder(None, cx);
@@ -13861,7 +14023,7 @@ impl Fcmp {
                 return self.edit_focused_line(cx);
             }
             if self.view != View::Dir {
-                self.status = "重命名在目录视图里：先回到目录列表".into();
+                self.status = tr("重命名在目录视图里：先回到目录列表").into();
                 return cx.notify();
             }
             return self.open_rename(None, cx);
@@ -13870,7 +14032,7 @@ impl Fcmp {
         // Esc：先撤掉选区（选区只是选择，不动文件）。
         if keystroke.key == "escape" && self.sel.is_some() {
             self.sel = None;
-            self.status = "已取消选区".into();
+            self.status = tr("已取消选区").into();
             cx.notify();
             return;
         }
@@ -13892,7 +14054,7 @@ impl Fcmp {
         // Esc：再收掉「使两侧相同」的确认态（不写盘）。
         if keystroke.key == "escape" && self.sync_pending.is_some() {
             self.sync_pending = None;
-            self.status = "已取消同步（没有写任何文件）".into();
+            self.status = tr("已取消同步（没有写任何文件）").into();
             cx.notify();
             return;
         }
@@ -13917,7 +14079,7 @@ impl Fcmp {
             self.multi = all.clone();
             self.multi_anchor = all.last().cloned();
             self.selected = all.last().cloned();
-            self.status = format!("已选 {} 个文件", all.len()).into();
+            self.status = trf(format!("已选 {} 个文件", all.len())).into();
             cx.notify();
             return;
         }
@@ -14031,7 +14193,7 @@ impl Fcmp {
 
         // F5 / Ctrl+F5：重新扫一遍当前这一对（R2-1）。
         if keystroke.key == "f5" && !keystroke.modifiers.alt {
-            self.status = "重新扫描…".into();
+            self.status = tr("重新扫描…").into();
             return self.start_scan(cx);
         }
 
@@ -14076,7 +14238,7 @@ impl Fcmp {
         {
             self.open_find(true, cx);
             self.status =
-                "替换：输入要找的文字与替换成什么，Enter 替一个，Ctrl+Enter 全部替换".into();
+                tr("替换：输入要找的文字与替换成什么，Enter 替一个，Ctrl+Enter 全部替换").into();
             cx.notify();
             return;
         }
@@ -14145,7 +14307,7 @@ impl Fcmp {
                 self.path_all = false;
                 if let Some((side, saved)) = self.path_backup.take() {
                     *self.path_mut(side) = saved;
-                    self.status = "已放弃路径修改".into();
+                    self.status = tr("已放弃路径修改").into();
                 }
                 self.editing = None;
                 cx.notify();
@@ -14204,7 +14366,7 @@ impl Fcmp {
                                         self.path_all = false;
                                     }
                                     self.path_mut(side).push_str(&one_line);
-                                    self.status = "路径已粘贴 · 回车开始比较".into();
+                                    self.status = tr("路径已粘贴 · 回车开始比较").into();
                                     cx.notify();
                                 }
                             }
@@ -14260,7 +14422,7 @@ impl Fcmp {
         self.replace_focus = false;
         self.find_hits.clear();
         self.grid_hits.clear();
-        self.status = "已关闭查找".into();
+        self.status = tr("已关闭查找").into();
         cx.notify();
     }
 
@@ -14354,16 +14516,20 @@ impl Fcmp {
         let title = SharedString::from(preview.rel.clone());
         let meta = SharedString::from(format!(
             "{}{}{}",
-            if preview.binary { "二进制 · " } else { "" },
+            if preview.binary {
+                trs("二进制 · ")
+            } else {
+                ""
+            },
             if preview.encoding.is_empty() {
                 String::new()
             } else {
                 format!("{} · ", preview.encoding)
             },
             if preview.truncated {
-                format!("只显示前 {} 行", preview.shown)
+                trf(format!("只显示前 {} 行", preview.shown))
             } else {
-                format!("{} 行", preview.shown)
+                trf(format!("{} 行", preview.shown))
             }
         ));
         let body = SharedString::from(preview.text.clone());
@@ -14418,7 +14584,7 @@ impl Fcmp {
                                     .text_color(rgb(DIM))
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                                    .child("关闭")
+                                    .child(tr("关闭"))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _event, _window, cx| {
@@ -14451,7 +14617,7 @@ impl Fcmp {
             Side::Right => self.right_path.clone(),
         };
         let Some(parent) = parent_of_dir(&value) else {
-            self.status = format!("{} 已经没有上一层", value.trim()).into();
+            self.status = trf(format!("{} 已经没有上一层", value.trim())).into();
             cx.notify();
             return;
         };
@@ -14459,7 +14625,7 @@ impl Fcmp {
             Side::Left => self.left_path = parent.clone(),
             Side::Right => self.right_path = parent.clone(),
         }
-        self.status = format!("切到 {parent}").into();
+        self.status = trf(format!("切到 {parent}")).into();
         self.after_path_change(cx);
     }
 
@@ -14484,16 +14650,22 @@ impl Fcmp {
         } else {
             None
         };
-        self.pick_offscreen(cx, "选择目录", false, start, move |this, chosen, cx| {
-            let picked = chosen.to_string_lossy().to_string();
-            match side {
-                Side::Left => this.left_path = picked.clone(),
-                Side::Right => this.right_path = picked.clone(),
-            }
-            this.status = format!("选到 {picked}").into();
-            this.after_path_change(cx);
-            this.chain_next(side, false, cx);
-        });
+        self.pick_offscreen(
+            cx,
+            trs("选择目录"),
+            false,
+            start,
+            move |this, chosen, cx| {
+                let picked = chosen.to_string_lossy().to_string();
+                match side {
+                    Side::Left => this.left_path = picked.clone(),
+                    Side::Right => this.right_path = picked.clone(),
+                }
+                this.status = trf(format!("选到 {picked}")).into();
+                this.after_path_change(cx);
+                this.chain_next(side, false, cx);
+            },
+        );
     }
 
     /// 选一个归档（zip / rar / 7z）当目录一侧来比。
@@ -14514,7 +14686,7 @@ impl Fcmp {
         };
         self.pick_offscreen(
             cx,
-            "选择归档（zip / rar / 7z）",
+            trs("选择归档（zip / rar / 7z）"),
             true,
             start,
             move |this, chosen, cx| {
@@ -14523,7 +14695,7 @@ impl Fcmp {
                     Side::Left => this.left_path = picked.clone(),
                     Side::Right => this.right_path = picked.clone(),
                 }
-                this.status = format!("归档 {picked}").into();
+                this.status = trf(format!("归档 {picked}")).into();
                 this.after_path_change(cx);
                 this.chain_next(side, true, cx);
             },
@@ -14548,9 +14720,9 @@ impl Fcmp {
         self.picking = true;
         let previous = self.status.clone();
         self.status = if archives {
-            "正在选择归档…".into()
+            tr("正在选择归档…").into()
         } else {
-            "正在选择目录…".into()
+            tr("正在选择目录…").into()
         };
         cx.notify();
 
@@ -14563,7 +14735,7 @@ impl Fcmp {
             let picked = if archives {
                 dialog
                     .add_filter(
-                        "归档",
+                        tr("归档"),
                         &[
                             "zip", "rar", "7z", "tar", "gz", "tgz", "jar", "apk", "war", "docx",
                             "xlsx", "pptx",
@@ -14654,7 +14826,7 @@ impl Fcmp {
         let shown = if selected {
             value.clone()
         } else if empty {
-            format!("{label}：点击后输入、粘贴路径，回车比较")
+            trf(format!("{label}：点击后输入、粘贴路径，回车比较"))
         } else {
             tail_path(&value, PATH_FIELD_CHARS)
         };
@@ -14729,7 +14901,7 @@ impl Fcmp {
                         } else {
                             "right-up"
                         },
-                        "上一层",
+                        trs("上一层"),
                         false,
                         can_up,
                         move |this, cx| this.go_up(side, cx),
@@ -14742,7 +14914,7 @@ impl Fcmp {
                         } else {
                             "right-pick"
                         },
-                        "选择文件夹",
+                        trs("选择文件夹"),
                         false,
                         true,
                         move |this, cx| this.pick_dir(side, cx),
@@ -14755,7 +14927,7 @@ impl Fcmp {
                         } else {
                             "right-archive"
                         },
-                        "比较归档（zip / rar / 7z）",
+                        trs("比较归档（zip / rar / 7z）"),
                         false,
                         true,
                         move |this, cx| this.pick_archive(side, cx),
@@ -14783,8 +14955,8 @@ impl Fcmp {
                     .w_full()
                     .gap_3()
                     .items_center()
-                    .child(self.path_field(Side::Left, "左侧", cx))
-                    .child(self.path_field(Side::Right, "右侧", cx)),
+                    .child(self.path_field(Side::Left, trs("左侧"), cx))
+                    .child(self.path_field(Side::Right, trs("右侧"), cx)),
             )
             .into_any_element()
     }
@@ -14817,7 +14989,10 @@ impl Fcmp {
         // 审阅进度（R1-3）：还剩几处、已经处理几处，一直挂在状态栏右端。
         let progress = self.review_total.filter(|total| *total > 0).map(|total| {
             let remaining = self.all_hunks().len().min(total);
-            format!("已处理 {}/{total} 处 · 剩 {remaining}", total - remaining)
+            trf(format!(
+                "已处理 {}/{total} 处 · 剩 {remaining}",
+                total - remaining
+            ))
         });
         div()
             .flex()
@@ -14945,7 +15120,10 @@ impl Fcmp {
                     .text_color(rgb(FG))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child(SharedString::from(format!("规则：{} ▾", self.rule.label())))
+                    .child(SharedString::from(trf(format!(
+                        "规则：{} ▾",
+                        self.rule.label()
+                    ))))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
@@ -14962,7 +15140,7 @@ impl Fcmp {
                 bar.child(glyph_button(
                     "icons/expand.svg",
                     "dir-expand-all",
-                    "全部展开",
+                    trs("全部展开"),
                     false,
                     expandable,
                     |this, cx| this.expand_all(cx),
@@ -14971,7 +15149,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/collapse.svg",
                     "dir-collapse",
-                    "全部折叠",
+                    trs("全部折叠"),
                     false,
                     !self.expanded.is_empty(),
                     |this, cx| this.collapse_all(cx),
@@ -14981,7 +15159,7 @@ impl Fcmp {
             .child(glyph_button(
                 "icons/refresh.svg",
                 "dir-refresh",
-                "重新比较",
+                trs("重新比较"),
                 false,
                 self.session.is_some(),
                 |this, cx| this.start_scan(cx),
@@ -14990,7 +15168,7 @@ impl Fcmp {
             .child(glyph_button(
                 "icons/swap.svg",
                 "dir-swap",
-                "交换左右",
+                trs("交换左右"),
                 false,
                 true,
                 |this, cx| this.swap_sides(cx),
@@ -14999,7 +15177,7 @@ impl Fcmp {
             .child(sep())
             // 附加列开关：扩展名默认开；校验值列已撤（判定已经按内容算过）。
             .child(seg_text(
-                "扩展名",
+                tr("扩展名"),
                 "col-ext",
                 self.show_ext,
                 |this, cx| {
@@ -15010,7 +15188,7 @@ impl Fcmp {
             ))
             // 扁平视图：不展开树，所有文件按相对路径铺成一列（BC 的 Flat View）。
             .child(seg_text(
-                "扁平",
+                tr("扁平"),
                 "dir-flat",
                 self.flat,
                 |this, cx| {
@@ -15026,7 +15204,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/copy-right.svg",
                     "op-copy-right",
-                    "复制到右侧",
+                    trs("复制到右侧"),
                     false,
                     true,
                     |this, cx| this.run_op(Action::CopyToRight, cx),
@@ -15035,7 +15213,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/move-right.svg",
                     "op-move-right",
-                    "移动到右侧",
+                    trs("移动到右侧"),
                     false,
                     true,
                     |this, cx| this.run_op(Action::MoveToRight, cx),
@@ -15046,7 +15224,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/copy-left.svg",
                     "op-copy-left",
-                    "复制到左侧",
+                    trs("复制到左侧"),
                     false,
                     true,
                     |this, cx| this.run_op(Action::CopyToLeft, cx),
@@ -15055,7 +15233,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/move-left.svg",
                     "op-move-left",
-                    "移动到左侧",
+                    trs("移动到左侧"),
                     false,
                     true,
                     |this, cx| this.run_op(Action::MoveToLeft, cx),
@@ -15067,7 +15245,7 @@ impl Fcmp {
             .child(glyph_button(
                 "icons/plus.svg",
                 "op-new-folder",
-                "新建文件夹",
+                trs("新建文件夹"),
                 false,
                 true,
                 |this, cx| this.open_new_folder(None, cx),
@@ -15076,7 +15254,7 @@ impl Fcmp {
             .child(glyph_button(
                 "icons/pencil.svg",
                 "op-rename",
-                "重命名",
+                trs("重命名"),
                 false,
                 self.selected.is_some(),
                 |this, cx| this.open_rename(None, cx),
@@ -15085,7 +15263,7 @@ impl Fcmp {
             .child(glyph_button(
                 "icons/trash.svg",
                 "op-delete",
-                "删除到回收站",
+                trs("删除到回收站"),
                 false,
                 true,
                 |this, cx| this.run_op(Action::Delete, cx),
@@ -15094,7 +15272,7 @@ impl Fcmp {
             .child(glyph_button(
                 "icons/eye.svg",
                 "op-preview",
-                "预览",
+                trs("预览"),
                 false,
                 true,
                 |this, cx| this.run_op(Action::Preview, cx),
@@ -15104,7 +15282,7 @@ impl Fcmp {
             .child(glyph_button(
                 "icons/undo.svg",
                 "op-undo",
-                "撤销",
+                trs("撤销"),
                 false,
                 self.ops.can_undo(),
                 |this, cx| this.undo(cx),
@@ -15113,7 +15291,7 @@ impl Fcmp {
             .child(glyph_button(
                 "icons/redo.svg",
                 "op-redo",
-                "重做",
+                trs("重做"),
                 false,
                 self.ops.can_redo(),
                 |this, cx| this.redo(cx),
@@ -15131,10 +15309,10 @@ impl Fcmp {
                     .bg(rgb(FIELD))
                     .text_xs()
                     .text_color(rgb(MINOR))
-                    .child(SharedString::from(format!(
+                    .child(SharedString::from(trf(format!(
                         "归档可写 · {}",
                         self.archive_side_label()
-                    ))),
+                    )))),
             );
         }
         if self.archive_busy() || self.archive_run.is_some() {
@@ -15150,7 +15328,7 @@ impl Fcmp {
             .file
             .as_ref()
             .map(|view| view.kind_label())
-            .unwrap_or("文件");
+            .unwrap_or(trs("文件"));
         let mut bar = div()
             .flex()
             .flex_wrap()
@@ -15170,7 +15348,9 @@ impl Fcmp {
                     .text_sm()
                     .text_color(rgb(FG))
                     .child(SharedString::from(
-                        self.selected.clone().unwrap_or_else(|| "文件".to_string()),
+                        self.selected
+                            .clone()
+                            .unwrap_or_else(|| tr("文件").to_string()),
                     )),
             )
             .child(
@@ -15202,7 +15382,7 @@ impl Fcmp {
                 .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(FG)))
                 .tooltip(|_window, cx| {
                     cx.new(|_| Hint {
-                        text: "键位速查（F1）".into(),
+                        text: tr("键位速查（F1）").into(),
                     })
                     .into()
                 })
@@ -15221,7 +15401,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/prev.svg",
                     "prev-diff",
-                    "上一处差异（Shift+F7）",
+                    trs("上一处差异（Shift+F7）"),
                     false,
                     true,
                     |this, cx| this.jump_line(false, cx),
@@ -15230,7 +15410,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/next.svg",
                     "next-diff",
-                    "下一处差异（F7）",
+                    trs("下一处差异（F7）"),
                     false,
                     true,
                     |this, cx| this.jump_line(true, cx),
@@ -15262,10 +15442,10 @@ impl Fcmp {
                             .text_xs()
                             .text_center()
                             .text_color(rgb(DIM))
-                            .child(SharedString::from(format!(
+                            .child(SharedString::from(trf(format!(
                                 "第 {} 格",
                                 (self.x_shift / 7.9) as usize
-                            ))),
+                            )))),
                     )
                     .child(seg_text(
                         "⟲",
@@ -15300,7 +15480,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/sections.svg",
                     "sections-toggle",
-                    "分段显示差异",
+                    trs("分段显示差异"),
                     self.sections_on,
                     true,
                     |this, cx| {
@@ -15313,7 +15493,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/numbers.svg",
                     "line-numbers",
-                    "显示行号",
+                    trs("显示行号"),
                     self.show_numbers,
                     true,
                     |this, cx| {
@@ -15325,7 +15505,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/syntax.svg",
                     "syntax-toggle",
-                    "语法着色",
+                    trs("语法着色"),
                     self.syntax,
                     true,
                     |this, cx| {
@@ -15359,7 +15539,10 @@ impl Fcmp {
                         .text_color(rgb(FG))
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                        .child(SharedString::from(format!("上下文 {} ⟳", self.context)))
+                        .child(SharedString::from(trf(format!(
+                            "上下文 {} ⟳",
+                            self.context
+                        ))))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _event, _window, cx| this.cycle_context(cx)),
@@ -15370,8 +15553,11 @@ impl Fcmp {
             // 语言下拉：值是状态不是动作，保持文字 + 小三角。
             let auto = self.lang_override.is_none();
             let auto_label = match self.selected.as_deref() {
-                Some(rel) => format!("自动（{}）", highlight::lang_of(Path::new(rel)).label()),
-                None => "自动".to_string(),
+                Some(rel) => trf(format!(
+                    "自动（{}）",
+                    highlight::lang_of(Path::new(rel)).label()
+                )),
+                None => tr("自动").to_string(),
             };
             let lang_label = self
                 .lang_override
@@ -15424,7 +15610,10 @@ impl Fcmp {
                     .text_color(rgb(FG))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                    .child(SharedString::from(format!("对齐 {} ⟳", self.align.label())))
+                    .child(SharedString::from(trf(format!(
+                        "对齐 {} ⟳",
+                        self.align.label()
+                    ))))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| this.cycle_align(cx)),
@@ -15451,22 +15640,26 @@ impl Fcmp {
                     .child(SharedString::from(label))
             };
             bar = bar.child(
-                rule_toggle("ignore-ws", "忽略空白".to_string(), self.ignore_ws).on_mouse_down(
+                rule_toggle("ignore-ws", tr("忽略空白").to_string(), self.ignore_ws).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _event, _window, cx| this.toggle_ignore_ws(cx)),
                 ),
             );
             bar = bar.child(
-                rule_toggle("ignore-case", "忽略大小写".to_string(), self.ignore_case)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| this.toggle_ignore_case(cx)),
-                    ),
+                rule_toggle(
+                    "ignore-case",
+                    tr("忽略大小写").to_string(),
+                    self.ignore_case,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| this.toggle_ignore_case(cx)),
+                ),
             );
             bar = bar.child(
                 rule_toggle(
                     "ignore-minor",
-                    "忽略次要差异".to_string(),
+                    tr("忽略次要差异").to_string(),
                     self.ignore_minor,
                 )
                 .on_mouse_down(
@@ -15476,7 +15669,7 @@ impl Fcmp {
             );
             if self.current_is_html() {
                 bar = bar.child(
-                    rule_toggle("html-text", "HTML 文本".to_string(), self.html_text)
+                    rule_toggle("html-text", tr("HTML 文本").to_string(), self.html_text)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _event, _window, cx| this.toggle_html_text(cx)),
@@ -15486,7 +15679,7 @@ impl Fcmp {
             if self.current_is_table() {
                 // 表格对齐（O5）：一个开关 + 一个「主键 / 容差」入口，点开才输入。
                 bar = bar.child(
-                    rule_toggle("table-mode", "表格对齐".to_string(), self.table_mode)
+                    rule_toggle("table-mode", tr("表格对齐").to_string(), self.table_mode)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _event, _window, cx| this.toggle_table_mode(cx)),
@@ -15495,7 +15688,7 @@ impl Fcmp {
                 // 工具栏这一行的宽度早就用满了（再多一个字就被窗口右边裁掉），
                 // 所以「看第几张工作表」不在这儿加控件：切换在弹层里，
                 // 当前看的是哪张写在底部状态栏摘要里。
-                let summary = format!(
+                let summary = trf(format!(
                     "主键 {} · 容差 {}{}",
                     self.table_key + 1,
                     if self.table_tolerance > 0.0 {
@@ -15505,9 +15698,9 @@ impl Fcmp {
                     },
                     match parse_table_map(&self.table_map_text).len() {
                         0 => String::new(),
-                        n => format!(" · 映射 {n} 对"),
+                        n => trf(format!(" · 映射 {n} 对")),
                     }
-                );
+                ));
                 bar = bar.child(
                     div()
                         .id("table-settings")
@@ -15552,7 +15745,7 @@ impl Fcmp {
                         .text_color(rgb(DIM))
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                        .child(SharedString::from(format!("收起全部 {gaps} 段")))
+                        .child(SharedString::from(trf(format!("收起全部 {gaps} 段"))))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _event, _window, cx| this.close_gaps(cx)),
@@ -15594,9 +15787,9 @@ impl Fcmp {
                             .text_center()
                             .text_color(rgb(DIM))
                             .child(SharedString::from(if first == last {
-                                format!("第 {first} 栏 / 共 {} 栏", cols.len())
+                                trf(format!("第 {first} 栏 / 共 {} 栏", cols.len()))
                             } else {
-                                format!("第 {first}–{last} 栏 / 共 {} 栏", cols.len())
+                                trf(format!("第 {first}–{last} 栏 / 共 {} 栏", cols.len()))
                             })),
                     )
                     .child(seg_text(
@@ -15631,7 +15824,7 @@ impl Fcmp {
                 bar = bar.child(glyph_button(
                     "icons/copy-right.svg",
                     "copy-whole-right",
-                    "整份复制到右侧",
+                    trs("整份复制到右侧"),
                     false,
                     true,
                     |this, cx| this.copy_whole(true, cx),
@@ -15642,7 +15835,7 @@ impl Fcmp {
                 bar = bar.child(glyph_button(
                     "icons/copy-left.svg",
                     "copy-whole-left",
-                    "整份复制到左侧",
+                    trs("整份复制到左侧"),
                     false,
                     true,
                     |this, cx| this.copy_whole(false, cx),
@@ -15656,13 +15849,17 @@ impl Fcmp {
                     Some(Side::Right) => Side::Right,
                     _ => Side::Left,
                 };
-                let target = if from == Side::Left { "右" } else { "左" };
+                let target = if from == Side::Left {
+                    tr("右")
+                } else {
+                    tr("左")
+                };
                 let pending = matches!(self.sync_pending, Some(pending) if pending.from == from);
                 let count = self.all_hunks().len();
                 let label = if pending {
-                    format!("确认写入 {count} 处 →{target}")
+                    trf(format!("确认写入 {count} 处 →{target}"))
                 } else {
-                    format!("使两侧相同 →{target}")
+                    trf(format!("使两侧相同 →{target}"))
                 };
                 bar = bar.child(
                     div()
@@ -15691,7 +15888,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/refresh.svg",
                     "file-refresh",
-                    "重新读取",
+                    trs("重新读取"),
                     false,
                     true,
                     |this, cx| this.refresh_file(cx),
@@ -15700,7 +15897,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/swap.svg",
                     "file-swap",
-                    "交换左右",
+                    trs("交换左右"),
                     false,
                     true,
                     |this, cx| this.swap_sides(cx),
@@ -15718,12 +15915,12 @@ impl Fcmp {
                         .px_1()
                         .text_xs()
                         .text_color(rgb(0xe0b050))
-                        .child(SharedString::from(format!("未保存 {count} 行"))),
+                        .child(SharedString::from(trf(format!("未保存 {count} 行")))),
                 )
                 .child(glyph_button(
                     "icons/save.svg",
                     "save-edits",
-                    "保存修改（Ctrl+S）",
+                    trs("保存修改（Ctrl+S）"),
                     false,
                     true,
                     |this, cx| this.save_edits(cx),
@@ -15732,7 +15929,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/close.svg",
                     "discard-edits",
-                    "放弃修改",
+                    trs("放弃修改"),
                     false,
                     true,
                     |this, cx| this.discard_edits(cx),
@@ -15766,7 +15963,7 @@ impl Fcmp {
             let id_owned = id.to_string();
             let label_owned = label.to_string();
             let shown = if picking {
-                "按下新键位…".to_string()
+                tr("按下新键位…").to_string()
             } else {
                 now.clone()
             };
@@ -15805,9 +16002,8 @@ impl Fcmp {
                                 cx.listener(move |this, _event, _window, cx| {
                                     cx.stop_propagation();
                                     this.key_pick = Some(id_owned.clone());
-                                    this.status = format!(
-                                        "按下「{label_owned}」的新键位；Backspace 恢复默认，Esc 取消"
-                                    )
+                                    this.status = trf(format!("按下「{label_owned}」的新键位；Backspace 恢复默认，Esc 取消"
+                                    ))
                                     .into();
                                     cx.notify();
                                 }),
@@ -15909,7 +16105,11 @@ impl Fcmp {
                             .flex_1()
                             .min_w_0()
                             .text_xs()
-                            .text_color(rgb(if label == "已加星" { ACCENT } else { DIM }))
+                            .text_color(rgb(if label == tr("已加星") {
+                                ACCENT
+                            } else {
+                                DIM
+                            }))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -16073,15 +16273,21 @@ impl Fcmp {
             .py_2()
             .border_b_1()
             .border_color(rgb(BORDER))
-            .child(div().flex_1().text_sm().text_color(rgb(FG)).child("会话"))
+            .child(
+                div()
+                    .flex_1()
+                    .text_sm()
+                    .text_color(rgb(FG))
+                    .child(tr("会话")),
+            )
             .child(
                 div()
                     .text_xs()
                     .text_color(rgb(DIM))
-                    .child(SharedString::from(format!(
+                    .child(SharedString::from(trf(format!(
                         "{} 条",
                         self.saved.sessions.len()
-                    ))),
+                    )))),
             );
         if can_save {
             session_head = session_head.child(
@@ -16094,7 +16300,7 @@ impl Fcmp {
                     .text_xs()
                     .text_color(rgb(FG))
                     .cursor_pointer()
-                    .child("保存当前比较")
+                    .child(tr("保存当前比较"))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| {
@@ -16127,19 +16333,19 @@ impl Fcmp {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().text_lg().text_color(rgb(FG)).child("新建比较"))
+                            .child(div().text_lg().text_color(rgb(FG)).child(tr("新建比较")))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(DIM))
-                                    .child("开一个空白比较，自己填左右路径；文件和目录都行。"),
+                                    .child(tr("开一个空白比较，自己填左右路径；文件和目录都行。")),
                             ),
                     )
                     .child(card(
                         "home-new-blank",
                         "icons/plus.svg",
-                        "新建比较",
-                        "填左、右两个路径，按回车就开始；文件、目录、归档都可以",
+                        trs("新建比较"),
+                        trs("填左、右两个路径，按回车就开始；文件、目录、归档都可以"),
                         |this, cx| {
                             this.home = false;
                             this.new_tab(cx);
@@ -16157,7 +16363,12 @@ impl Fcmp {
                             .border_1()
                             .border_color(rgb(BORDER))
                             .bg(rgb(PANEL))
-                            .child(div().text_xs().text_color(rgb(DIM)).child("外观与系统集成"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .child(tr("外观与系统集成")),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -16169,7 +16380,7 @@ impl Fcmp {
                                             .flex_shrink_0()
                                             .text_xs()
                                             .text_color(rgb(DIM))
-                                            .child("主题"),
+                                            .child(tr("主题")),
                                     )
                                     .child(div().flex_1())
                                     .child(
@@ -16188,9 +16399,9 @@ impl Fcmp {
                                                 style.bg(rgb(0x1f232b)).border_color(rgb(ACCENT))
                                             })
                                             .child(SharedString::from(if theme::is_light() {
-                                                "明色"
+                                                tr("明色")
                                             } else {
-                                                "暗色"
+                                                tr("暗色")
                                             }))
                                             .on_mouse_down(
                                                 MouseButton::Left,
@@ -16211,7 +16422,51 @@ impl Fcmp {
                                             .flex_shrink_0()
                                             .text_xs()
                                             .text_color(rgb(DIM))
-                                            .child("右键菜单"),
+                                            .child(tr(trs("语言"))),
+                                    )
+                                    .child(div().flex_1())
+                                    .children(i18n::Lang::all().into_iter().map(|lang| {
+                                        let on = i18n::lang() == lang;
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "home-lang-{}",
+                                                lang.key()
+                                            )))
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(rgb(if on { ACCENT } else { BORDER }))
+                                            .text_xs()
+                                            .text_color(rgb(if on { FG } else { DIM }))
+                                            .cursor_pointer()
+                                            .hover(|style| {
+                                                style.bg(rgb(0x1f232b)).border_color(rgb(ACCENT))
+                                            })
+                                            .child(SharedString::from(lang.label()))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _event, _window, cx| {
+                                                    i18n::set_lang(lang);
+                                                    this.persist();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(64.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(rgb(DIM))
+                                            .child(tr("右键菜单")),
                                     )
                                     .child(
                                         div()
@@ -16222,15 +16477,15 @@ impl Fcmp {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .child(if self.menu_installed {
-                                                SharedString::from(format!(
+                                                SharedString::from(trf(format!(
                                                     "{}已可用",
                                                     shellmenu::platform_label()
-                                                ))
+                                                )))
                                             } else {
-                                                SharedString::from(format!(
+                                                SharedString::from(trf(format!(
                                                     "{}比较",
                                                     shellmenu::platform_label()
-                                                ))
+                                                )))
                                             }),
                                     )
                                     .child(
@@ -16257,9 +16512,9 @@ impl Fcmp {
                                                 style.bg(rgb(0x1f232b)).text_color(rgb(FG))
                                             })
                                             .child(SharedString::from(if self.menu_installed {
-                                                "移除 ✓"
+                                                tr("移除 ✓")
                                             } else {
-                                                "安装"
+                                                tr("安装")
                                             }))
                                             .on_mouse_down(
                                                 MouseButton::Left,
@@ -16282,7 +16537,7 @@ impl Fcmp {
                                             .flex_shrink_0()
                                             .text_xs()
                                             .text_color(rgb(DIM))
-                                            .child("比较规则"),
+                                            .child(tr("比较规则")),
                                     )
                                     .child(
                                         div()
@@ -16324,11 +16579,11 @@ impl Fcmp {
                                                         [(at + 1) % CompareRule::ALL.len()];
                                                     this.rule = next;
                                                     this.content = next.content();
-                                                    this.status = format!(
+                                                    this.status = trf(format!(
                                                         "默认比较规则：{} —— {}",
                                                         next.label(),
                                                         next.hint()
-                                                    )
+                                                    ))
                                                     .into();
                                                     this.persist();
                                                     cx.notify();
@@ -16338,9 +16593,9 @@ impl Fcmp {
                             )
                             // 快捷键：和上面几项同一个设置区，点键位就能改。
                             .child(div().h(px(1.0)).w_full().bg(rgb(BORDER)).my_1())
-                            .child(div().text_xs().text_color(rgb(DIM)).child(
+                            .child(div().text_xs().text_color(rgb(DIM)).child(tr(
                                 "快捷键（点一下键位，再按新键；Backspace 恢复默认，Esc 取消）",
-                            ))
+                            )))
                             .child(self.key_rows(cx)),
                     ),
             )
@@ -16363,7 +16618,9 @@ impl Fcmp {
                             .py_6()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("还没有会话。比较完一对路径就会自动出现在这里，下次一键打开。")
+                            .child(tr(
+                                "还没有会话。比较完一对路径就会自动出现在这里，下次一键打开。",
+                            ))
                             .into_any_element()
                     } else {
                         div()
@@ -16378,7 +16635,7 @@ impl Fcmp {
                             .py_2()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("数据在 %APPDATA%\\fcmp\\session.json"),
+                            .child(tr("数据在 %APPDATA%\\fcmp\\session.json")),
                     ),
             )
             .into_any_element()
@@ -16425,7 +16682,7 @@ impl Fcmp {
                         .flex_shrink_0()
                         .text_color(rgb(if self.home { ACCENT } else { DIM })),
                 )
-                .child(SharedString::from("主页"))
+                .child(SharedString::from(tr("主页")))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _event, _window, cx| {
@@ -16433,7 +16690,7 @@ impl Fcmp {
                             this.sync_tab();
                             this.home = true;
                             this.show_sessions = false;
-                            this.status = "主页：选一对路径开始比较，或点开下面的会话".into();
+                            this.status = tr("主页：选一对路径开始比较，或点开下面的会话").into();
                             this.persist();
                             cx.notify();
                         }
@@ -16607,7 +16864,7 @@ impl Fcmp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(DIM))
-                                    .child(SharedString::from("fcmp · 文件与目录比较")),
+                                    .child(SharedString::from(tr(trs("快速比较")))),
                             ),
                     ),
             )
@@ -16778,7 +17035,13 @@ impl Fcmp {
                 .py_2()
                 .border_b_1()
                 .border_color(rgb(BORDER))
-                .child(div().flex_1().text_sm().text_color(rgb(FG)).child("会话"));
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .text_color(rgb(FG))
+                        .child(tr("会话")),
+                );
             if !self.naming {
                 head = head.child(
                     div()
@@ -16790,7 +17053,7 @@ impl Fcmp {
                         .text_xs()
                         .text_color(rgb(FG))
                         .cursor_pointer()
-                        .child("编辑会话")
+                        .child(tr("编辑会话"))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _event, _window, cx| {
@@ -16805,7 +17068,7 @@ impl Fcmp {
                                 if let Some(id) = id {
                                     this.open_session_form(&id, cx);
                                 } else {
-                                    this.status = "先把两侧路径都填上，再编辑会话".into();
+                                    this.status = tr("先把两侧路径都填上，再编辑会话").into();
                                     cx.notify();
                                 }
                             }),
@@ -16821,7 +17084,7 @@ impl Fcmp {
                     .text_color(rgb(DIM))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
-                    .child("关闭")
+                    .child(tr("关闭"))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| {
@@ -16861,7 +17124,7 @@ impl Fcmp {
                         rgb(FG)
                     })
                     .child(SharedString::from(if self.name_text.is_empty() {
-                        "给这次比较起个名字，回车确认".to_string()
+                        tr("给这次比较起个名字，回车确认").to_string()
                     } else {
                         format!("{}▏", self.name_text)
                     })),
@@ -16877,7 +17140,7 @@ impl Fcmp {
                     .text_xs()
                     .text_color(rgb(FG))
                     .cursor_pointer()
-                    .child("保存")
+                    .child(tr("保存"))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| {
@@ -16918,20 +17181,20 @@ impl Fcmp {
                             .py_4()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("比较完一对目录 / 归档就会自动出现在这里，不需要手动保存。")
+                            .child(tr("比较完一对目录 / 归档就会自动出现在这里，不需要手动保存。"))
                             .into_any_element()
                     } else {
                         div().flex().flex_col().children(rows).into_any_element()
                     })
                     .child(div().px_3().py_1p5().text_xs().text_color(rgb(DIM)).child(
-                        "点任意会话在新标签里重开；☆ 置顶、✎ 改名、× 删除。数据在 %APPDATA%\\fcmp\\session.json",
+                        tr("点任意会话在新标签里重开；☆ 置顶、✎ 改名、× 删除。数据在 %APPDATA%\\fcmp\\session.json"),
                     )),
             )
             .into_any_element()
     }
 
     /// 目录行的右键菜单：整屏一个透明接收层负责关掉，菜单本体按坐标弹出。
-    fn menu_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn menu_overlay(&self, viewport: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
         let Some(menu) = self.menu.clone() else {
             return div().into_any_element();
         };
@@ -16962,49 +17225,52 @@ impl Fcmp {
         };
 
         let open_label = if menu.is_dir {
-            "展开 / 收起"
+            tr("展开 / 收起")
         } else {
-            "打开比较"
+            tr("打开比较")
         };
         let side_name = if menu.side == Side::Left {
-            "左侧"
+            tr("左侧")
         } else {
-            "右侧"
+            tr("右侧")
         };
         let other_name = if menu.side == Side::Left {
-            "右侧"
+            tr("右侧")
         } else {
-            "左侧"
+            tr("左侧")
         };
         let mut items: Vec<AnyElement> = Vec::new();
         if menu.present {
-            items.push(item(open_label, MenuAction::Open));
+            items.push(item(&open_label, MenuAction::Open));
             if !menu.is_dir {
-                items.push(item("预览内容", MenuAction::Preview));
+                items.push(item(trs("预览内容"), MenuAction::Preview));
             }
             items.push(sep());
             // 只有「从这一侧送到对侧」：点在左边就复制到右侧，点在右边就复制到左侧，
             // 不会再出现「复制到左侧」而左侧其实什么都没有这种鬼话。
             if menu.side == Side::Left {
-                items.push(item("复制到右侧", MenuAction::CopyToRight));
-                items.push(item("移动到右侧", MenuAction::MoveToRight));
+                items.push(item(trs("复制到右侧"), MenuAction::CopyToRight));
+                items.push(item(trs("移动到右侧"), MenuAction::MoveToRight));
             } else {
-                items.push(item("复制到左侧", MenuAction::CopyToLeft));
-                items.push(item("移动到左侧", MenuAction::MoveToLeft));
+                items.push(item(trs("复制到左侧"), MenuAction::CopyToLeft));
+                items.push(item(trs("移动到左侧"), MenuAction::MoveToLeft));
             }
             items.push(sep());
             items.push(item(
-                &format!("删除{side_name}这份（可撤销）"),
+                &trf(format!("删除{side_name}这份（可撤销）")),
                 MenuAction::Delete,
             ));
             items.push(item(
-                &format!("把{side_name}这份删到回收站"),
+                &trf(format!("把{side_name}这份删到回收站")),
                 MenuAction::Recycle,
             ));
-            items.push(item(&format!("重命名{side_name}这份…"), MenuAction::Rename));
+            items.push(item(
+                &trf(format!("重命名{side_name}这份…")),
+                MenuAction::Rename,
+            ));
             if menu.is_dir {
                 items.push(item(
-                    &format!("在{side_name}这里新建文件夹…"),
+                    &trf(format!("在{side_name}这里新建文件夹…")),
                     MenuAction::NewFolder,
                 ));
             }
@@ -17017,13 +17283,13 @@ impl Fcmp {
             };
             items.push(item(
                 &if picked > 1 {
-                    format!("复制 {picked} 条路径")
+                    trf(format!("复制 {picked} 条路径"))
                 } else {
-                    "复制路径".to_string()
+                    tr("复制路径").to_string()
                 },
                 MenuAction::CopyPath,
             ));
-            items.push(item("在资源管理器中显示", MenuAction::Reveal));
+            items.push(item(trs("在资源管理器中显示"), MenuAction::Reveal));
             // 两侧都有这个文件时才谈得上「复核这一对」；归档里没有可直接重读的路径。
             let both_sides = self
                 .rows
@@ -17032,17 +17298,17 @@ impl Fcmp {
                 .map(|row| row.left_size.is_some() && row.right_size.is_some())
                 .unwrap_or(false);
             if both_sides && !self.in_archive() {
-                items.push(item("按内容复核这一对", MenuAction::VerifyContent));
+                items.push(item(trs("按内容复核这一对"), MenuAction::VerifyContent));
             }
             items.push(sep());
             // 排除：不改磁盘，只往「文件过滤」里加一条 ! 规则，立刻从比较结果里消失。
             items.push(item(
                 &if picked > 1 {
-                    format!("排除这 {picked} 项（加入过滤）")
+                    trf(format!("排除这 {picked} 项（加入过滤）"))
                 } else if menu.is_dir {
-                    "排除这个目录（加入过滤）".to_string()
+                    tr("排除这个目录（加入过滤）").to_string()
                 } else {
-                    "排除这个文件（加入过滤）".to_string()
+                    tr("排除这个文件（加入过滤）").to_string()
                 },
                 MenuAction::Exclude,
             ));
@@ -17050,26 +17316,26 @@ impl Fcmp {
             // 点的是空的那一半：只能把对侧的东西搬过来，或者在这边新建。
             if menu.side == Side::Left {
                 items.push(item(
-                    &format!("把{other_name}这份复制到这里"),
+                    &trf(format!("把{other_name}这份复制到这里")),
                     MenuAction::CopyToLeft,
                 ));
                 items.push(item(
-                    &format!("把{other_name}这份移动到这里"),
+                    &trf(format!("把{other_name}这份移动到这里")),
                     MenuAction::MoveToLeft,
                 ));
             } else {
                 items.push(item(
-                    &format!("把{other_name}这份复制到这里"),
+                    &trf(format!("把{other_name}这份复制到这里")),
                     MenuAction::CopyToRight,
                 ));
                 items.push(item(
-                    &format!("把{other_name}这份移动到这里"),
+                    &trf(format!("把{other_name}这份移动到这里")),
                     MenuAction::MoveToRight,
                 ));
             }
             items.push(sep());
             items.push(item(
-                &format!("在{side_name}这里新建文件夹…"),
+                &trf(format!("在{side_name}这里新建文件夹…")),
                 MenuAction::NewFolder,
             ));
         }
@@ -17079,11 +17345,16 @@ impl Fcmp {
             .map(|p| p.to_string_lossy().to_string());
         let can_pick = self.pending_left.as_deref() != this_abs.as_deref();
         if can_pick {
-            items.push(item("选为左侧比较", MenuAction::PickLeft));
+            items.push(item(trs("选为左侧比较"), MenuAction::PickLeft));
         }
         if self.pending_left.is_some() && can_pick {
-            items.push(item("与此比较（新标签）", MenuAction::CompareWith));
+            items.push(item(trs("与此比较（新标签）"), MenuAction::CompareWith));
         }
+
+        // 菜单实际高度随条目数变，按「每项约 28 px + 上下留白 8 px」估一个；
+        // 落点统一交给 `place_menu`：贴右边 / 贴底边时翻到另一侧，不裁半个菜单。
+        let est_h = 8.0 + (items.len() as f32) * 26.0;
+        let (mx, my) = place_menu(menu.x, menu.y, 236.0, est_h, viewport);
 
         div()
             .absolute()
@@ -17098,23 +17369,32 @@ impl Fcmp {
             )
             .child(
                 div()
+                    .id("row-menu-body")
                     .absolute()
-                    .left(px(menu.x))
-                    .top(px(menu.y))
+                    .left(px(mx))
+                    .top(px(my))
                     .w(px(236.0))
+                    .max_h(px((viewport.1 - 8.0).max(120.0)))
+                    .overflow_y_scroll()
                     .py_1()
                     .rounded_md()
                     .border_1()
                     .border_color(rgb(BORDER))
                     .bg(rgb(PANEL))
                     .shadow_lg()
+                    // 菜单区吃掉滚轮：指针在菜单上滚不会穿透去滚下面的列表。
+                    .on_scroll_wheel(cx.listener(
+                        |_this, _event: &gpui::ScrollWheelEvent, _window, cx| {
+                            cx.stop_propagation();
+                        },
+                    ))
                     .children(items),
             )
             .into_any_element()
     }
 
     /// 目录筛选的下拉：整屏透明接收层负责点空白关闭，列表按点击位置展开。
-    fn filter_menu_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn filter_menu_overlay(&self, viewport: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
         let Some((x, y)) = self.filter_menu else {
             return div().into_any_element();
         };
@@ -17152,6 +17432,8 @@ impl Fcmp {
             })
             .collect();
 
+        let est_h = 8.0 + (Filter::ALL.len() as f32) * 28.0;
+        let (mx, my) = place_menu(x, y + 4.0, 190.0, est_h, viewport);
         div()
             .absolute()
             .inset_0()
@@ -17165,8 +17447,8 @@ impl Fcmp {
             .child(
                 div()
                     .absolute()
-                    .left(px(x))
-                    .top(px(y + 4.0))
+                    .left(px(mx))
+                    .top(px(my))
                     .w(px(190.0))
                     .py_1()
                     .rounded_md()
@@ -17174,13 +17456,18 @@ impl Fcmp {
                     .border_color(rgb(BORDER))
                     .bg(rgb(PANEL))
                     .shadow_lg()
+                    .on_scroll_wheel(cx.listener(
+                        |_this, _event: &gpui::ScrollWheelEvent, _window, cx| {
+                            cx.stop_propagation();
+                        },
+                    ))
                     .children(items),
             )
             .into_any_element()
     }
 
     /// 比较规则下拉：四档，选完按新规则重扫（展开状态留着）。
-    fn rule_menu_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn rule_menu_overlay(&self, viewport: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
         let Some((x, y)) = self.rule_menu else {
             return div().into_any_element();
         };
@@ -17218,11 +17505,11 @@ impl Fcmp {
                             this.rule = target;
                             this.content = target.content();
                             this.persist();
-                            this.status = format!(
+                            this.status = trf(format!(
                                 "比较规则：{} —— {}；按新规则重新扫描",
                                 target.label(),
                                 target.hint()
-                            )
+                            ))
                             .into();
                             this.start_scan(cx);
                         }),
@@ -17231,6 +17518,9 @@ impl Fcmp {
             })
             .collect();
 
+        // 每档两行（档名 + 一句说明）：约 56 px 一档。
+        let est_h = 8.0 + (CompareRule::ALL.len() as f32) * 56.0;
+        let (mx, my) = place_menu(x, y + 4.0, 300.0, est_h, viewport);
         div()
             .absolute()
             .inset_0()
@@ -17244,8 +17534,8 @@ impl Fcmp {
             .child(
                 div()
                     .absolute()
-                    .left(px(x))
-                    .top(px(y + 4.0))
+                    .left(px(mx))
+                    .top(px(my))
                     .w(px(300.0))
                     .py_1()
                     .rounded_md()
@@ -17253,13 +17543,18 @@ impl Fcmp {
                     .border_color(rgb(BORDER))
                     .bg(rgb(PANEL))
                     .shadow_lg()
+                    .on_scroll_wheel(cx.listener(
+                        |_this, _event: &gpui::ScrollWheelEvent, _window, cx| {
+                            cx.stop_propagation();
+                        },
+                    ))
                     .children(items),
             )
             .into_any_element()
     }
 
     /// 着色语言下拉：第一项「自动」按扩展名，其余是手动指定。
-    fn lang_menu_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn lang_menu_overlay(&self, viewport: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
         let Some((x, y)) = self.lang_menu else {
             return div().into_any_element();
         };
@@ -17278,7 +17573,7 @@ impl Fcmp {
                 .when(auto_active, |style| style.bg(rgb(FIELD_ACTIVE)))
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                .child("自动（按扩展名）")
+                .child(tr("自动（按扩展名）"))
                 .child(if auto_active { "✓" } else { "" })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -17322,7 +17617,10 @@ impl Fcmp {
             );
         }
 
-        // 贴着按钮往上弹：按钮在底部状态栏，往下会出窗口。13 项 ≈ 360px。
+        // 一般贴着按钮往上弹（按钮在底部状态栏，往下会出窗口）；落点统一交给
+        // `place_menu`：下面放不下就翻上去，贴边时留 4 px。
+        let est_h = 8.0 + (items.len() as f32) * 28.0;
+        let (mx, my) = place_menu(x, y, 190.0, est_h, viewport);
         div()
             .absolute()
             .inset_0()
@@ -17335,10 +17633,13 @@ impl Fcmp {
             )
             .child(
                 div()
+                    .id("lang-menu-body")
                     .absolute()
-                    .left(px((x - 190.0).max(8.0)))
-                    .top(px((y - 372.0).max(8.0)))
+                    .left(px(mx))
+                    .top(px(my))
                     .w(px(190.0))
+                    .max_h(px((viewport.1 - 8.0).max(120.0)))
+                    .overflow_y_scroll()
                     .py_1()
                     .rounded_md()
                     .border_1()
@@ -17405,11 +17706,11 @@ impl Fcmp {
                     .into_any_element()
             };
             half = half
-                .child(at(x_slot, slot_w, &format!("{title} · 名称"), false))
-                .child(at(x_size, COL_SIZE, "大小", true))
-                .child(at(x_time, COL_TIME, "修改时间", true));
+                .child(at(x_slot, slot_w, &trf(format!("{title} · 名称")), false))
+                .child(at(x_size, COL_SIZE, trs("大小"), true))
+                .child(at(x_time, COL_TIME, trs("修改时间"), true));
             if let Some(x) = x_ext {
-                half = half.child(at(x, COL_EXT, "扩展名", true));
+                half = half.child(at(x, COL_EXT, trs("扩展名"), true));
             }
             half.into_any_element()
         };
@@ -17422,23 +17723,25 @@ impl Fcmp {
             .border_b_1()
             .border_color(rgb(BORDER))
             .bg(rgb(PANEL))
-            .child(header_half("左侧"))
+            .child(header_half(trs("左侧")))
             .child(div().w(px(1.0)).h(px(26.0)).bg(rgb(BORDER)))
             // 右半栏同样留出状态列，两边的列位置才会关于中线镜像。
-            .child(header_half("右侧"))
+            .child(header_half(trs("右侧")))
             .into_any_element();
 
         let body = if self.rows.is_empty() {
             // 目录视图默认只看差异：一个差异都没有时，别让人误以为「两侧都是空的」。
             let empty_note = match (&self.session, self.filter) {
-                (None, _) => "还没有比较结果".to_string(),
-                (Some(session), filter) if session.left_total + session.right_total > 0 => format!(
-                    "当前筛选（{}）下没有行：两侧共左 {} 项 / 右 {} 项，切到「全部」可以看到它们",
-                    filter.label(),
-                    session.left_total,
-                    session.right_total
-                ),
-                _ => "两侧都没有内容".to_string(),
+                (None, _) => tr("还没有比较结果").to_string(),
+                (Some(session), filter) if session.left_total + session.right_total > 0 => {
+                    trf(format!(
+                        "当前筛选（{}）下没有行：两侧共左 {} 项 / 右 {} 项，切到「全部」可以看到它们",
+                        filter.label(),
+                        session.left_total,
+                        session.right_total
+                    ))
+                }
+                _ => tr("两侧都没有内容").to_string(),
             };
             div()
                 .p_4()
@@ -17509,12 +17812,12 @@ impl Fcmp {
             .cursor_pointer()
             .tooltip(|_window, cx| {
                 cx.new(|_| Hint {
-                    text: "停止后续的目录与内容比较，已经扫出来的行都留着".into(),
+                    text: tr("停止后续的目录与内容比较，已经扫出来的行都留着").into(),
                 })
                 .into()
             })
             .child("■")
-            .child("停止")
+            .child(tr("停止"))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| this.stop_scan(cx)),
@@ -17532,7 +17835,7 @@ impl Fcmp {
                     .p_4()
                     .text_sm()
                     .text_color(rgb(DIM))
-                    .child("正在读取…")
+                    .child(tr("正在读取…"))
                     .into_any_element(),
                 Some(FileView::Note(text)) => div()
                     .p_4()
@@ -17544,7 +17847,7 @@ impl Fcmp {
                     .p_4()
                     .text_sm()
                     .text_color(rgb(DIM))
-                    .child("空文件")
+                    .child(tr("空文件"))
                     .into_any_element(),
                 Some(FileView::Lines { diff, .. }) => {
                     {
@@ -17554,17 +17857,19 @@ impl Fcmp {
                                 .p_4()
                                 .text_sm()
                                 .text_color(rgb(DIM))
-                                .child(SharedString::from(format!(
+                                .child(SharedString::from(trf(format!(
                                     "当前筛选（{}）下没有行",
                                     self.line_filter.label()
-                                )))
+                                ))))
                                 .into_any_element()
                         } else {
                             // 概览条贴在列表右边（竖向 minimap）：差异分布 + 点哪跳哪。
                             let strip = self.overview_strip(&rows, diff, cx);
                             // 多行选中时的整段同步条：选中一段文本 = 一个比较块，
                             // 两个按钮把这块整体写到对面（和 Ctrl+L / Ctrl+R 同一条路）。
-                            let sel_bar = if self.sel.is_some() {
+                            // 旧版「列表上方整宽同步条」已被行内浮动条取代（UX-23），
+                            // 这段排版不再挂到画面上，留着只为少动外层结构。
+                            let _sel_bar_legacy = if false {
                                 let pill =
                                     |label: &'static str, side: Side, cx: &mut Context<Self>| {
                                         div()
@@ -17605,8 +17910,8 @@ impl Fcmp {
                                             .child(SharedString::from(self.selection_note())),
                                     )
                                     .child(div().flex_1())
-                                    .child(pill("← 同步到左侧", Side::Left, cx))
-                                    .child(pill("同步到右侧 →", Side::Right, cx))
+                                    .child(pill(trs("← 同步到左侧"), Side::Left, cx))
+                                    .child(pill(trs("同步到右侧 →"), Side::Right, cx))
                                     .into_any_element()
                             } else {
                                 div().into_any_element()
@@ -17626,7 +17931,6 @@ impl Fcmp {
                         .h_full()
                         .w_full()
                         .min_w_0()
-                        .child(sel_bar)
                         .child(find_bar)
                         .when_some(sticky, |this, header| {
                             this.child(
@@ -17695,7 +17999,7 @@ impl Fcmp {
                     .p_4()
                     .text_sm()
                     .text_color(rgb(DIM))
-                    .child("两张表没有单元格差异")
+                    .child(tr("两张表没有单元格差异"))
                     .into_any_element(),
                 Some(FileView::Sheet(sheet)) => {
                     // 多张工作表时顶上那排标签说了算：列表只铺当前这张表的差异格。
@@ -17807,25 +18111,25 @@ fn hex_header(hex: &fileview::HexData, cx: &mut Context<Fcmp>) -> AnyElement {
         .border_b_1()
         .border_color(rgb(BORDER))
         .bg(rgb(PANEL))
-        .child(button("⇤ 首段", "hex-first").on_mouse_down(
+        .child(button(trs("⇤ 首段"), "hex-first").on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _event, _window, cx| this.seek_hex(0, cx)),
         ))
-        .child(button("⟨ 上段", "hex-prev").on_mouse_down(
+        .child(button(trs("⟨ 上段"), "hex-prev").on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _event, _window, cx| {
                 let back = this.hex_start.saturating_sub(fileview::HEX_PAGE);
                 this.seek_hex(back, cx);
             }),
         ))
-        .child(button("下段 ⟩", "hex-next").on_mouse_down(
+        .child(button(trs("下段 ⟩"), "hex-next").on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _event, _window, cx| {
                 let forward = this.hex_start + fileview::HEX_PAGE;
                 this.seek_hex(forward, cx);
             }),
         ))
-        .child(button("跳到下一处差异", "hex-jump").on_mouse_down(
+        .child(button(trs("跳到下一处差异"), "hex-jump").on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _event, _window, cx| this.jump_next_diff(cx)),
         ))
@@ -17834,11 +18138,11 @@ fn hex_header(hex: &fileview::HexData, cx: &mut Context<Fcmp>) -> AnyElement {
             div()
                 .text_xs()
                 .text_color(rgb(DIM))
-                .child(SharedString::from(format!(
+                .child(SharedString::from(trf(format!(
                     "0x{:08X} 起的 {} 行",
                     hex.rows.first().map(|row| row.offset).unwrap_or(0),
                     hex.rows.len()
-                ))),
+                )))),
         )
         .into_any_element()
 }
@@ -17853,8 +18157,8 @@ fn image_pane(label: &'static str, side: &fileview::ImageSide) -> AnyElement {
             info.format_label,
             human_size(Some(info.bytes))
         ),
-        (None, true) => "文件缺失".to_string(),
-        _ => "无法读取".to_string(),
+        (None, true) => tr("文件缺失").to_string(),
+        _ => tr("无法读取").to_string(),
     };
 
     let canvas = if side.missing {
@@ -17866,7 +18170,7 @@ fn image_pane(label: &'static str, side: &fileview::ImageSide) -> AnyElement {
             .justify_center()
             .text_xs()
             .text_color(rgb(DIM))
-            .child("这一侧没有文件")
+            .child(tr("这一侧没有文件"))
             .into_any_element()
     } else {
         div()
@@ -17948,11 +18252,11 @@ fn image_view(
     };
 
     let note = match this.image_mode {
-        ImageMode::Side => "两张图并排，各自标尺寸与体积".to_string(),
-        ImageMode::Overlay => "左侧半透明压在右侧上，对齐看形状".to_string(),
+        ImageMode::Side => tr("两张图并排，各自标尺寸与体积").to_string(),
+        ImageMode::Overlay => tr("左侧半透明压在右侧上，对齐看形状").to_string(),
         ImageMode::Heat => match this.heat.as_ref() {
             Some(heat) => heat.summary.clone(),
-            None => "正在算热力图…".to_string(),
+            None => tr("正在算热力图…").to_string(),
         },
     };
 
@@ -17962,8 +18266,8 @@ fn image_view(
             .gap_2()
             .p_2()
             .size_full()
-            .child(image_pane("左侧", left))
-            .child(image_pane("右侧", right))
+            .child(image_pane(trs("左侧"), left))
+            .child(image_pane(trs("右侧"), right))
             .into_any_element(),
         ImageMode::Overlay => {
             if left.missing || right.missing {
@@ -17971,7 +18275,7 @@ fn image_view(
                     .p_4()
                     .text_sm()
                     .text_color(rgb(DIM))
-                    .child("两侧都要有图片才能叠加")
+                    .child(tr("两侧都要有图片才能叠加"))
                     .into_any_element()
             } else {
                 div()
@@ -18046,7 +18350,7 @@ fn image_view(
                 .p_4()
                 .text_sm()
                 .text_color(rgb(DIM))
-                .child("正在算热力图…")
+                .child(tr("正在算热力图…"))
                 .into_any_element(),
         },
     };
@@ -18091,7 +18395,7 @@ fn set_image_mode(this: &mut Fcmp, mode: ImageMode, cx: &mut Context<Fcmp>) {
         return;
     };
     if left.missing || right.missing {
-        this.status = "两侧都要有图片才能算热力图".into();
+        this.status = tr("两侧都要有图片才能算热力图").into();
         cx.notify();
         return;
     }
@@ -18109,23 +18413,23 @@ fn set_image_mode(this: &mut Fcmp, mode: ImageMode, cx: &mut Context<Fcmp>) {
             }
             match result {
                 Ok(fc_core::image_diff::HeatResult::Ok(map)) => {
-                    this.status = format!("热力图已生成：{} 个像素不同", map.differing).into();
+                    this.status = trf(format!("热力图已生成：{} 个像素不同", map.differing)).into();
                     this.heat = Some(HeatState {
                         path: map.path.clone(),
-                        summary: format!(
+                        summary: trf(format!(
                             "{}×{} · {} 个像素不同（蓝少 → 红多）",
                             map.width, map.height, map.differing
-                        ),
+                        )),
                     });
                 }
                 Ok(fc_core::image_diff::HeatResult::SizeMismatch { left, right }) => {
-                    this.status = format!(
+                    this.status = trf(format!(
                         "两张图尺寸不同（{}×{} vs {}×{}），没法逐像素比",
                         left.0, left.1, right.0, right.1
-                    )
+                    ))
                     .into();
                 }
-                Err(err) => this.status = format!("热力图失败：{err}").into(),
+                Err(err) => this.status = trf(format!("热力图失败：{err}")).into(),
             }
             cx.notify();
         })
@@ -18248,7 +18552,7 @@ fn icon_grid() -> AnyElement {
         .size_full()
         .bg(rgb(BG))
         .text_color(rgb(FG))
-        .child(div().p_3().text_sm().child("图标诊断（FCMP_ICONS=1）"))
+        .child(div().p_3().text_sm().child(tr("图标诊断（FCMP_ICONS=1）")))
         .child(grid)
         .into_any_element()
 }
@@ -18384,10 +18688,10 @@ fn seg_text(
 fn sheet_row(index: usize, delta: &fc_core::office::CellDelta) -> AnyElement {
     use fc_core::office::CellKind;
     let (color, label) = match delta.kind {
-        CellKind::Different => (DIFF, "不同"),
-        CellKind::LeftOnly => (LEFT_ONLY, "仅左"),
-        CellKind::RightOnly => (RIGHT_ONLY, "仅右"),
-        CellKind::Same => (SAME, "相同"),
+        CellKind::Different => (DIFF, tr("不同")),
+        CellKind::LeftOnly => (LEFT_ONLY, tr("仅左")),
+        CellKind::RightOnly => (RIGHT_ONLY, tr("仅右")),
+        CellKind::Same => (SAME, tr("相同")),
     };
     let cell = |value: &Option<String>| -> AnyElement {
         div()
@@ -19116,7 +19420,7 @@ impl Fcmp {
                 };
                 return blank.child(div().flex_1()).into_any_element();
             };
-            let line = entry.expect("上面已经确认这一侧有行").1;
+            let line = entry.expect(trs("上面已经确认这一侧有行")).1;
             // 表头行：底色压深一档、字色提亮，数据行保持原样。
             let header = is_header_no(Some(no));
             let (bg, fg) = if header {
@@ -19316,6 +19620,45 @@ impl Fcmp {
                     .bg(rgb(0xc9a227)),
             );
         }
+        // 选区行动条（UX-23）：贴着选区首行右侧浮着，不占列表一行高度；只画在
+        // 头一行，滚动、换选区时它跟着那一行走。
+        if self.sel.is_some_and(|(a, b)| pos == a.min(b)) {
+            let pill = |label: &'static str, side: Side, cx: &mut Context<Self>| {
+                div()
+                    .id(SharedString::from(format!("sel-row-sync-{label}")))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(FIELD))
+                    .text_xs()
+                    .text_color(rgb(FG))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x2a2f38)))
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.apply_selection(side, cx);
+                        }),
+                    )
+                    .into_any_element()
+            };
+            row = row.child(
+                div()
+                    .absolute()
+                    .right(px(6.0))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(pill(trs("←"), Side::Left, cx))
+                    .child(pill(trs("→"), Side::Right, cx)),
+            );
+        }
         row.on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -19377,9 +19720,54 @@ impl Fcmp {
                     None => {
                         this.line_focus = pos;
                         this.selected_side = Some(side);
-                        this.status = "这一侧没有对应的行".into();
+                        this.status = tr("这一侧没有对应的行").into();
                         cx.notify();
                     }
+                }
+                // 按下时先记锚点（UX-21）：按住往别的行移，下面 `on_mouse_move`
+                // 靠它把选区拉过去。放在点击处理之后，单击本身仍按「换当前行」走。
+                this.sel_drag = Some(this.sel.map(|(a, _)| a).unwrap_or(this.line_focus));
+            }),
+        )
+        // 拖选（UX-21）：按住左键划过的行整段选上。行自己收不到别的行的
+        // `on_mouse_down`，只能靠每行的 `on_mouse_move` 接力，划出列表边界就不再拉。
+        .on_mouse_move(
+            cx.listener(move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                if this.sel_drag.is_none() {
+                    return;
+                }
+                let x = f32::from(event.position.x);
+                let half = f32::from(window.viewport_size().width) / 2.0;
+                let side = if x < half { Side::Left } else { Side::Right };
+                let ix = if side == Side::Left {
+                    left_ix
+                } else {
+                    right_ix
+                };
+                match ix {
+                    Some(ix) => this.file_click(ix, pos, side, cx),
+                    // 划到对面多出来的空行：从锚点拉到这儿，同样算一段选区。
+                    None => {
+                        let anchor = this.sel_drag.unwrap_or(pos);
+                        this.sel = Some((anchor, pos));
+                        this.line_focus = pos;
+                        this.selected_side = Some(side);
+                        this.focus_side = Some(side);
+                        let note = this.selection_note();
+                        this.status = note.into();
+                        cx.notify();
+                    }
+                }
+            }),
+        )
+        // 松手清锚点，否则下一次单击会被当成「从上次那儿拖过来」。
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, _event: &gpui::MouseUpEvent, _window, cx| {
+                if this.sel_drag.take().is_some() {
+                    let note = this.selection_note();
+                    this.status = note.into();
+                    cx.notify();
                 }
             }),
         )
@@ -19398,7 +19786,7 @@ impl Fcmp {
                     Some(ix) => this.open_line_menu(ix, side, x, y, cx),
                     None => {
                         this.line_focus = pos;
-                        this.status = "这一侧没有对应的行，换一侧再右键".into();
+                        this.status = tr("这一侧没有对应的行，换一侧再右键").into();
                         cx.notify();
                     }
                 }
@@ -19640,16 +20028,16 @@ impl Fcmp {
                 let offset = (local - gutter + this.grid_x) - left_edge;
                 if offset > width - 3.0 {
                     this.grid_drag = Some((col, x, width));
-                    this.status = format!("拖列宽：第 {} 列", col + 1).into();
+                    this.status = trf(format!("拖列宽：第 {} 列", col + 1)).into();
                     cx.notify();
                 } else if offset < 3.0 && col > 0 {
                     // 左边界就是前一列的右边界，拖它。
                     this.grid_drag = Some((col - 1, x, cols[col - 1]));
-                    this.status = format!("拖列宽：第 {} 列", col).into();
+                    this.status = trf(format!("拖列宽：第 {} 列", col)).into();
                     cx.notify();
                 } else {
                     this.selected_side = Some(side);
-                    this.status = format!("第 {} 列", col + 1).into();
+                    this.status = trf(format!("第 {} 列", col + 1)).into();
                     cx.notify();
                 }
             }),
@@ -19691,7 +20079,8 @@ impl Fcmp {
                 window.on_mouse_event(move |_event: &gpui::MouseUpEvent, _phase, _window, cx| {
                     upper.update(cx, |this, cx| {
                         if this.grid_drag.take().is_some() {
-                            this.status = "列宽已改 · 拖表头列边界再调，网格 / 文本视图共用".into();
+                            this.status =
+                                tr("列宽已改 · 拖表头列边界再调，网格 / 文本视图共用").into();
                             // 拖完就记进标签页并落盘：以前只有状态行改字，切标签/重启列宽就没了（BUG-20）。
                             this.sync_tab();
                             this.persist();
@@ -19805,7 +20194,7 @@ impl Fcmp {
                 .p_4()
                 .text_sm()
                 .text_color(rgb(DIM))
-                .child("两张表没有数据行")
+                .child(tr("两张表没有数据行"))
                 .into_any_element();
         }
         let cols = self.grid_cols_now();
@@ -19960,10 +20349,10 @@ impl Fcmp {
         } else {
             (self.grid_x + dx).clamp(0.0, max)
         };
-        self.status = format!(
+        self.status = trf(format!(
             "横滚 {:.0} / {:.0} px · 拖表头列边界调列宽",
             self.grid_x, max
-        )
+        ))
         .into();
         cx.notify();
     }
@@ -19991,7 +20380,7 @@ impl Fcmp {
             let col = self.grid_cursor.1.min(columns - 1);
             self.grid_cursor = (pos, col);
             self.grid_sel = Some(((pos, 0), (pos, columns - 1)));
-            self.status = format!("第 {} 行整行 · Ctrl+C 复制", pos + 1).into();
+            self.status = trf(format!("第 {} 行整行 · Ctrl+C 复制", pos + 1)).into();
             cx.notify();
             return;
         };
@@ -20002,7 +20391,7 @@ impl Fcmp {
             self.grid_sel = Some(((pos, col), (pos, col)));
             self.grid_cursor = (pos, col);
         }
-        self.status = format!("第 {} 行第 {} 列 · Ctrl+C 复制", pos + 1, col + 1).into();
+        self.status = trf(format!("第 {} 行第 {} 列 · Ctrl+C 复制", pos + 1, col + 1)).into();
         cx.notify();
     }
 
@@ -20021,7 +20410,7 @@ impl Fcmp {
         self.grid_cursor = (r, c);
         self.grid_sel = Some(((r, c), (r, c)));
         self.grid_scroll.scroll_to_item(r, ScrollStrategy::Center);
-        self.status = format!("第 {} 行第 {} 列", r + 1, c + 1).into();
+        self.status = trf(format!("第 {} 行第 {} 列", r + 1, c + 1)).into();
         cx.notify();
     }
 
@@ -20079,16 +20468,16 @@ impl Fcmp {
         }
         let Some((row, col)) = target else {
             self.status = if forward {
-                "下面没有差异格子了".into()
+                tr("下面没有差异格子了").into()
             } else {
-                "上面没有差异格子了".into()
+                tr("上面没有差异格子了").into()
             };
             return cx.notify();
         };
         self.grid_cursor = (row, col);
         self.grid_sel = Some(((row, col), (row, col)));
         self.grid_scroll.scroll_to_item(row, ScrollStrategy::Center);
-        self.status = format!("跳到第 {} 行第 {} 列差异", row + 1, col + 1).into();
+        self.status = trf(format!("跳到第 {} 行第 {} 列差异", row + 1, col + 1)).into();
         cx.notify();
     }
 
@@ -20124,11 +20513,11 @@ impl Fcmp {
         self.grid_sel = Some((start, (row, col)));
         let (r0, r1) = (start.0.min(row), start.0.max(row));
         let (c0, c1) = (start.1.min(col), start.1.max(col));
-        self.status = format!(
+        self.status = trf(format!(
             "选区 {} 行 × {} 列 · Ctrl+C 复制成 TSV",
             r1 - r0 + 1,
             c1 - c0 + 1
-        )
+        ))
         .into();
     }
 
@@ -20170,12 +20559,16 @@ impl Fcmp {
             return;
         }
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-        self.status = format!(
+        self.status = trf(format!(
             "已复制 {} 行 × {} 列（{} 侧，制表符分隔）",
             r1 - r0 + 1,
             c1 - c0 + 1,
-            if side == Side::Left { "左" } else { "右" }
-        )
+            if side == Side::Left {
+                tr("左")
+            } else {
+                tr("右")
+            }
+        ))
         .into();
         cx.notify();
     }
@@ -20183,7 +20576,7 @@ impl Fcmp {
     /// 网格 / 文本表格视图互换（Ctrl+G）：重新建一次视图。
     fn toggle_grid(&mut self, cx: &mut Context<Self>) {
         if !self.table_mode || !self.current_is_table() {
-            self.status = "这不是表格（CSV / TSV / xlsx），没有网格视图".into();
+            self.status = tr("这不是表格（CSV / TSV / xlsx），没有网格视图").into();
             return cx.notify();
         }
         self.grid_text = !self.grid_text;
@@ -20194,9 +20587,9 @@ impl Fcmp {
         self.grid_find_at = 0;
         self.find_stale = self.find_open;
         self.status = if self.grid_text {
-            "表格：文本视图（可编辑、可写回）· Ctrl+G 回网格"
+            tr("表格：文本视图（可编辑、可写回）· Ctrl+G 回网格")
         } else {
-            "表格：网格视图（列宽可拖、可框选复制）· Ctrl+G 回文本"
+            tr("表格：网格视图（列宽可拖、可框选复制）· Ctrl+G 回文本")
         }
         .into();
         self.reload_file_view(cx);
@@ -20206,19 +20599,23 @@ impl Fcmp {
     fn toggle_struct_only_diff(&mut self, cx: &mut Context<Self>) {
         if self.structural_kind().is_none() {
             self.status =
-                "只看差异只对 JSON / HTML / Word 结构视图有用（先双击打开这类文件）".into();
+                tr("只看差异只对 JSON / HTML / Word 结构视图有用（先双击打开这类文件）").into();
             return cx.notify();
         }
         self.struct_filter.only_diff = !self.struct_filter.only_diff;
         let label = self.struct_filter.label();
-        self.status = format!("结构视图：{label} · Ctrl+D 切回全部 · Ctrl+E 折叠层").into();
+        self.status = trf(format!(
+            "结构视图：{label} · Ctrl+D 切回全部 · Ctrl+E 折叠层"
+        ))
+        .into();
         self.reload_file_view(cx);
     }
 
     /// 结构视图按层折叠（Ctrl+E）：全部 → 第 1 层 → 第 2 层 → 第 3 层 → 全部。
     fn cycle_struct_depth(&mut self, cx: &mut Context<Self>) {
         if self.structural_kind().is_none() {
-            self.status = "折叠只对 JSON / HTML / Word 结构视图有用（先双击打开这类文件）".into();
+            self.status =
+                tr("折叠只对 JSON / HTML / Word 结构视图有用（先双击打开这类文件）").into();
             return cx.notify();
         }
         self.struct_filter.max_depth = match self.struct_filter.max_depth {
@@ -20227,7 +20624,10 @@ impl Fcmp {
             Some(_) => None,
         };
         let label = self.struct_filter.label();
-        self.status = format!("结构视图：{label} · Ctrl+E 继续循环 · Ctrl+D 只看差异").into();
+        self.status = trf(format!(
+            "结构视图：{label} · Ctrl+E 继续循环 · Ctrl+D 只看差异"
+        ))
+        .into();
         self.reload_file_view(cx);
     }
 
@@ -20324,6 +20724,11 @@ impl Render for Fcmp {
         if std::env::temp_dir().join("fcmp-icons.flag").exists() {
             return icon_grid();
         }
+        // 浮层菜单要按窗口大小决定往哪边翻（UX-25），先把逻辑尺寸记下来。
+        let viewport = {
+            let size = window.viewport_size();
+            (f32::from(size.width), f32::from(size.height))
+        };
         // `FCMP_DEBUG_PICK=dir|archive`：进界面自动开一次选择对话框，用来脚本化验收
         // 「点取消不退出」（往对话框发 IDCANCEL 即可，见 docs/GPUI-界面.md）。
         if let Ok(spec) = std::env::var("FCMP_DEBUG_PICK") {
@@ -20455,9 +20860,9 @@ impl Render for Fcmp {
                 };
                 let blank = || -> AnyElement { div().flex_1().h_full().into_any_element() };
                 let (first, second) = if side == Side::Left {
-                    (lane("放到左侧"), blank())
+                    (lane(trs("放到左侧")), blank())
                 } else {
-                    (blank(), lane("放到右侧"))
+                    (blank(), lane(trs("放到右侧")))
                 };
                 panes = panes.child(
                     div()
@@ -20502,16 +20907,16 @@ impl Render for Fcmp {
             root = root.child(self.help_overlay(cx));
         }
         if self.menu.is_some() {
-            root = root.child(self.menu_overlay(cx));
+            root = root.child(self.menu_overlay(viewport, cx));
         }
         if self.filter_menu.is_some() {
-            root = root.child(self.filter_menu_overlay(cx));
+            root = root.child(self.filter_menu_overlay(viewport, cx));
         }
         if self.rule_menu.is_some() {
-            root = root.child(self.rule_menu_overlay(cx));
+            root = root.child(self.rule_menu_overlay(viewport, cx));
         }
         if self.lang_menu.is_some() {
-            root = root.child(self.lang_menu_overlay(cx));
+            root = root.child(self.lang_menu_overlay(viewport, cx));
         }
         if self.show_sessions {
             root = root.child(self.sessions_panel(cx));
@@ -20552,7 +20957,7 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
-                        title: Some(SharedString::from("fcmp · 文件与目录比较")),
+                        title: Some(SharedString::from(tr(trs("快速比较")))),
                         // 系统标题栏关掉，改由 `Fcmp::title_bar` 自己画：明色主题下
                         // 才不会出现一条深色的系统标题栏。
                         appears_transparent: true,
@@ -20615,8 +21020,8 @@ fn hunk_spans(diff: &model::FileDiff) -> Vec<(usize, usize)> {
 /// 「左 / 右」两个字：状态行与撤销栈里到处要用，别每处再写一遍 match。
 fn side_label(side: Side) -> &'static str {
     match side {
-        Side::Left => "左",
-        Side::Right => "右",
+        Side::Left => trs("左"),
+        Side::Right => trs("右"),
     }
 }
 
@@ -21404,6 +21809,155 @@ mod tests {
         assert_eq!(
             model::row_verdict(fc_core::dirdiff::Status::Different, false),
             Verdict::Different
+        );
+    }
+
+    #[test]
+    fn rel_under_matches_only_inside_the_dir() {
+        // 文件对两侧 = 目录标签两侧 + 同一个相对路径，才算同一个来源。
+        assert_eq!(
+            rel_under(r"D:\l", r"D:\l\sub\a.txt").as_deref(),
+            Some("sub/a.txt")
+        );
+        assert_eq!(
+            rel_under("D:/l/", "D:/l/sub/a.txt").as_deref(),
+            Some("sub/a.txt")
+        );
+        // 前缀撞名的兄弟目录不算。
+        assert_eq!(rel_under(r"D:\l", r"D:\l2\a.txt"), None);
+        assert_eq!(rel_under(r"D:\l", r"D:\l"), None);
+        assert_eq!(rel_under("", r"D:\l\a.txt"), None);
+    }
+
+    /// UX-24：子目录里仅一个「大小同、时间不同、内容同」的文件，回填一致后
+    /// 「仅差异」下该目录连同文件一起消失；展开它也看不到那一行。
+    #[test]
+    fn subdir_vanishes_from_diff_only_after_content_backfill() {
+        use fc_core::dircmp;
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("l");
+        let right = dir.path().join("r");
+        for root in [&left, &right] {
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            std::fs::write(root.join("sub/a.txt"), b"hello").unwrap();
+        }
+        let mut session = dircmp::open(
+            &left,
+            &right,
+            DirOptions {
+                ignore_git: true,
+                content: ContentMode::Quick,
+            },
+            100,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .unwrap();
+        session.set_content("sub/a.txt", false);
+        let mut rows = Vec::new();
+        let mut diff_rows = |session: &mut fc_core::dircmp::DirSession,
+                             expanded: &HashSet<String>| {
+            model::build_rows(session, expanded, &mut rows);
+            rows.retain(|row| Filter::Diff.matches(row, false));
+            rows.clone()
+        };
+        let shown = diff_rows(&mut session, &HashSet::new());
+        assert!(
+            shown.iter().any(|row| row.rel == "sub"),
+            "差异子目录应还在列表里"
+        );
+        session.mark_content_same("sub/a.txt");
+        let mut expanded = HashSet::new();
+        expanded.insert("sub".to_string());
+        let shown = diff_rows(&mut session, &expanded);
+        assert!(
+            !shown.iter().any(|row| row.rel == "sub"),
+            "回填一致后子目录不该再出现：{shown:?}"
+        );
+        assert!(!shown.iter().any(|row| row.rel == "sub/a.txt"));
+    }
+
+    /// UX-26：过滤统一「命中即排除」——带 `!` 的规则按字面匹配、不反转；
+    /// 旧环境变量 `FCMP_FILTER_INCLUDE` / `FCMP_DEBUG_FILTER_INCLUDE` 设了也没有「只看匹配」可切。
+    #[test]
+    fn bang_rules_do_not_reverse_and_filter_include_env_is_ignored() {
+        let mut rows = vec![row_of("README.md"), row_of("main.rs"), row_of("!note.md")];
+        apply_text_filter(&mut rows, "!*.md");
+        let kept: Vec<&str> = rows.iter().map(|row| row.rel.as_str()).collect();
+        assert_eq!(
+            kept,
+            vec!["README.md", "main.rs"],
+            "! 规则不反转，只藏 ! 开头的 md"
+        );
+
+        // 无论旧变量设成什么，都没有「只看匹配」这条分支：`*.rs` 只排除 rs，其余照留。
+        // SAFETY：单测内部改环境变量，没有别的线程在读它；用完立刻清掉。
+        unsafe {
+            std::env::set_var("FCMP_FILTER_INCLUDE", "1");
+            std::env::set_var("FCMP_DEBUG_FILTER_INCLUDE", "1");
+        }
+        let mut rows = vec![row_of("README.md"), row_of("main.rs")];
+        apply_text_filter(&mut rows, "*.rs");
+        let kept: Vec<&str> = rows.iter().map(|row| row.rel.as_str()).collect();
+        assert_eq!(kept, vec!["README.md"], "命中即排除，其余全留");
+        unsafe {
+            std::env::remove_var("FCMP_FILTER_INCLUDE");
+            std::env::remove_var("FCMP_DEBUG_FILTER_INCLUDE");
+        }
+    }
+
+    fn row_of(rel: &str) -> TreeRow {
+        TreeRow {
+            rel: rel.to_string(),
+            name: rel.to_string(),
+            depth: 0,
+            is_dir: false,
+            verdict: Verdict::Different,
+            left_size: Some(1),
+            right_size: Some(1),
+            left_mtime: None,
+            right_mtime: None,
+            left_crc: None,
+            right_crc: None,
+            left_sha: None,
+            right_sha: None,
+            open: false,
+            children: 0,
+        }
+    }
+
+    /// UX-25：菜单的落点算得对——底部放不下翻到上面，右侧放不下翻到左边，
+    /// 右下角同时翻，视口比菜单还小时贴边留 4 px。
+    #[test]
+    fn place_menu_flips_up_at_the_bottom_edge() {
+        let vp = (1200.0, 800.0);
+        assert_eq!(place_menu(100.0, 100.0, 200.0, 300.0, vp), (100.0, 100.0));
+        assert_eq!(place_menu(100.0, 700.0, 200.0, 300.0, vp), (100.0, 400.0));
+    }
+
+    #[test]
+    fn place_menu_flips_left_at_the_right_edge() {
+        let vp = (1200.0, 800.0);
+        assert_eq!(place_menu(1100.0, 100.0, 200.0, 300.0, vp), (900.0, 100.0));
+    }
+
+    #[test]
+    fn place_menu_flips_both_at_the_bottom_right_corner() {
+        let vp = (1200.0, 800.0);
+        assert_eq!(place_menu(1100.0, 700.0, 200.0, 300.0, vp), (900.0, 400.0));
+    }
+
+    #[test]
+    fn place_menu_sticks_to_the_edge_when_the_viewport_is_smaller() {
+        // 视口 200×300 比菜单 300×400 还小：哪边都翻不开，贴边留 4 px。
+        assert_eq!(
+            place_menu(50.0, 50.0, 300.0, 400.0, (200.0, 300.0)),
+            (4.0, 4.0)
+        );
+        // 只比高度小：先翻上去，再被夹到 4 px。
+        assert_eq!(
+            place_menu(100.0, 250.0, 150.0, 400.0, (800.0, 300.0)),
+            (100.0, 4.0)
         );
     }
 

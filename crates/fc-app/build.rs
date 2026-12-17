@@ -16,7 +16,7 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/fcmp.ico");
         res.set("ProductName", "fcmp");
-        res.set("FileDescription", "fcmp · 文件与目录比较");
+        res.set("FileDescription", "快速比较");
         res.set("OriginalFilename", "fcmp-gpui.exe");
         res.set("LegalCopyright", "MIT");
         if let Err(err) = res.compile() {

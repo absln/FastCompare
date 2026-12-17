@@ -26,9 +26,6 @@ pub struct Rules {
     pub context: usize,
     #[serde(default)]
     pub filter: String,
-    /// 过滤是「只看匹配」还是「排除匹配」（gitignore 读法）。
-    #[serde(default)]
-    pub filter_include: bool,
     /// 表格对齐开着没有（CSV / TSV / xlsx 按主键配对行）。
     #[serde(default)]
     pub table: bool,
@@ -59,7 +56,6 @@ impl Default for Rules {
             align: String::new(),
             context: default_context(),
             filter: String::new(),
-            filter_include: false,
             table: false,
             table_key: default_table_key(),
             table_tolerance: 0.0,
@@ -163,9 +159,6 @@ pub struct Saved {
     /// 过滤框里的规则原样存下来，重启后照旧生效（空 = 不过滤）。
     #[serde(default)]
     pub filter: String,
-    /// 过滤框的用法：`true` = 只看匹配（白名单）；`false` = 排除匹配（gitignore 读法）。
-    #[serde(default)]
-    pub filter_include: bool,
     /// 分段显示时差异块前后留几行相同行（3 / 5 / 10 / 0）。旧文件没有这一项时按 3 算
     /// —— `0` 本身是合法值（不留上下文），不能用 `Default` 区分。
     #[serde(default = "default_context")]
@@ -180,6 +173,9 @@ pub struct Saved {
     /// 目录比较规则：`smart` / `fast` / `crc` / `sha`。新开一对目录照上次这一档走。
     #[serde(default)]
     pub compare_rule: String,
+    /// 界面语言：`zh` / `en`。空 = 默认中文（旧文件没有这一项）。
+    #[serde(default)]
+    pub lang: String,
 }
 
 fn default_context() -> usize {
@@ -392,7 +388,6 @@ mod tests {
         let b = Rules {
             ignore_case: true,
             context: 0,
-            filter_include: true,
             filter: "*.rs".to_string(),
             ..Rules::default()
         };
@@ -477,11 +472,11 @@ mod tests {
             sessions: vec![session("s1", "C:\\a", "C:\\b", 5)],
             theme: "light".to_string(),
             filter: "*.bak /build".to_string(),
-            filter_include: true,
             context: 5,
             line_filter: "diff".to_string(),
             keys: Default::default(),
             compare_rule: "smart".to_string(),
+            lang: "en".to_string(),
         };
         let text = serde_json::to_string(&saved).unwrap();
         let back: Saved = serde_json::from_str(&text).unwrap();
@@ -497,8 +492,8 @@ mod tests {
             "标签页自己的规则也一起落盘"
         );
         assert_eq!(back.filter, "*.bak /build", "过滤规则跟着会话走");
-        assert!(back.filter_include, "过滤用法也跟着会话走");
         assert_eq!(back.context, 5, "分段上下文行数也跟着会话走");
+        assert_eq!(back.lang, "en", "界面语言也跟着会话走");
     }
 
     #[test]
@@ -510,7 +505,6 @@ mod tests {
         assert!(back.tabs.is_empty(), "旧文件没有标签页记录");
         assert_eq!(back.tab, 0);
         assert!(back.filter.is_empty(), "旧文件没有过滤规则");
-        assert!(!back.filter_include, "旧文件默认排除匹配");
         assert_eq!(back.context, 3, "旧文件没有上下文档位，按默认 3 行");
     }
 

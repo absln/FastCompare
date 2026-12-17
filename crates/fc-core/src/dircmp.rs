@@ -964,9 +964,9 @@ impl DirSession {
                             count_stat(&mut delta, status);
                         }
                         (Some(a), Some(b)) if !a.is_dir && !b.is_dir => {
-                            // 内容相同的结论来自逐字节校验的缓存；没校验过的按大小算。
+                            // 内容结论优先，没校验过的才退回按大小算。
                             let same =
-                                a.size == b.size && self.content.get(&child_rel) != Some(&false);
+                                pair_same_known(self.content.get(&child_rel), a.size, b.size);
                             if same {
                                 count_stat(&mut delta, Status::Same);
                                 if let (Some(x), Some(y)) = (a.mtime, b.mtime) {
@@ -1101,10 +1101,9 @@ impl DirSession {
                         };
                     }
                     (Some(a), Some(b)) if !a.is_dir && !b.is_dir => {
-                        // 只查缓存：大小不同直接不同；大小相同看逐字节校验的结论，
-                        // 没校验过（快速模式）就按相同算。这里**不读盘**，界面每次重绘
-                        // 都会调进来，读盘会把 UI 线程卡死。
-                        let same = a.size == b.size && self.content.get(&child_rel) != Some(&false);
+                        // 只查缓存：有内容结论就听结论，没校验过（快速模式）才按大小算。
+                        // 这里**不读盘**，界面每次重绘都会调进来，读盘会把 UI 线程卡死。
+                        let same = pair_same_known(self.content.get(&child_rel), a.size, b.size);
                         status = if same {
                             Status::Same
                         } else {
@@ -1200,6 +1199,18 @@ impl DirSession {
             left_stamp: stamp(&self.left_root),
             right_stamp: stamp(&self.right_root),
         }
+    }
+}
+
+/// 这一对文件算不算内容相同。
+///
+/// 有内容结论（逐字节校验、手动复核、界面发现逐行一致后回填）就听结论的：
+/// 写回 / 采用之后清单里还留着写回前的旧大小，再拿旧大小判一次会把已经一致
+/// 的文件、以及它所在的目录继续算成差异（UX-24）。没有结论时才退回按大小算。
+fn pair_same_known(content: Option<&bool>, left_size: u64, right_size: u64) -> bool {
+    match content {
+        Some(&same) => same,
+        None => left_size == right_size,
     }
 }
 
@@ -1546,6 +1557,115 @@ mod tests {
         let page = session.children("", 0, 100).unwrap();
         let names: Vec<&str> = page.entries.iter().map(|n| n.name.as_str()).collect();
         assert!(names.contains(&"sub"), "目录骨架要保留：{names:?}");
+    }
+
+    /// UX-24：子目录里仅一个「大小同、时间不同、内容同」的文件，回填一致后
+    /// 该目录在「仅差异」下消失（目录结论变 Same，统计计入相同）。
+    #[test]
+    fn subdir_with_one_same_content_file_disappears_after_backfill() {
+        use filetime::{set_file_mtime, FileTime};
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("l");
+        let right = dir.path().join("r");
+        for root in [&left, &right] {
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            std::fs::write(root.join("sub/a.txt"), b"hello").unwrap();
+        }
+        set_file_mtime(
+            left.join("sub/a.txt"),
+            FileTime::from_unix_time(1_700_000_000, 0),
+        )
+        .unwrap();
+        set_file_mtime(
+            right.join("sub/a.txt"),
+            FileTime::from_unix_time(1_600_000_000, 0),
+        )
+        .unwrap();
+        let mut session = open(
+            &left,
+            &right,
+            DirOptions::plain(),
+            100,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .unwrap();
+        let sub_status = |session: &mut DirSession| {
+            session
+                .children("", 0, 100)
+                .unwrap()
+                .entries
+                .into_iter()
+                .find(|e| e.name == "sub")
+                .map(|e| e.status)
+                .unwrap()
+        };
+        // 假设此前这一对已被判成不同（内容结论 false），目录跟着算差异。
+        session.set_content("sub/a.txt", false);
+        assert_eq!(sub_status(&mut session), Status::Different);
+        // 界面上发现两边逐行一致，回填内容相同：目录立刻变回相同。
+        session.mark_content_same("sub/a.txt");
+        assert_eq!(
+            sub_status(&mut session),
+            Status::Same,
+            "回填一致后子目录应从仅差异里消失"
+        );
+        assert_eq!(session.dir_status.get("sub"), Some(&Status::Same));
+        assert_eq!(session.dir_status.get(""), Some(&Status::Same));
+        let inner = session
+            .children("sub", 0, 100)
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| e.name == "a.txt")
+            .unwrap();
+        assert_eq!(inner.status, Status::Same);
+    }
+
+    /// UX-24：写回 / 采用之后清单里的旧大小还没刷新（左边原来 3 字节、右边 4 字节），
+    /// 只要内容结论已经回填成相同，文件与所在目录都不能再按旧大小算差异。
+    #[test]
+    fn stale_size_does_not_keep_a_resolved_subdir_different() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("l");
+        let right = dir.path().join("r");
+        for root in [&left, &right] {
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+        }
+        std::fs::write(left.join("sub/a.txt"), b"abc").unwrap();
+        std::fs::write(right.join("sub/a.txt"), b"abcd").unwrap();
+        let mut session = open(
+            &left,
+            &right,
+            DirOptions::plain(),
+            100,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .unwrap();
+        let sub_status = |session: &mut DirSession| {
+            session
+                .children("", 0, 100)
+                .unwrap()
+                .entries
+                .into_iter()
+                .find(|e| e.name == "sub")
+                .map(|e| e.status)
+                .unwrap()
+        };
+        assert_eq!(sub_status(&mut session), Status::Different);
+        // 用户采用了另一侧：磁盘上两边现在一样长也一样内容，但会话清单还是旧大小。
+        std::fs::write(left.join("sub/a.txt"), b"abcd").unwrap();
+        session.mark_content_same("sub/a.txt");
+        assert_eq!(sub_status(&mut session), Status::Same);
+        let inner = session
+            .children("sub", 0, 100)
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| e.name == "a.txt")
+            .unwrap();
+        assert_eq!(inner.status, Status::Same);
     }
 
     #[test]
