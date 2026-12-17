@@ -359,3 +359,60 @@ fn preview_adopt_lists_places_without_writing() {
     assert!(other.contains("在目标第 4 行前插入"), "{other}");
     assert_eq!(fs::read(&right).unwrap(), before);
 }
+
+#[test]
+fn struct_json_pairs_array_items_by_id_and_locates_paths() {
+    let dir = tmpdir("struct-json");
+    let left = dir.join("L.json");
+    let right = dir.join("R.json");
+    fs::write(
+        &left,
+        r#"{"items":[{"id":"a","n":1},{"id":"b","n":2}],"tag":"x"}"#,
+    )
+    .unwrap();
+    fs::write(
+        &right,
+        r#"{"items":[{"id":"x","n":0},{"id":"a","n":1},{"id":"b","n":3}],"tag":"x"}"#,
+    )
+    .unwrap();
+    let text = run(&[
+        "--struct",
+        "--json",
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+    ]);
+    // 元素按 id 认：b 的 n 变了才红，插进去的 x 只算「仅右」。
+    assert!(text.contains("\".items[id=b].n\""), "{text}");
+    assert!(text.contains("\"right-only\""), "{text}");
+    assert!(
+        !text.contains("\".items[2].n\""),
+        "不该退回按下标配对：{text}"
+    );
+}
+
+#[test]
+fn struct_html_ignores_class_order_and_style_spacing() {
+    let dir = tmpdir("struct-html");
+    let left = dir.join("L.html");
+    let right = dir.join("R.html");
+    fs::write(
+        &left,
+        r#"<div class="a b" style="color: red; "><p>x</p></div>"#,
+    )
+    .unwrap();
+    fs::write(
+        &right,
+        r#"<div class="b a" style="color:red"><p>x</p></div>"#,
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_fcmp"))
+        .args(["--struct", left.to_str().unwrap(), right.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "class 顺序与样式空格不该算差异：{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

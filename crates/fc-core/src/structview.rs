@@ -624,7 +624,9 @@ pub fn html_rows(bytes: &[u8]) -> Result<Rows, String> {
                 label: format!("@{}", attr.name),
                 path: format!("{path}@{}", attr.name),
                 kind: "属性".to_string(),
-                value: attr.value.clone(),
+                // `class` / `style` 归一（`FMT-08`）：多 class 的顺序、样式里的空格
+                // 都不算差异——写回仍替换原文区间，改完是归一后的写法。
+                value: normalize_attr(&attr.name, &attr.value),
                 span: attr.span,
             });
         }
@@ -807,6 +809,8 @@ pub fn json_rows(bytes: &[u8]) -> Result<JsonSide, String> {
     if parser.pos < parser.src.len() {
         return Err(parser.error("值的后面还有多余内容"));
     }
+    // 数组里有 `id` 的元素按 id 认人（`FMT-08`）：中间插一个，后面不会全红。
+    rekey_arrays_by_id(&mut parser.rows);
     let mut notes = std::mem::take(&mut parser.notes);
     if parser.truncated {
         notes.push(format!("结构太大，只摊开了前 {MAX_JSON_ROWS} 行"));
@@ -1070,6 +1074,114 @@ impl Parser<'_> {
     }
 }
 
+/// 属性值归一（`FMT-08`）：`class` 是一组无序的词，`style` 里的空白和末尾分号
+/// 不影响含义。比较用归一后的文本，写回仍替换原文那段区间。
+fn normalize_attr(name: &str, value: &str) -> String {
+    match name {
+        "class" => {
+            let mut tokens: Vec<&str> = value.split_whitespace().collect();
+            tokens.sort_unstable();
+            tokens.dedup();
+            tokens.join(" ")
+        }
+        // 带引号 / `url(...)` 的样式可能藏着分号，碰这种原样放着，别猜。
+        "style" if !value.contains(['"', '\'']) && !value.to_ascii_lowercase().contains("url(") => {
+            value
+                .split(';')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(|part| match part.split_once(':') {
+                    Some((key, val)) => format!("{}:{}", key.trim(), val.trim()),
+                    None => part.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(";")
+        }
+        _ => value.to_string(),
+    }
+}
+
+/// 数组元素认 `id`（`FMT-08`）：`.items[3].id = "sku-7"` 时把这一支的路径改写成
+/// `.items[id=sku-7]`，于是一侧插入 / 删掉中间一个元素，只有那一个元素红，后面的不会
+/// 被当成「全改了」。同一数组里重号的（数据本身有问题）保持下标，免得两行抢一条路径。
+const ID_KEYS: [&str; 5] = ["id", "_id", "ID", "Id", "key"];
+
+fn rekey_arrays_by_id(rows: &mut [FlatRow]) {
+    // 先收集「元素路径 → id 文本」。
+    let mut found: Vec<(String, String)> = Vec::new();
+    for row in rows.iter() {
+        if !matches!(row.kind.as_str(), "字符串" | "数字" | "布尔") {
+            continue;
+        }
+        let Some((base, key)) = row.path.rsplit_once('.') else {
+            continue;
+        };
+        if !ID_KEYS.contains(&key) || !base.ends_with(']') {
+            continue;
+        }
+        // 元素的直接路径是 `.arr[3]`：`[` 前面得有字母或 `]`，别把 `.a["k[0]"]` 认进来。
+        let Some(bracket) = base.rfind('[') else {
+            continue;
+        };
+        if bracket == 0
+            || !base[bracket + 1..base.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let id = row.value.trim();
+        if id.is_empty() || id.contains('"') {
+            continue;
+        }
+        found.push((base.to_string(), id.to_string()));
+    }
+    if found.is_empty() {
+        return;
+    }
+
+    // 同一数组里 id 重号的两条都不要动（分不清谁是谁）。
+    let array_of = |base: &str| -> String { base[..base.rfind('[').unwrap_or(0)].to_string() };
+    let mut dup: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    for (base, id) in &found {
+        if !seen.insert((array_of(base), id.clone())) {
+            dup.insert((array_of(base), id.clone()));
+        }
+    }
+    let mut rekeys: Vec<(String, String)> = found
+        .into_iter()
+        .filter(|(base, id)| !dup.contains(&(array_of(base), id.clone())))
+        .collect();
+    // 由深到浅：里层先改，外层的前缀还是原样，一次就能改全。
+    rekeys.sort_by_key(|(base, _)| std::cmp::Reverse(base.len()));
+    rekeys.dedup();
+
+    for (base, id) in rekeys {
+        let head = &base[..base.rfind('[').unwrap_or(0)];
+        let new_base = format!("{head}[id={id}]");
+        let new_label = format!("[id={id}]");
+        for row in rows.iter_mut() {
+            if row.path == base {
+                row.path = new_base.clone();
+                if row.label.starts_with('[') {
+                    row.label = new_label.clone();
+                }
+                continue;
+            }
+            let Some(rest) = row.path.strip_prefix(&base) else {
+                continue;
+            };
+            if !matches!(
+                rest.as_bytes().first(),
+                Some(b'.') | Some(b'[') | Some(b'@')
+            ) {
+                continue;
+            }
+            row.path = format!("{new_base}{rest}");
+        }
+    }
+}
 fn is_number(word: &str) -> bool {
     word.parse::<f64>().is_ok()
 }
@@ -1432,5 +1544,48 @@ mod tests {
         );
         assert!(both.rows.len() <= folded.rows.len().max(only.rows.len()));
         assert!(both.rows.len() < base.rows.len());
+    }
+    #[test]
+    fn array_items_pair_by_id_so_an_insert_does_not_red_the_rest() {
+        let left = br#"{"items":[{"id":"a","n":1},{"id":"b","n":2}]}"#;
+        let right = br#"{"items":[{"id":"x","n":0},{"id":"a","n":1},{"id":"b","n":2}]}"#;
+        let sides = json_sides(Some(left), Some(right)).unwrap();
+        let paths: Vec<String> = sides
+            .left
+            .rows
+            .iter()
+            .enumerate()
+            .map(|_| String::new())
+            .collect();
+        let _ = paths;
+        let flat = json_rows(left).unwrap();
+        let seen: Vec<&str> = flat.rows.iter().map(|row| row.path.as_str()).collect();
+        assert!(
+            seen.contains(&".items[id=a]"),
+            "元素路径要按 id 认：{seen:?}"
+        );
+        assert!(seen.contains(&".items[id=b].n"), "{seen:?}");
+        let diff = crate::table::compare(&sides.left, &sides.right, &sides.opts);
+        // 多出来的 x 是元素行 + 它的 id / n 两行：三行「仅右」。\n        assert_eq!(diff.right_only, 3, "只有多出来的 x 那三行是「仅右」");
+        assert_eq!(diff.different, 1, "只有 items 这个容器行算不同（多一项）");
+        assert!(diff.same >= 4, "a / b 两支的 id 与 n 都要算相同：{diff:?}");
+    }
+
+    #[test]
+    fn class_order_and_style_spaces_are_not_differences() {
+        let left = br#"<div class="a b" style="color: red; ">t</div>"#;
+        let right = br#"<div class="b a" style="color:red">t</div>"#;
+        let sides = html_sides(Some(left), Some(right)).unwrap();
+        let flat = html_rows(left).unwrap();
+        let values: Vec<(&str, &str)> = flat
+            .rows
+            .iter()
+            .map(|row| (row.label.as_str(), row.value.as_str()))
+            .collect();
+        assert!(values.contains(&("@class", "a b")), "{values:?}");
+        assert!(values.contains(&("@style", "color:red")), "{values:?}");
+        let diff = crate::table::compare(&sides.left, &sides.right, &sides.opts);
+        assert_eq!(diff.different, 0, "归一之后不该有差异：{diff:?}");
+        assert_eq!(diff.left_only + diff.right_only, 0);
     }
 }

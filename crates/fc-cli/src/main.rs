@@ -67,6 +67,11 @@ struct Cli {
     #[arg(long)]
     table: bool,
 
+    /// Compare JSON / HTML / DOCX by path (same pipe as the GUI structural view):
+    /// rows pair by `.a.b[0]` / `tbl[1].r[2].c[3]`, not by line number
+    #[arg(long = "struct")]
+    struct_mode: bool,
+
     /// Key column for `--table`: 1-based column number (matches the spreadsheet's column letters)
     #[arg(long, default_value_t = 1)]
     key: usize,
@@ -164,6 +169,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if cli.dir {
         return dir_report(&cli);
+    }
+    if cli.struct_mode {
+        return struct_report(&cli);
     }
     if cli.table {
         return table_report(&cli);
@@ -1741,6 +1749,142 @@ fn status_word(status: DirStatus) -> &'static str {
         DirStatus::LeftOnly => "left_only",
         DirStatus::RightOnly => "right_only",
         DirStatus::Different => "different",
+    }
+}
+
+/// `--struct`：JSON / HTML / DOCX 按路径配对比较（`FMT-08` 的 CLI 侧）。
+/// 和界面里的结构视图同一套摊平与对齐，输出带路径的差异行——脚本能按 `.a.b[0]`
+/// 定位到具体那一处，而不是「第 17 行变了」。
+fn struct_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    use fc_core::structview::{self, Kind};
+    let kind = struct_kind_of(&cli.left)
+        .or_else(|| struct_kind_of(&cli.right))
+        .ok_or("--struct 只认 JSON / JSONC / HTML / DOCX（按扩展名判断）")?;
+    let sides = match kind {
+        Kind::Json => structview::json_sides(
+            Some(&std::fs::read(&cli.left)?),
+            Some(&std::fs::read(&cli.right)?),
+        )?,
+        Kind::Html => structview::html_sides(
+            Some(&std::fs::read(&cli.left)?),
+            Some(&std::fs::read(&cli.right)?),
+        )?,
+        Kind::Word => structview::word_sides(Some(&cli.left), Some(&cli.right))?,
+    };
+    let diff = fc_core::table::compare(&sides.left, &sides.right, &sides.opts);
+    let grid = fc_core::table::grid(&sides.left, &sides.right, &diff);
+    let changes = diff.different + diff.left_only + diff.right_only;
+
+    // 右侧独有的行左侧几列是空的，路径 / 名字要落到右边去找。
+    let cell = |row: &fc_core::table::GridRow, col: usize| -> String {
+        row.left
+            .get(col)
+            .filter(|text| !text.is_empty())
+            .or_else(|| row.right.get(col))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let kind_name = |row: &fc_core::table::GridRow| -> &'static str {
+        match row.kind {
+            fc_core::table::RowKind::Same => "same",
+            fc_core::table::RowKind::Different => "different",
+            fc_core::table::RowKind::LeftOnly => "left-only",
+            fc_core::table::RowKind::RightOnly => "right-only",
+        }
+    };
+
+    if cli.format() == ReportArg::Json {
+        let rows: Vec<serde_json::Value> = grid
+            .rows
+            .iter()
+            .filter(|row| row.differs())
+            .map(|row| {
+                serde_json::json!({
+                    "path": cell(row, 1),
+                    "name": cell(row, 0).trim().to_string(),
+                    "kind": kind_name(row),
+                    "type": cell(row, 2),
+                    // 两侧各给各的原值：右侧独有的行左边是空的，别用右边的值冒充。
+                    "left": row.left.get(3).cloned().unwrap_or_default(),
+                    "right": row.right.get(3).cloned().unwrap_or_default(),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "left": cli.left.to_string_lossy(),
+                "right": cli.right.to_string_lossy(),
+                "kind": match kind {
+                    Kind::Json => "json",
+                    Kind::Html => "html",
+                    Kind::Word => "word",
+                },
+                "summary": {
+                    "same": diff.same,
+                    "different": diff.different,
+                    "left_only": diff.left_only,
+                    "right_only": diff.right_only,
+                    "moved": diff.moved,
+                },
+                "notes": sides.notes,
+                "rows": rows,
+            }))?
+        );
+        return Ok(exit_code(changes, false));
+    }
+
+    println!(
+        "{}（{} 行）· 相同 {} / 不同 {} / 仅左 {} / 仅右 {}",
+        kind.label(),
+        grid.rows.len(),
+        diff.same,
+        diff.different,
+        diff.left_only,
+        diff.right_only
+    );
+    for row in grid.rows.iter().filter(|row| row.differs()) {
+        let path = cell(row, 1);
+        let path = if path.is_empty() {
+            "(无路径)"
+        } else {
+            &path
+        };
+        let (left, right) = (
+            row.left.get(3).cloned().unwrap_or_default(),
+            row.right.get(3).cloned().unwrap_or_default(),
+        );
+        // 容器行的值列为空：差异在「数组 · 2 项」这种类型描述上，那就打印类型。
+        let (left_type, right_type) = (
+            row.left.get(2).cloned().unwrap_or_default(),
+            row.right.get(2).cloned().unwrap_or_default(),
+        );
+        match row.kind {
+            fc_core::table::RowKind::LeftOnly => println!("  仅左  {path}  「{left}」"),
+            fc_core::table::RowKind::RightOnly => println!("  仅右  {path}  「{right}」"),
+            _ if left.is_empty() && right.is_empty() => {
+                println!("  不同  {path}  「{left_type}」→「{right_type}」")
+            }
+            _ => println!("  不同  {path}  「{left}」→「{right}」"),
+        }
+    }
+    for note in &sides.notes {
+        println!("  · {note}");
+    }
+    println!(
+        "共 {} 处差异（按路径配对；Ctrl+H 之类的行号口径请看不带 --struct 的输出）",
+        changes
+    );
+    Ok(exit_code(changes, false))
+}
+
+fn struct_kind_of(path: &Path) -> Option<fc_core::structview::Kind> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "json" | "jsonc" | "json5" => Some(fc_core::structview::Kind::Json),
+        "html" | "htm" | "xhtml" => Some(fc_core::structview::Kind::Html),
+        "docx" => Some(fc_core::structview::Kind::Word),
+        _ => None,
     }
 }
 
