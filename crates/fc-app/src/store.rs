@@ -170,6 +170,13 @@ pub struct Saved {
     /// —— `0` 本身是合法值（不留上下文），不能用 `Default` 区分。
     #[serde(default = "default_context")]
     pub context: usize,
+    /// 文件视图的显示范围：`all` / `diff` / `same`。选了「仅差异」之后，
+    /// 下一份文件比较、下次启动都还是「仅差异」——这个工具就是来找不一样的。
+    #[serde(default)]
+    pub line_filter: String,
+    /// 用户在首页改过的快捷键：动作 id → 键位串（`ctrl+r`）。没改的动作不在这里。
+    #[serde(default)]
+    pub keys: std::collections::BTreeMap<String, String>,
 }
 
 fn default_context() -> usize {
@@ -469,6 +476,8 @@ mod tests {
             filter: "*.bak /build".to_string(),
             filter_include: true,
             context: 5,
+            line_filter: "diff".to_string(),
+            keys: Default::default(),
         };
         let text = serde_json::to_string(&saved).unwrap();
         let back: Saved = serde_json::from_str(&text).unwrap();

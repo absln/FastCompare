@@ -29,19 +29,20 @@ mod shellmenu;
 mod store;
 mod theme;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Application, Bounds, ClipboardItem, Context, FocusHandle, Focusable,
-    FontWeight as Weight, KeyDownEvent, MouseButton, ScrollStrategy, SharedString, TitlebarOptions,
-    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, div, img, px,
-    size, uniform_list,
+    FontWeight as Weight, KeyDownEvent, Keystroke, MouseButton, Pixels, ScrollStrategy,
+    SharedString, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
+    WindowControlArea, WindowOptions, div, img, px, size, uniform_list,
 };
 use highlight::{Lang, changed_mask, pieces};
 use model::{LineKind, MAX_ROWS, SectionRow, TreeRow, Verdict, build_rows};
@@ -251,6 +252,15 @@ impl LineFilter {
         }
     }
 
+    /// 存盘用的短名（`session.json` 里就写这个）。
+    fn key(self) -> &'static str {
+        match self {
+            LineFilter::All => "all",
+            LineFilter::Diff => "diff",
+            LineFilter::Same => "same",
+        }
+    }
+
     /// 「忽略次要差异」打开时，只差空白 / 大小写的行算作相同：
     /// 仅差异里不再出现它，仅相同里能看到它 —— 与摘要、目录筛选同一个口径。
     fn matches(self, kind: LineKind, ignore_minor: bool) -> bool {
@@ -261,6 +271,83 @@ impl LineFilter {
             LineFilter::Same => !changed,
         }
     }
+}
+
+/// 这一份文件视图是不是「逐行完全一样」：只有逐行视图才有这个结论，
+/// 图片 / 十六进制 / 表格 / 说明页都不参与「回填目录」。
+fn view_is_identical(view: &FileView) -> bool {
+    match view {
+        FileView::Lines { diff, .. } => diff
+            .lines
+            .iter()
+            .all(|line| !line.kind.is_change() && line.kind != LineKind::Minor),
+        _ => false,
+    }
+}
+
+/// 存盘里那串短名 → 文件视图的显示范围；认不出（老会话文件是空串）就当作没设过。
+fn line_filter_of(key: &str) -> Option<LineFilter> {
+    match key {
+        "all" => Some(LineFilter::All),
+        "diff" => Some(LineFilter::Diff),
+        "same" => Some(LineFilter::Same),
+        _ => None,
+    }
+}
+
+/// 首页「快捷键」里能改的那几个动作：`(id, 说明, 默认键位)`。
+/// id 只用来存盘和查表，改说明文字不影响老配置。
+const KEY_ACTIONS: &[(&str, &str, &str)] = &[
+    ("adopt_right", "当前差异写到右侧", "ctrl+r"),
+    ("adopt_left", "当前差异写到左侧", "ctrl+l"),
+    ("save", "保存改动", "ctrl+s"),
+    ("undo", "撤销", "ctrl+z"),
+    ("redo", "重做", "ctrl+y"),
+    ("find", "查找", "ctrl+f"),
+    ("next_diff", "下一处差异", "f7"),
+    ("prev_diff", "上一处差异", "shift+f7"),
+    ("refresh", "重新比较", "f5"),
+    ("theme", "切换明暗主题", "ctrl+t"),
+    ("pin_line", "手动对齐行（先点左，再点右）", "ctrl+m"),
+];
+
+/// 一个按键 → 存盘用的键位串（`ctrl+shift+f7`）。顺序固定，方便比较。
+fn combo_of(keystroke: &Keystroke) -> String {
+    combo_parts(
+        keystroke.modifiers.control,
+        keystroke.modifiers.alt,
+        keystroke.modifiers.shift,
+        &keystroke.key,
+    )
+}
+
+/// `combo_of` 的本体：三个修饰键 + 键名，拼成 `ctrl+alt+shift+key`。
+fn combo_parts(ctrl: bool, alt: bool, shift: bool, key: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if ctrl {
+        parts.push("ctrl".to_string());
+    }
+    if alt {
+        parts.push("alt".to_string());
+    }
+    if shift {
+        parts.push("shift".to_string());
+    }
+    let key = key.to_lowercase();
+    if key.is_empty() {
+        return String::new();
+    }
+    parts.push(key);
+    parts.join("+")
+}
+
+/// 某个动作的默认键位（表里没写就是空串）。
+fn default_key(id: &str) -> &'static str {
+    KEY_ACTIONS
+        .iter()
+        .find(|(action, ..)| *action == id)
+        .map(|(_, _, keys)| *keys)
+        .unwrap_or("")
 }
 
 /// 目录行上的操作，对应操作条上的按钮。
@@ -461,6 +548,76 @@ fn rule_move(text: &str, cursor: &mut (usize, usize), key: &str, allow_lines: bo
         "end" => *cursor = (line, line_len(line)),
         _ => {}
     }
+}
+
+/// 选区的字节区间：`anchor` 是不动的那端、`caret` 是光标那端；没有选区（或两端重合）就是 None。
+fn rule_sel_span(
+    text: &str,
+    anchor: Option<(usize, usize)>,
+    caret: (usize, usize),
+) -> Option<(usize, usize)> {
+    let anchor = anchor?;
+    let a = rule_offset(text, anchor.0, anchor.1);
+    let b = rule_offset(text, caret.0, caret.1);
+    if a == b {
+        None
+    } else {
+        Some((a.min(b), a.max(b)))
+    }
+}
+
+/// 有选区就先删掉选区、光标落到选区起点；返回到底删没删。
+fn rule_erase_sel(
+    text: &mut String,
+    anchor: &mut Option<(usize, usize)>,
+    cursor: &mut (usize, usize),
+) -> bool {
+    let span = rule_sel_span(text, *anchor, *cursor);
+    *anchor = None;
+    let Some((start, end)) = span else {
+        return false;
+    };
+    text.replace_range(start..end, "");
+    *cursor = rule_line_col(text, start);
+    true
+}
+
+/// 打字 / 粘贴：先吃掉选区再插入（选中的内容会被替换掉，和正常输入框一样）。
+fn rule_typed(
+    text: &mut String,
+    anchor: &mut Option<(usize, usize)>,
+    cursor: &mut (usize, usize),
+    typed: &str,
+) {
+    rule_erase_sel(text, anchor, cursor);
+    rule_insert(text, cursor, typed);
+}
+
+/// 全选：锚点放文首，光标放文末。
+fn rule_select_all(text: &str) -> (Option<(usize, usize)>, (usize, usize)) {
+    (Some((0, 0)), rule_line_col(text, text.len()))
+}
+
+/// 第 `line` 行落在选区里的字符列区间 `[a, b)`：整行都在选区里就返回整行；
+/// 这一行完全没被选到就是 None（渲染时用来画那块蓝色底）。
+fn rule_line_sel(
+    text: &str,
+    anchor: Option<(usize, usize)>,
+    caret: (usize, usize),
+    line: usize,
+) -> Option<(usize, usize)> {
+    let (start, end) = rule_sel_span(text, anchor, caret)?;
+    let (ls, le) = rule_line_span(text, line);
+    let len = text[ls..le].chars().count();
+    if start <= ls && end >= le {
+        return Some((0, len));
+    }
+    if end <= ls || start >= le {
+        return None;
+    }
+    let a = text[ls..start.max(ls)].chars().count();
+    let b = text[ls..end.min(le)].chars().count();
+    if a >= b { None } else { Some((a, b)) }
 }
 
 /// 右键菜单：记下弹出位置、作用的那一行，以及**点在左半栏还是右半栏**。
@@ -1172,8 +1329,18 @@ struct Fcmp {
     /// 过滤规则（通配），一行一条；`pattern::Patterns` 认空格 / 逗号 / 分号 / 换行当分隔符，
     /// 所以老的「一行空格隔开」照样能读，新的写法是可以一行一条地改。
     filter_text: String,
+    /// 首页「快捷键」里改过的键位（动作 id → 键位串）；没改的按 `KEY_ACTIONS` 的默认值。
+    keys: std::collections::BTreeMap<String, String>,
+    /// 正在等用户按键的那个动作 id（首页点过它之后进入这个状态）。
+    key_pick: Option<String>,
     /// 过滤弹层里的光标（行号, 该行内的字符列）：多行规则编辑靠它定位。
     filter_cursor: (usize, usize),
+    /// 过滤弹层的选区锚点（不动的那端）；`None` 表示没选区。
+    /// 有选区时打字 / 退格 / 粘贴都会先吃掉选中的部分，和正常输入框一样。
+    filter_anchor: Option<(usize, usize)>,
+    /// 过滤弹层每一行文字在窗口里的位置：渲染时由 canvas 记下，
+    /// 鼠标点进某一行就能把光标落到点中的那个字符上（而不是永远跳到行尾）。
+    filter_row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// 过滤框的用法：`false` = 命中就排除（默认，gitignore 的读法），
     /// `true` = 只看命中（白名单：写了 `*.rs` 就只留 rs）。
     filter_include: bool,
@@ -1495,7 +1662,11 @@ impl Fcmp {
             last_row_click: None,
             filtering: false,
             filter_text: String::new(),
+            keys: std::collections::BTreeMap::new(),
+            key_pick: None,
             filter_cursor: (0, 0),
+            filter_anchor: None,
+            filter_row_bounds: Rc::new(RefCell::new(Vec::new())),
             filter_include: false,
             ops: Ops::persistent(),
             preview: None,
@@ -1579,6 +1750,12 @@ impl Fcmp {
         if CONTEXT_CHOICES.contains(&app.saved.context) {
             app.context = app.saved.context;
         }
+        // 文件视图的显示范围也跟着上次走：上次选了「仅差异」，这次打开还是「仅差异」。
+        if let Some(filter) = line_filter_of(&app.saved.line_filter) {
+            app.line_filter = filter;
+        }
+        // 首页改过的快捷键也照上次用。
+        app.keys = app.saved.keys.clone();
         // 主题跟着上次的选择走（`light` 才开明色，其余都是暗色）。
         theme::set_light(app.saved.theme == "light");
         // 截图 / 验收用：`FCMP_DEBUG_THEME=light|dark` 直接定住主题。
@@ -1982,6 +2159,160 @@ impl Fcmp {
         cx.notify();
     }
 
+    /// 某个动作现在用的键位：首页改过就用改过的，没改过用默认。
+    fn binding(&self, id: &str) -> String {
+        self.keys
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| default_key(id).to_string())
+    }
+
+    /// 这个键位串对应哪个动作（首页把两个动作改成同一个键位时，按表里靠前的那个走）。
+    fn key_action(&self, combo: &str) -> Option<&'static str> {
+        if combo.is_empty() {
+            return None;
+        }
+        KEY_ACTIONS
+            .iter()
+            .find(|(id, ..)| self.binding(id) == combo)
+            .map(|(id, _, _)| *id)
+    }
+
+    /// 执行一个「可自定义」的动作。返回 false 表示当前上下文用不了，键位继续往下走。
+    fn run_key(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        match id {
+            "adopt_right" => {
+                if !matches!(self.file, Some(FileView::Lines { .. })) {
+                    return false;
+                }
+                if self.sel.is_some() {
+                    self.apply_selection(Side::Right, cx);
+                } else {
+                    self.adopt_current(Side::Right, cx);
+                }
+                true
+            }
+            "adopt_left" => {
+                if !matches!(self.file, Some(FileView::Lines { .. })) {
+                    return false;
+                }
+                if self.sel.is_some() {
+                    self.apply_selection(Side::Left, cx);
+                } else {
+                    self.adopt_current(Side::Left, cx);
+                }
+                true
+            }
+            "save" => {
+                self.save_edits(cx);
+                true
+            }
+            "undo" => {
+                self.undo(cx);
+                true
+            }
+            "redo" => {
+                self.redo(cx);
+                true
+            }
+            "find" => {
+                if !self.findable() {
+                    return false;
+                }
+                if self.find_open {
+                    self.close_find(cx);
+                } else {
+                    self.open_find(false, cx);
+                }
+                true
+            }
+            "next_diff" => {
+                if !matches!(self.file, Some(FileView::Lines { .. })) {
+                    return false;
+                }
+                self.jump_line(true, cx);
+                true
+            }
+            "prev_diff" => {
+                if !matches!(self.file, Some(FileView::Lines { .. })) {
+                    return false;
+                }
+                self.jump_line(false, cx);
+                true
+            }
+            "refresh" => {
+                self.status = "重新扫描…".into();
+                self.start_scan(cx);
+                true
+            }
+            "theme" => {
+                self.toggle_theme(cx);
+                true
+            }
+            "pin_line" => {
+                if !matches!(self.file, Some(FileView::Lines { .. })) {
+                    return false;
+                }
+                self.pin_current_line(cx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 首页「快捷键」里点了某一项之后，等用户按下新键位。
+    /// 返回 true 表示这次按键已经被这次改键吃掉了。
+    fn key_pick_input(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.key_pick.clone() else {
+            return false;
+        };
+        if keystroke.key == "escape" {
+            self.key_pick = None;
+            self.status = "已取消改键".into();
+            cx.notify();
+            return true;
+        }
+        // Backspace / Delete：恢复这个动作的默认键位。
+        if matches!(keystroke.key.as_str(), "backspace" | "delete") {
+            self.keys.remove(&id);
+            self.key_pick = None;
+            let label = KEY_ACTIONS
+                .iter()
+                .find(|(action, ..)| *action == id)
+                .map(|(_, label, _)| *label)
+                .unwrap_or(id.as_str());
+            self.status = format!("「{label}」已恢复默认：{}", default_key(&id)).into();
+            self.persist();
+            cx.notify();
+            return true;
+        }
+        let combo = combo_of(keystroke);
+        if combo.is_empty() {
+            return true;
+        }
+        // 同一个键位只能挂一个动作：撞上了就提示，不偷偷把别人顶掉。
+        if let Some((other, label, _)) = KEY_ACTIONS
+            .iter()
+            .find(|(action, ..)| *action != id && self.binding(action) == combo)
+        {
+            let _ = other;
+            self.status = format!("{combo} 已经给了「{label}」，换一个键位，或先把它改掉").into();
+            cx.notify();
+            return true;
+        }
+        self.keys.insert(id.clone(), combo.clone());
+        self.key_pick = None;
+        let label = KEY_ACTIONS
+            .iter()
+            .find(|(action, ..)| *action == id)
+            .map(|(_, label, _)| *label)
+            .unwrap_or(id.as_str());
+        self.status = format!("「{label}」已改成 {combo}").into();
+        self.persist();
+        cx.notify();
+        true
+    }
+
     /// 顶栏「右键菜单」：装 / 卸资源管理器里的两个动词（只写 HKCU）。
     fn toggle_menu(&mut self, cx: &mut Context<Self>) {
         let result = if self.menu_installed {
@@ -2155,6 +2486,10 @@ impl Fcmp {
             filter: self.filter_text.clone(),
             filter_include: self.filter_include,
             context: self.context,
+            // 文件视图的「全部 / 仅差异 / 仅相同」也记住，下次打开别的文件照旧。
+            line_filter: self.line_filter.key().to_string(),
+            // 首页改过的快捷键也一起存。
+            keys: self.keys.clone(),
         });
     }
 
@@ -2476,6 +2811,7 @@ impl Fcmp {
                             cx.listener(|this, _event, window, cx| {
                                 this.filter_text.clear();
                                 this.filter_cursor = (0, 0);
+                                this.filter_anchor = None;
                                 this.filtering = true;
                                 this.rebuild_rows();
                                 this.persist();
@@ -2494,6 +2830,7 @@ impl Fcmp {
                     let line = rule_lines(&this.filter_text).len().saturating_sub(1);
                     let end = rule_line_span(&this.filter_text, line).1;
                     this.filter_cursor = rule_line_col(&this.filter_text, end);
+                    this.filter_anchor = None;
                     window.focus(&this.focus);
                     cx.notify();
                 }),
@@ -2546,59 +2883,175 @@ impl Fcmp {
         for (ix, line) in lines.iter().enumerate() {
             let focused = ix == active;
             let chars: Vec<char> = line.chars().collect();
+            let len = chars.len();
             let col = if focused {
-                self.filter_cursor.1.min(chars.len())
+                self.filter_cursor.1.min(len)
             } else {
-                chars.len()
+                len
             };
-            let before: String = chars[..col].iter().collect();
-            let after: String = chars[col..].iter().collect();
+            // 这一行落在选区里的字符列；没有选区、或者这一行没被选到就是 None。
+            let sel = if focused {
+                rule_line_sel(
+                    &self.filter_text,
+                    self.filter_anchor,
+                    self.filter_cursor,
+                    ix,
+                )
+            } else {
+                None
+            };
+            // 光标画成一根竖条（不再夹一个 `▏` 字符进去），空行也一定看得见。
+            let caret = || {
+                div()
+                    .w(px(1.5))
+                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .bg(rgb(ACCENT))
+                    .into_any_element()
+            };
+            let piece = |from: usize, to: usize| -> AnyElement {
+                div()
+                    .flex_shrink_0()
+                    .child(SharedString::from(
+                        chars[from..to].iter().collect::<String>(),
+                    ))
+                    .into_any_element()
+            };
+            // 选中的那一段：蓝底，和系统文本框的选中色一个观感。
+            let picked = |from: usize, to: usize| -> AnyElement {
+                div()
+                    .flex_shrink_0()
+                    .rounded_sm()
+                    .bg(rgb(0x2f4f7a))
+                    .child(SharedString::from(
+                        chars[from..to].iter().collect::<String>(),
+                    ))
+                    .into_any_element()
+            };
+            let empty = line.trim().is_empty();
             let mut body = div()
                 .flex()
                 .items_center()
                 .min_w_0()
                 .whitespace_nowrap()
                 .text_xs()
-                .text_color(rgb(if line.trim().is_empty() { DIM } else { FG }));
-            if line.trim().is_empty() {
-                body = body.child(SharedString::from(
-                    "新规则：*.bak、/build、!keep.txt、size>1M…".to_string(),
-                ));
-            } else {
-                if !before.is_empty() {
-                    body = body.child(SharedString::from(before));
-                }
+                .text_color(rgb(if empty { DIM } else { FG }));
+            if empty {
+                // 空行：光标照画（此前这里只有灰字提示，看着像「没有输入光标」）。
                 if focused {
-                    body = body.child(div().text_color(rgb(ACCENT)).child("▏"));
+                    body = body.child(caret());
+                    // 占位提示只画在光标那一行，空白行多了也不会满屏灰字。
+                    body = body.child(div().text_color(rgb(DIM)).child(SharedString::from(
+                        "一行一条规则：*.bak、/build、!keep.txt、size>1M…",
+                    )));
                 }
-                if !after.is_empty() {
-                    body = body.child(SharedString::from(after));
+            } else {
+                match sel {
+                    None => {
+                        if col > 0 {
+                            body = body.child(piece(0, col));
+                        }
+                        body = body.child(caret());
+                        if col < len {
+                            body = body.child(piece(col, len));
+                        }
+                    }
+                    Some((a, b)) if col <= a => {
+                        if a > 0 {
+                            body = body.child(piece(0, a));
+                        }
+                        body = body.child(caret());
+                        body = body.child(picked(a, b));
+                        if b < len {
+                            body = body.child(piece(b, len));
+                        }
+                    }
+                    Some((a, b)) => {
+                        if a > 0 {
+                            body = body.child(piece(0, a));
+                        }
+                        body = body.child(picked(a, b));
+                        if col > b {
+                            body = body.child(piece(b, col));
+                        }
+                        body = body.child(caret());
+                        if col < len {
+                            body = body.child(piece(col, len));
+                        }
+                    }
                 }
             }
+            // 渲染时把这一行文字的位置记下来：点进这一行才能把光标落到点中的字符上。
+            let store = self.filter_row_bounds.clone();
             list = list.child(
                 div()
                     .id(SharedString::from(format!("filter-rule-{ix}")))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if focused { ACCENT } else { BORDER }))
-                    .bg(rgb(if focused { FIELD_ACTIVE } else { FIELD }))
+                    .px_1()
+                    .py_0p5()
+                    // 整块规则框是一支多行文本框，行只是它里面的行：行自己不画边框、不铺底色。
+                    .when(focused, |this| this.rounded_sm().bg(gpui::rgba(0xffffff0a)))
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener({
-                            let at = chars.len();
-                            move |this, _event, window, cx| {
-                                cx.stop_propagation();
-                                this.filtering = true;
-                                this.filter_cursor = (ix, at);
-                                window.focus(&this.focus);
-                                cx.notify();
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.filtering = true;
+                            let len = rule_lines(&this.filter_text)
+                                .get(ix)
+                                .map(|line| line.chars().count())
+                                .unwrap_or(0);
+                            // 点到第几个字符：拿这一行文字的渲染位置量横向偏移。
+                            let hit = this.filter_row_bounds.borrow().get(ix).copied();
+                            let col = match hit {
+                                Some(bounds) => {
+                                    let text = rule_lines(&this.filter_text)
+                                        .get(ix)
+                                        .copied()
+                                        .unwrap_or("")
+                                        .to_string();
+                                    if text.is_empty() {
+                                        0
+                                    } else {
+                                        let rel = event.position.x - bounds.origin.x;
+                                        let rel = if rel < px(0.0) { px(0.0) } else { rel };
+                                        let runs = [gpui::TextRun {
+                                            len: text.len(),
+                                            font: gpui::font(".SystemUIFont"),
+                                            color: rgb(FG).into(),
+                                            background_color: None,
+                                            underline: None,
+                                            strikethrough: None,
+                                        }];
+                                        let layout = window.text_system().layout_line(
+                                            &text,
+                                            px(12.0),
+                                            &runs,
+                                            None,
+                                        );
+                                        let at = layout.closest_index_for_x(rel).min(text.len());
+                                        text[..at].chars().count()
+                                    }
+                                }
+                                None => len,
+                            };
+                            if event.click_count >= 2 {
+                                // 双击：整行选中（复制粘贴靠它）。
+                                this.filter_anchor = Some((ix, 0));
+                                this.filter_cursor = (ix, len);
+                            } else if event.modifiers.shift && this.filter_anchor.is_some() {
+                                this.filter_cursor = (ix, col);
+                            } else if event.modifiers.shift {
+                                this.filter_anchor = Some(this.filter_cursor);
+                                this.filter_cursor = (ix, col);
+                            } else {
+                                this.filter_anchor = None;
+                                this.filter_cursor = (ix, col);
                             }
+                            window.focus(&this.focus);
+                            cx.notify();
                         }),
                     )
                     .child(
@@ -2609,7 +3062,31 @@ impl Fcmp {
                             .text_color(rgb(DIM))
                             .child(SharedString::from(format!("{}", ix + 1))),
                     )
-                    .child(div().flex_1().min_w_0().overflow_hidden().child(body))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .relative()
+                            .overflow_hidden()
+                            .child(body)
+                            .child(
+                                gpui::canvas(
+                                    move |bounds, _window, _cx| {
+                                        let mut all = store.borrow_mut();
+                                        if all.len() <= ix {
+                                            all.resize(ix + 1, bounds);
+                                        }
+                                        all[ix] = bounds;
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w_full()
+                                .h_full(),
+                            ),
+                    )
                     .child(
                         div()
                             .id(SharedString::from(format!("filter-rule-del-{ix}")))
@@ -2636,6 +3113,7 @@ impl Fcmp {
                                     this.filter_text = kept.join("\n");
                                     let line = ix.min(kept.len() - 1);
                                     this.filter_cursor = (line, 0);
+                                    this.filter_anchor = None;
                                     this.filtering = true;
                                     this.rebuild_rows();
                                     this.persist();
@@ -2696,7 +3174,7 @@ impl Fcmp {
                                         div()
                                             .text_sm()
                                             .text_color(rgb(FG))
-                                            .child("文件过滤（通配）· 一行一条"),
+                                            .child("文件过滤（通配）· 一行一条规则"),
                                     )
                                     .child(div().text_xs().text_color(rgb(DIM)).child(
                                         SharedString::from(format!("{} 条", lines.len())),
@@ -2738,13 +3216,22 @@ impl Fcmp {
                             ),
                     )
                     .child(
+                        // 一支多行文本框：一行一条规则，回车换行，Tab 不抢焦点。
                         div()
                             .id("filter-rules")
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_0p5()
+                            .px_2()
+                            .py_2()
+                            .min_h(px(96.0))
                             .max_h(px(320.0))
                             .overflow_y_scroll()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(FIELD))
+                            .cursor_text()
                             .child(list),
                     )
                     .child(
@@ -2764,7 +3251,7 @@ impl Fcmp {
                                     .text_color(rgb(FG))
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(0x2a2f38)))
-                                    .child("+ 新增一行")
+                                    .child("＋ 新规则")
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _event, window, cx| {
@@ -2772,6 +3259,7 @@ impl Fcmp {
                                             let line = rule_lines(&this.filter_text).len();
                                             this.filter_text.push('\n');
                                             this.filter_cursor = (line, 0);
+                                            this.filter_anchor = None;
                                             this.filtering = true;
                                             this.rebuild_rows();
                                             window.focus(&this.focus);
@@ -2830,6 +3318,7 @@ impl Fcmp {
             self.filter_text.clear();
         }
         self.filter_cursor = (0, 0);
+        self.filter_anchor = None;
         self.rebuild_rows();
         self.persist();
         cx.notify();
@@ -4277,7 +4766,6 @@ impl Fcmp {
         self.hex_start = 0;
         self.line_focus = 0;
         self.sel = None;
-        self.line_filter = LineFilter::All;
         self.open_gaps.clear();
         self.heat = None;
         self.file = None;
@@ -4374,7 +4862,6 @@ impl Fcmp {
         self.hex_start = 0;
         self.line_focus = 0;
         self.sel = None;
-        self.line_filter = LineFilter::All;
         self.open_gaps.clear();
         let (Some(session), rel) = (self.session.as_ref(), row.rel.clone()) else {
             return;
@@ -4454,11 +4941,20 @@ impl Fcmp {
                     return;
                 }
                 let summary = view.summary_with(this.ignore_minor);
-                this.status = match this.pending_note.take() {
-                    Some(note) => note,
+                // 两边真的逐行一样（没有被忽略规则抹掉的差异）：回到目录时这行就是「相同」。
+                let identical = view_is_identical(&view)
+                    && !this.ignore_ws
+                    && !this.ignore_case
+                    && !this.ignore_minor;
+                let kept = this.pending_note.take();
+                this.status = match &kept {
+                    Some(note) => note.clone(),
                     None => summary.into(),
                 };
                 this.install_view(view);
+                if identical {
+                    this.note_file_same(kept.is_none(), cx);
+                }
                 this.kick_sheet_counts(cx);
                 this.debug_after_load(cx);
                 this.x_shift = 0.0;
@@ -5208,6 +5704,36 @@ impl Fcmp {
                 .into();
                 return cx.notify();
             }
+        }
+        cx.notify();
+    }
+
+    /// 文本视图比完发现两边内容一致：把结论回填进目录会话（祖先目录顺带重算），
+    /// 「仅差异」下这行、以及因此变干净的目录立刻不在了。`quiet` 为真时不改写状态行
+    /// （刚写完盘的那次重读要留住写回提示）。
+    fn note_file_same(&mut self, quiet: bool, cx: &mut Context<Self>) {
+        if self.pair {
+            return;
+        }
+        let Some(rel) = self.selected.clone() else {
+            return;
+        };
+        // 本来就算相同的行不用再折腾（每份文件重读都会走到这里）。
+        if self
+            .rows
+            .iter()
+            .any(|row| row.rel == rel && row.verdict == Verdict::Same)
+        {
+            return;
+        }
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        session.mark_content_same(&rel);
+        self.rebuild_rows();
+        if !quiet {
+            self.status =
+                format!("「{rel}」两边内容一致：目录里按相同处理，「仅差异」下不再列出").into();
         }
         cx.notify();
     }
@@ -8451,40 +8977,51 @@ impl Fcmp {
         }
     }
 
+    /// 竖向概览条：贴在文本列表右边，像编辑器里的 minimap。
+    /// 整份文件的差异分布 + 点哪跳哪 + 视口带（现在看的是哪一段）。
+    /// 早先横在列表顶上，内容一长就不好瞄，改到右边。
     fn overview_strip(
         &self,
         rows: &[SectionRow],
         diff: &model::FileDiff,
-        width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        const BAR_W: f32 = 12.0;
         let total = diff.lines.len().max(1);
         let bands = Self::hunk_bands(rows, diff);
         let here = self.current_band(&bands);
-        // 光标落在相同行时也点一下「离这儿最近的那一处」，用半透明强调色，跟
-        // 「你正停在这一段里」的实心蓝分开（r46）。
+        // 光标停在相同行时，离它最近的那一段用半透明强调色（r46）。
         let near = if here.is_none() {
             self.nearest_band(rows, &bands)
         } else {
             None
         };
-        // 用 flex 排刻度：段前垫一块空 div 占位。不用 absolute —— 绝对定位的子元素
-        // 压在外层上，外层那个点击区域就吃不到事件了。
+        // 高度取上一帧量到的（canvas prepaint 记的）；第一帧还没量到就按 600 估。
+        let height = self
+            .band_geom
+            .get()
+            .map(|(_, h)| h)
+            .filter(|h| *h > 40.0)
+            .unwrap_or(600.0);
         let mut strip = div()
             .id("overview-strip")
+            .relative()
             .flex()
-            .items_center()
-            .w_full()
-            .h(px(9.0))
+            .flex_col()
+            .w(px(BAR_W))
+            .h_full()
             .flex_shrink_0()
+            .bg(rgb(0x14171c))
+            .border_l_1()
+            .border_color(rgb(BORDER))
             .cursor_pointer();
         let mut cursor = 0.0_f32;
         for (at, band) in bands.iter().enumerate() {
             // 按整份文件的行走比例，折叠 / 展开 / 「仅差异」筛选都不影响分布。
-            let left = band.lo as f32 / total as f32 * width;
-            let bar = ((band.hi + 1 - band.lo) as f32 / total as f32 * width).max(3.0);
-            if left > cursor {
-                strip = strip.child(div().w(px(left - cursor)).h_full());
+            let top = band.lo as f32 / total as f32 * height;
+            let bar = ((band.hi + 1 - band.lo) as f32 / total as f32 * height).max(3.0);
+            if top > cursor {
+                strip = strip.child(div().w_full().h(px(top - cursor)).flex_shrink_0());
             }
             let color = if Some(at) == here {
                 rgb(ACCENT)
@@ -8493,33 +9030,26 @@ impl Fcmp {
             } else {
                 rgb(band.kind.color())
             };
-            // 悬停信息：不用点下去就知道这是第几处、第几行、什么性质（r44）。
             let no = diff
                 .lines
                 .get(band.lo)
                 .and_then(|line| line.left_no.or(line.right_no));
             let tip = Self::band_tip(at, bands.len(), no, band.kind);
-            // 离开时用它判「状态行是不是还停在这次悬停写的文案上」。
             let tip_key = tip.clone();
-            // 热区撑到整条高度（9 px），里面才是 6 px 的彩条：3 px 宽的刻度也能停住。
             strip = strip.child(
                 div()
                     .id(("band-tip", at))
-                    .w(px(bar))
-                    .h(px(9.0))
+                    .w_full()
+                    .h(px(bar))
                     .flex_shrink_0()
-                    .flex()
-                    .items_center()
+                    .px(px(2.0))
                     .hover(|style| style.bg(gpui::rgba(0xffffff22)))
-                    // r45：信息写在状态行，不再用内建 tooltip —— tooltip 从指针右下 11×9 px
-                    // 处弹出，箭头正好压住开头两个字，看不全。
+                    // 信息写在状态行，不用内建 tooltip（tooltip 会压住开头几个字）。
                     .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                         if *hovered {
                             if this.hover_band == Some(at) {
                                 return;
                             }
-                            // 先存下原文，只在「从无到有」时存，避免相邻刻度来回擦
-                            // 把已经改过的状态当成原文存下来。
                             if this.hover_band.is_none() {
                                 this.status_hold = Some(this.status.clone());
                             }
@@ -8527,11 +9057,8 @@ impl Fcmp {
                             this.status = tip.clone().into();
                             cx.notify();
                         } else if this.hover_band == Some(at) {
-                            // 移到相邻刻度时，旧元素的 false 可能后到：只认「自己还挂着」的那次。
                             this.hover_band = None;
                             if let Some(prev) = this.status_hold.take() {
-                                // 悬停期间要是有别的事改写了状态行（跳段、保存…），
-                                // 就别拿悬停前的旧文案盖回去。
                                 if this.status.as_ref() == tip_key {
                                     this.status = prev;
                                 }
@@ -8539,162 +9066,25 @@ impl Fcmp {
                             cx.notify();
                         }
                     }))
-                    .child(div().w_full().h(px(6.0)).bg(color).rounded_sm()),
+                    .child(div().w_full().h_full().bg(color).rounded_sm()),
             );
-            cursor = left + bar;
+            cursor = top + bar;
         }
         strip = strip.child(div().flex_1());
-        let strip = strip
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
-                    let frac = (f32::from(event.position.x) / width).clamp(0.0, 1.0);
-                    // 概览条按文件行走比例，落点也换算成文件行。
-                    let file_pos = ((frac * total as f32).round() as usize).min(total - 1);
-                    // 按下就开始一次拖动：后面的移动交给窗口级监听（r48），指针
-                    // 拖出这 13 px 也照样跟手。
-                    this.band_drag = true;
-                    this.band_drag_len = this.visible_rows().len();
-                    // 落点紧贴着某个查找命中（约 6 px 以内）就先跳那个命中（r50）：
-                    // 黄细刻又窄又细，用户瞄着它点，落点基本就在那一行附近。
-                    let tol = ((6.0 / width.max(1.0)) * total as f32).ceil() as usize;
-                    if let Some(idx) = Self::nearest_hit(&this.find_hits, file_pos, tol.max(1)) {
-                        this.find_goto(idx, cx);
-                        return;
-                    }
-                    this.goto_band(file_pos, cx);
-                }),
-            )
-            // 概览条自己吃掉了滚轮，指针停在它上面滚轮就不动了（r46 修）。这里接过来
-            // 按行转发给列表：一格滚轮 ≈ 3 行，像素级滚动按 20 px 折一行。
-            .on_scroll_wheel(
-                cx.listener(|this, event: &gpui::ScrollWheelEvent, _window, cx| {
-                    let rows = this.visible_rows();
-                    if rows.len() < 2 {
-                        return;
-                    }
-                    let lines = match event.delta {
-                        gpui::ScrollDelta::Lines(p) => p.y,
-                        gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 20.0,
-                    };
-                    if lines.abs() < 0.01 {
-                        return;
-                    }
-                    // 滚轮向前（delta 为正）是把内容往回拉，顶部行号要减小。
-                    // 顶部行取列表这一帧实际铺出来的首行（`line_view`）—— 公开 API 里
-                    // 没有能用的「当前顶行」（`logical_scroll_top_index` 只在测试特性下开）。
-                    // delta 本身就是行数（实测一格滚轮 `Lines(y=-27)`），别再乘倍数。
-                    // 这里全程用列表下标（表头钉住时列表比 visible_rows() 少几行）。
-                    let listed = rows.len().saturating_sub(this.list_skip.get());
-                    let top = this.line_view.0 as f32;
-                    let target = (top - lines)
-                        .round()
-                        .clamp(0.0, listed.saturating_sub(1) as f32)
-                        as usize;
-                    this.line_scroll.scroll_to_item(target, ScrollStrategy::Top);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            );
-        // 视口带：单独一行放在刻度下面，不叠在刻度上 —— 绝对定位的子元素会
-        // 抢走那一块的点击，点上去就没反应了（r42 踩过一次）。
-        let mut view_row = div()
-            .flex()
-            .items_center()
-            .w_full()
-            .h(px(4.0))
-            .flex_shrink_0()
-            .bg(rgb(0x14171c));
-        match self.view_span(rows) {
-            Some((top, bottom)) => {
-                let left = (top as f32 / total as f32 * width).min(width);
-                let wide = ((bottom + 1 - top) as f32 / total as f32 * width)
-                    .max(6.0)
-                    .min(width - left);
-                if left > 0.0 {
-                    view_row = view_row.child(div().w(px(left)).h_full());
-                }
-                view_row = view_row.child(
-                    div()
-                        .w(px(wide))
-                        .h_full()
-                        .flex_shrink_0()
-                        // 正拖着概览条时用实心强调色，松手回到半透明（r48）。
-                        .bg(if self.band_drag {
-                            rgb(ACCENT)
-                        } else {
-                            gpui::rgba(0x8ab4ff88)
-                        })
-                        .rounded_sm(),
-                );
-                view_row = view_row.child(div().flex_1());
-            }
-            None => view_row = view_row.child(div().flex_1()),
-        }
-        // 查找命中在概览条上也标出来（r50）：连续命中合成一条黄细刻，一眼看出
-        // 「这个词散在整份文件的哪些地方」，点一下直接跳到最近的那个命中。
-        let mut hit_row = None;
-        if !self.find_hits.is_empty() {
-            let mut runs: Vec<(usize, usize)> = Vec::new();
-            for &ix in &self.find_hits {
-                match runs.last_mut() {
-                    Some((_, hi)) if *hi + 1 == ix => *hi = ix,
-                    _ => runs.push((ix, ix)),
-                }
-            }
-            let mut row = div()
-                .id("overview-hits")
-                .flex()
-                .items_center()
-                .w_full()
-                .h(px(4.0))
-                .flex_shrink_0()
-                .cursor_pointer();
-            let mut hcursor = 0.0_f32;
-            for (lo, hi) in &runs {
-                let left = *lo as f32 / total as f32 * width;
-                let bar = ((hi + 1 - lo) as f32 / total as f32 * width).max(2.0);
-                if left > hcursor {
-                    row = row.child(div().w(px(left - hcursor)).h_full());
-                }
-                row = row.child(
-                    div()
-                        .w(px(bar))
-                        .h(px(4.0))
-                        .flex_shrink_0()
-                        .bg(rgb(0xc9a227))
-                        .rounded_sm(),
-                );
-                hcursor = left + bar;
-            }
-            row = row.child(div().flex_1()).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
-                    let frac = (f32::from(event.position.x) / width).clamp(0.0, 1.0);
-                    let file_pos = ((frac * total as f32).round() as usize).min(total - 1);
-                    // 命中行上不做容差判断：点在哪都跳到离落点最近的那个命中。
-                    if let Some(idx) = Self::nearest_hit(&this.find_hits, file_pos, usize::MAX) {
-                        this.find_goto(idx, cx);
-                    }
-                }),
-            );
-            hit_row = Some(row);
-        }
-        // 概览条几何 + 拖动跟踪（r48）：prepaint 记下这条在窗口里的位置，paint
-        // 阶段注册窗口级「按住移动」和「松开」监听 —— 元素级事件一出这条 13 px
-        // 就没了，只有窗口级监听才能让拖动跟手。canvas 自己不生成 hitbox，压在
-        // 上面也不会抢走刻度和条身的点击。
+        // 视口带 + 查找命中：canvas 自己画。canvas 不生成 hitbox，点击照样落到条身上。
         let geom_pre = self.band_geom.clone();
         let geom_paint = self.band_geom.clone();
-        let me = cx.entity();
+        let view = self.view_span(rows);
+        let hits = self.find_hits.clone();
         let dragging = self.band_drag;
         let drag_rows = self.band_drag_len;
+        let me = cx.entity();
         let tracker = gpui::canvas(
             move |bounds, _window, _cx| {
                 let top = f32::from(bounds.origin.y);
-                let height = f32::from(bounds.size.height);
-                if height > 0.0 {
-                    geom_pre.set(Some((top, height)));
+                let h = f32::from(bounds.size.height);
+                if h > 0.0 {
+                    geom_pre.set(Some((top, h)));
                 }
             },
             move |_bounds, _state, window, _cx| {
@@ -8704,8 +9094,6 @@ impl Fcmp {
                 let geom = geom_paint.clone();
                 let mover = me.clone();
                 window.on_mouse_event(move |event: &gpui::MouseMoveEvent, _phase, _window, cx| {
-                    // 松开后平台不再报 move，用「这次 move 没按着」当兜底：
-                    // 万一 MouseUp 事件没送到，也不会一直跟着鼠标滚。
                     if !event.dragging() {
                         mover.update(cx, |this, cx| {
                             if this.band_drag {
@@ -8744,22 +9132,101 @@ impl Fcmp {
         .top_0()
         .left_0()
         .size_full();
-        let mut wrap = div()
-            .id("overview-wrap")
-            .relative()
-            .flex()
-            .flex_col()
-            .w_full()
-            .flex_shrink_0()
-            .bg(rgb(0x14171c))
-            .border_b_1()
-            .border_color(rgb(BORDER))
+        let painter = gpui::canvas(
+            |_bounds, _window, _cx| {},
+            move |bounds, _state, window, _cx| {
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                if h <= 0.0 || w <= 0.0 {
+                    return;
+                }
+                let mut slab = |lo: usize, hi: usize, color: gpui::Rgba, min: f32| {
+                    let y = lo as f32 / total as f32 * h;
+                    let bh = ((hi + 1 - lo) as f32 / total as f32 * h)
+                        .max(min)
+                        .min(h - y);
+                    if bh <= 0.0 {
+                        return;
+                    }
+                    let rect = gpui::Bounds {
+                        origin: gpui::point(bounds.origin.x, bounds.origin.y + px(y)),
+                        size: gpui::size(px(w), px(bh)),
+                    };
+                    window.paint_quad(gpui::fill(rect, color));
+                };
+                // 查找命中：黄细刻，点一下就跳最近的那个命中（r50）。
+                for &ix in &hits {
+                    slab(ix, ix, gpui::rgba(0xc9a227cc), 2.0);
+                }
+                // 视口带：正拖着概览条时实心强调色，松手回到半透明（r48）。
+                if let Some((a, b)) = view {
+                    slab(a, b, gpui::rgba(0x8ab4ff66), 6.0);
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        strip
             .child(tracker)
-            .child(strip);
-        if let Some(row) = hit_row {
-            wrap = wrap.child(row);
-        }
-        wrap.child(view_row).into_any_element()
+            .child(painter)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                    let total = match this.file.as_ref() {
+                        Some(FileView::Lines { diff, .. }) => diff.lines.len().max(1),
+                        _ => 1,
+                    };
+                    let Some((top, h)) = this.band_geom.get() else {
+                        return;
+                    };
+                    if h <= 0.0 {
+                        return;
+                    }
+                    // 概览条按文件行走比例，落点也换算成文件行。
+                    let frac = ((f32::from(event.position.y) - top) / h).clamp(0.0, 1.0);
+                    let file_pos = ((frac * total as f32).round() as usize).min(total - 1);
+                    // 按下就开始一次拖动：后面的移动交给窗口级监听（r48）。
+                    this.band_drag = true;
+                    this.band_drag_len = this.visible_rows().len();
+                    // 落点紧贴着某个查找命中就先跳那个命中（r50）。
+                    let tol = ((6.0 / h.max(1.0)) * total as f32).ceil() as usize;
+                    if let Some(idx) = Self::nearest_hit(&this.find_hits, file_pos, tol.max(1)) {
+                        this.find_goto(idx, cx);
+                        return;
+                    }
+                    this.goto_band(file_pos, cx);
+                }),
+            )
+            // 概览条自己吃掉滚轮，指针停在它上面滚轮就不动了（r46 修）。
+            // 接过来按行转发给列表：一格滚轮 ≈ 3 行，像素级滚动按 20 px 折一行。
+            .on_scroll_wheel(
+                cx.listener(|this, event: &gpui::ScrollWheelEvent, _window, cx| {
+                    let rows = this.visible_rows();
+                    if rows.len() < 2 {
+                        return;
+                    }
+                    let lines = match event.delta {
+                        gpui::ScrollDelta::Lines(p) => p.y,
+                        gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 20.0,
+                    };
+                    if lines.abs() < 0.01 {
+                        return;
+                    }
+                    // 滚轮向前（delta 为正）是把内容往回拉，顶部行号要减小。
+                    let listed = rows.len().saturating_sub(this.list_skip.get());
+                    let top = this.line_view.0 as f32;
+                    let target = (top - lines)
+                        .round()
+                        .clamp(0.0, listed.saturating_sub(1) as f32)
+                        as usize;
+                    this.line_scroll.scroll_to_item(target, ScrollStrategy::Top);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
     }
 
     /// 概览条拖动落点 → 视觉行号（r48）。`y` 是窗口坐标，`top` / `height` 是
@@ -11575,6 +12042,7 @@ impl Fcmp {
             self.right_path = right;
             self.filter_text = filter;
             self.filter_cursor = (0, 0);
+            self.filter_anchor = None;
             if moved {
                 self.sync_tab();
                 self.reset_compare();
@@ -12364,6 +12832,49 @@ impl Fcmp {
         }
     }
 
+    /// 把「只有一侧有内容」的连续差异段从那一侧整段删掉：段首那枚箭头干的就是这件事，
+    /// 一次写盘（不是一行一写），写完全部按新内容重读。
+    fn delete_run(&mut self, diff_ix: usize, held: Side, cx: &mut Context<Self>) {
+        self.line_menu = None;
+        let span = {
+            let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+                return;
+            };
+            let Some(line) = diff.lines.get(diff_ix) else {
+                return;
+            };
+            let kind = line.kind;
+            if !matches!(kind, LineKind::Added | LineKind::Removed) {
+                return;
+            }
+            let mut start = diff_ix;
+            while start > 0 && diff.lines[start - 1].kind == kind {
+                start -= 1;
+            }
+            let mut end = diff_ix;
+            while end + 1 < diff.lines.len() && diff.lines[end + 1].kind == kind {
+                end += 1;
+            }
+            let no_of = |line: &model::DiffLine| match held {
+                Side::Left => line.left_no,
+                Side::Right => line.right_no,
+            };
+            Some((no_of(line), no_of(&diff.lines[end])))
+        };
+        let Some((Some(first), Some(last))) = span else {
+            self.status = "这一段在那一侧没有内容".into();
+            cx.notify();
+            return;
+        };
+        let label = if held == Side::Left { "左" } else { "右" };
+        let note = if first == last {
+            format!("删掉了{label}侧第 {first} 行")
+        } else {
+            format!("删掉了{label}侧第 {first}–{last} 行")
+        };
+        self.write_span(held, first - 1, last, Vec::new(), note, true, cx);
+    }
+
     /// 行级增删：在这一行下方插一空行（`insert`）或删掉这一行。
     /// `text` 是这一行要一起写进去的新文本（编辑态 Ctrl+Enter 用），`None` 表示照原样。
     fn edit_row(
@@ -12737,6 +13248,11 @@ impl Fcmp {
         //   L3 全局层：Ctrl+R/L、F7、F5、Ctrl+U、Ctrl+Z 等
         // ================================================================
 
+        // 首页点了「快捷键」里的某一项之后，下一枚按键就是这个动作的新键位。
+        if self.key_pick_input(keystroke, cx) {
+            return;
+        }
+
         // ---- L0 模态层 ----
         // F1 速查本质是「看」的界面，开着就吞掉除 F1 / Esc 以外的所有键。
         if self.help_open {
@@ -12914,11 +13430,81 @@ impl Fcmp {
             return self.edit_key(keystroke, cx);
         }
 
-        // 过滤框输入中：只认自己的键。Ctrl+A 留给文本（不变成目录全选），
-        // Ctrl+Z / Ctrl+Y 也不许穿到磁盘撤销上去（BUG-18）。
+        // 过滤框输入中：只认自己的键（Ctrl+A 留给文本，不变成目录全选；
+        // Ctrl+Z / Ctrl+Y 也不许穿到磁盘撤销上去（BUG-18））。
         // 规则是「一行一条」：Enter 换行、↑↓ 走行、←→ / Home / End 走光标，
         // 每次改动立刻重扫目录，不用关窗口才生效。
+        // 既然是个文本框，就得有文本框该有的一切：Shift 拉选区、Ctrl+A 全选、
+        // Ctrl+C/X/V 走系统剪贴板、打字 / 退格 / 粘贴先吃掉选区、Shift+点选一段。
         if self.filtering {
+            let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
+            let shift = keystroke.modifiers.shift;
+            if ctrl {
+                match keystroke.key.as_str() {
+                    "a" => {
+                        let (anchor, cursor) = rule_select_all(&self.filter_text);
+                        self.filter_anchor = anchor;
+                        self.filter_cursor = cursor;
+                        cx.notify();
+                        return;
+                    }
+                    "c" => {
+                        let text = match rule_sel_span(
+                            &self.filter_text,
+                            self.filter_anchor,
+                            self.filter_cursor,
+                        ) {
+                            Some((a, b)) => self.filter_text[a..b].to_string(),
+                            // 没选区就整份复制：规则表本来就常要贴到别处去。
+                            None => self.filter_text.clone(),
+                        };
+                        if !text.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            self.status = "过滤规则已复制到剪贴板".into();
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    "x" => {
+                        if let Some((a, b)) =
+                            rule_sel_span(&self.filter_text, self.filter_anchor, self.filter_cursor)
+                        {
+                            let cut = self.filter_text[a..b].to_string();
+                            cx.write_to_clipboard(ClipboardItem::new_string(cut));
+                            self.filter_text.replace_range(a..b, "");
+                            self.filter_cursor = rule_line_col(&self.filter_text, a);
+                            self.filter_anchor = None;
+                            self.rebuild_rows();
+                            self.status = "过滤规则已剪切".into();
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "v" => {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                            if !text.is_empty() {
+                                rule_typed(
+                                    &mut self.filter_text,
+                                    &mut self.filter_anchor,
+                                    &mut self.filter_cursor,
+                                    &text,
+                                );
+                                self.rebuild_rows();
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
+                    "enter" => {
+                        self.filtering = false;
+                        self.persist();
+                        cx.notify();
+                        return;
+                    }
+                    _ => return,
+                }
+            }
             let changed = match keystroke.key.as_str() {
                 "escape" => {
                     self.filtering = false;
@@ -12926,41 +13512,66 @@ impl Fcmp {
                     cx.notify();
                     return;
                 }
-                "enter" if keystroke.modifiers.control => {
-                    self.filtering = false;
-                    self.persist();
-                    cx.notify();
-                    return;
-                }
                 "enter" => {
-                    rule_insert(&mut self.filter_text, &mut self.filter_cursor, "\n");
+                    rule_typed(
+                        &mut self.filter_text,
+                        &mut self.filter_anchor,
+                        &mut self.filter_cursor,
+                        "\n",
+                    );
                     true
                 }
                 "backspace" => {
-                    rule_backspace(&mut self.filter_text, &mut self.filter_cursor);
+                    if !rule_erase_sel(
+                        &mut self.filter_text,
+                        &mut self.filter_anchor,
+                        &mut self.filter_cursor,
+                    ) {
+                        rule_backspace(&mut self.filter_text, &mut self.filter_cursor);
+                    }
                     true
                 }
                 "delete" => {
-                    rule_delete(&mut self.filter_text, &mut self.filter_cursor);
+                    if !rule_erase_sel(
+                        &mut self.filter_text,
+                        &mut self.filter_anchor,
+                        &mut self.filter_cursor,
+                    ) {
+                        rule_delete(&mut self.filter_text, &mut self.filter_cursor);
+                    }
                     true
                 }
                 "left" | "right" | "up" | "down" | "home" | "end" => {
+                    let old = self.filter_cursor;
                     rule_move(
                         &self.filter_text,
                         &mut self.filter_cursor,
                         &keystroke.key,
                         true,
                     );
+                    // Shift + 方向键：从原来那端拉出一块选区；不按 Shift 就散掉选区。
+                    if shift {
+                        if self.filter_anchor.is_none() {
+                            self.filter_anchor = Some(old);
+                        }
+                    } else {
+                        self.filter_anchor = None;
+                    }
                     cx.notify();
                     false
                 }
                 _ => {
-                    if keystroke.modifiers.control || keystroke.modifiers.alt {
+                    if keystroke.modifiers.alt {
                         return;
                     }
                     match typed_text(keystroke) {
                         Some(text) => {
-                            rule_insert(&mut self.filter_text, &mut self.filter_cursor, &text);
+                            rule_typed(
+                                &mut self.filter_text,
+                                &mut self.filter_anchor,
+                                &mut self.filter_cursor,
+                                &text,
+                            );
                             true
                         }
                         None => false,
@@ -13195,6 +13806,15 @@ impl Fcmp {
             self.status = "已取消同步（没有写任何文件）".into();
             cx.notify();
             return;
+        }
+
+        // 用户自定义键位：先按首页那张表查一遍（默认值就是原来的键位，不改也一样）。
+        // 查不到就继续往下走原来的硬编码分支，老按键不会被这次改动弄丢。
+        let combo = combo_of(keystroke);
+        if let Some(action) = self.key_action(&combo) {
+            if self.run_key(action, cx) {
+                return;
+            }
         }
 
         // Ctrl+A：目录视图里选上所有文件；文本视图里选上当前可见的全部行（便于整屏应用）。
@@ -14549,6 +15169,8 @@ impl Fcmp {
                     move |this, cx| {
                         this.line_filter = filter;
                         this.line_focus = 0;
+                        // 记住这次的选择：下一份文件比较、下次启动都按它来。
+                        this.persist();
                         cx.notify();
                     },
                     cx,
@@ -15014,6 +15636,83 @@ impl Fcmp {
 
     /// 比较标签页：同时开多个比较，点标题切换，× 关掉，「+」新建。
     /// 主页：左边新建入口（文件夹 / 归档 / 空白比较），右边会话列表。
+    /// 首页「快捷键」那一栏：每行一个动作，右边是可点的键位药丸。
+    /// 点一下进入改键态（再按一枚键就改过去），Backspace 恢复默认。
+    fn key_rows(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (id, label, _) in KEY_ACTIONS {
+            let now = self.binding(id);
+            let custom = self.keys.contains_key(*id);
+            let picking = self.key_pick.as_deref() == Some(*id);
+            let id_owned = id.to_string();
+            let label_owned = label.to_string();
+            let shown = if picking {
+                "按下新键位…".to_string()
+            } else {
+                now.clone()
+            };
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(rgb(FG))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(SharedString::from(label_owned.clone())),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("home-key-{id}")))
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(if picking { ACCENT } else { BORDER }))
+                            .bg(rgb(if picking { FIELD_ACTIVE } else { FIELD }))
+                            .text_xs()
+                            .text_color(rgb(if picking { ACCENT } else { FG }))
+                            .cursor_pointer()
+                            .hover(|style| style.border_color(rgb(ACCENT)))
+                            .child(SharedString::from(shown))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.key_pick = Some(id_owned.clone());
+                                    this.status = format!(
+                                        "按下「{label_owned}」的新键位；Backspace 恢复默认，Esc 取消"
+                                    )
+                                    .into();
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(10.0))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(SharedString::from(if custom { "*" } else { "" })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .children(rows)
+            .into_any_element()
+    }
+
     fn home_view(&self, cx: &mut Context<Self>) -> AnyElement {
         // 一张「新建比较」卡片：点一下就走对应动作。
         let card = |id: &'static str,
@@ -15450,7 +16149,13 @@ impl Fcmp {
                                                 }),
                                             ),
                                     ),
-                            ),
+                            )
+                            // 快捷键：和上面几项同一个设置区，点键位就能改。
+                            .child(div().h(px(1.0)).w_full().bg(rgb(BORDER)).my_1())
+                            .child(div().text_xs().text_color(rgb(DIM)).child(
+                                "快捷键（点一下键位，再按新键；Backspace 恢复默认，Esc 取消）",
+                            ))
+                            .child(self.key_rows(cx)),
                     ),
             )
             .child(
@@ -16556,57 +17261,108 @@ impl Fcmp {
     fn file_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // 文本比较同样用两个等宽半栏（按窗口宽度算死），中线落在窗口正中。
         let half_w = ((f32::from(window.viewport_size().width) - 1.0) / 2.0).max(320.0);
-        let body = match &self.file {
-            None => div()
-                .p_4()
-                .text_sm()
-                .text_color(rgb(DIM))
-                .child("正在读取…")
-                .into_any_element(),
-            Some(FileView::Note(text)) => div()
-                .p_4()
-                .text_sm()
-                .text_color(rgb(DIM))
-                .child(SharedString::from(text.clone()))
-                .into_any_element(),
-            Some(FileView::Lines { diff, .. }) if diff.lines.is_empty() => div()
-                .p_4()
-                .text_sm()
-                .text_color(rgb(DIM))
-                .child("空文件")
-                .into_any_element(),
-            Some(FileView::Lines { diff, .. }) => {
-                let rows = self.visible_rows();
-                if rows.is_empty() {
-                    div()
-                        .p_4()
-                        .text_sm()
-                        .text_color(rgb(DIM))
-                        .child(SharedString::from(format!(
-                            "当前筛选（{}）下没有行",
-                            self.line_filter.label()
-                        )))
-                        .into_any_element()
-                } else {
-                    // 概览条压在列表上方：整份文件的差异分布 + 点哪跳哪。
-                    let strip = self.overview_strip(&rows, diff, half_w * 2.0 + 1.0, cx);
-                    let find_bar = if self.find_open {
-                        self.find_bar(cx)
-                    } else {
-                        div().into_any_element()
-                    };
-                    // 表格模式：表头钉在顶上，列表里那几行让掉（不再重复画）。
-                    let (sticky, list_skip) = self.table_head(&rows, half_w, cx);
-                    self.list_skip.set(list_skip);
-                    let listed = rows.len().saturating_sub(list_skip);
-                    div()
+        let body =
+            match &self.file {
+                None => div()
+                    .p_4()
+                    .text_sm()
+                    .text_color(rgb(DIM))
+                    .child("正在读取…")
+                    .into_any_element(),
+                Some(FileView::Note(text)) => div()
+                    .p_4()
+                    .text_sm()
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(text.clone()))
+                    .into_any_element(),
+                Some(FileView::Lines { diff, .. }) if diff.lines.is_empty() => div()
+                    .p_4()
+                    .text_sm()
+                    .text_color(rgb(DIM))
+                    .child("空文件")
+                    .into_any_element(),
+                Some(FileView::Lines { diff, .. }) => {
+                    {
+                        let rows = self.visible_rows();
+                        if rows.is_empty() {
+                            div()
+                                .p_4()
+                                .text_sm()
+                                .text_color(rgb(DIM))
+                                .child(SharedString::from(format!(
+                                    "当前筛选（{}）下没有行",
+                                    self.line_filter.label()
+                                )))
+                                .into_any_element()
+                        } else {
+                            // 概览条贴在列表右边（竖向 minimap）：差异分布 + 点哪跳哪。
+                            let strip = self.overview_strip(&rows, diff, cx);
+                            // 多行选中时的整段同步条：选中一段文本 = 一个比较块，
+                            // 两个按钮把这块整体写到对面（和 Ctrl+L / Ctrl+R 同一条路）。
+                            let sel_bar = if self.sel.is_some() {
+                                let pill =
+                                    |label: &'static str, side: Side, cx: &mut Context<Self>| {
+                                        div()
+                                            .id(SharedString::from(format!("sel-sync-{label}")))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(rgb(BORDER))
+                                            .bg(rgb(FIELD))
+                                            .text_xs()
+                                            .text_color(rgb(FG))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(0x2a2f38)))
+                                            .child(label)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _event, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.apply_selection(side, cx);
+                                                }),
+                                            )
+                                            .into_any_element()
+                                    };
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .bg(rgb(FIELD_ACTIVE))
+                                    .border_b_1()
+                                    .border_color(rgb(BORDER))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(DIM))
+                                            .child(SharedString::from(self.selection_note())),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(pill("← 同步到左侧", Side::Left, cx))
+                                    .child(pill("同步到右侧 →", Side::Right, cx))
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            };
+                            let find_bar = if self.find_open {
+                                self.find_bar(cx)
+                            } else {
+                                div().into_any_element()
+                            };
+                            // 表格模式：表头钉在顶上，列表里那几行让掉（不再重复画）。
+                            let (sticky, list_skip) = self.table_head(&rows, half_w, cx);
+                            self.list_skip.set(list_skip);
+                            let listed = rows.len().saturating_sub(list_skip);
+                            div()
                         .flex()
                         .flex_col()
                         .h_full()
                         .w_full()
                         .min_w_0()
+                        .child(sel_bar)
                         .child(find_bar)
-                        .child(strip)
                         .when_some(sticky, |this, header| {
                             this.child(
                                 div()
@@ -16617,120 +17373,136 @@ impl Fcmp {
                             )
                         })
                         .child(
-                            uniform_list(
-                                "lines",
-                                listed,
-                                cx.processor(move |this, range: Range<usize>, _window, cx| {
-                                    let mut items = Vec::with_capacity(range.len());
-                                    let rows = this.visible_rows();
-                                    // 列表这一帧铺了哪几行 —— 概览条下面那条视口带照这个画。
-                                    // 但 gpui 每帧还会用 `0..1` 探一次行高（measure_item），那不是视口，
-                                    // 照它记会把视口一直算成第 0 行，所以单行的那次不记。
-                                    if range.len() > 1 && this.line_view != (range.start, range.end)
-                                    {
-                                        this.line_view = (range.start, range.end);
-                                        cx.notify();
-                                    }
-                                    if !matches!(this.file, Some(FileView::Lines { .. })) {
-                                        return items;
-                                    }
-                                    for pos in range {
-                                        if let Some(row) =
-                                            this.row_at(&rows, pos + list_skip, half_w, cx)
-                                        {
-                                            items.push(row);
-                                        }
-                                    }
-                                    items
-                                }),
-                            )
-                            .track_scroll(self.line_scroll.clone())
-                            .flex_1()
-                            .min_h_0()
-                            .into_any_element(),
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .min_w_0()
+                                .child(
+                                    uniform_list(
+                                        "lines",
+                                        listed,
+                                        cx.processor(move |this, range: Range<usize>, _window, cx| {
+                                            let mut items = Vec::with_capacity(range.len());
+                                            let rows = this.visible_rows();
+                                            // 列表这一帧铺了哪几行 —— 概览条上那条视口带照这个画。
+                                            // 但 gpui 每帧还会用 `0..1` 探一次行高（measure_item），
+                                            // 那不是视口，照它记会把视口一直算成第 0 行，所以单行的那次不记。
+                                            if range.len() > 1
+                                                && this.line_view != (range.start, range.end)
+                                            {
+                                                this.line_view = (range.start, range.end);
+                                                cx.notify();
+                                            }
+                                            if !matches!(this.file, Some(FileView::Lines { .. })) {
+                                                return items;
+                                            }
+                                            for pos in range {
+                                                if let Some(row) = this.row_at(
+                                                    &rows,
+                                                    pos + list_skip,
+                                                    half_w,
+                                                    cx,
+                                                ) {
+                                                    items.push(row);
+                                                }
+                                            }
+                                            items
+                                        }),
+                                    )
+                                    .track_scroll(self.line_scroll.clone())
+                                    .flex_1()
+                                    .min_h_0()
+                                    .min_w_0()
+                                    .into_any_element(),
+                                )
+                                .child(strip),
                         )
                         .into_any_element()
-                }
-            }
-            .into_any_element(),
-            Some(FileView::Grid(data)) => self.grid_view(data, half_w, cx),
-            Some(FileView::Sheet(sheet)) if sheet.cells.is_empty() => div()
-                .p_4()
-                .text_sm()
-                .text_color(rgb(DIM))
-                .child("两张表没有单元格差异")
-                .into_any_element(),
-            Some(FileView::Sheet(sheet)) => {
-                // 多张工作表时顶上那排标签说了算：列表只铺当前这张表的差异格。
-                let only = (self.sheet_names.len() >= 2)
-                    .then(|| self.sheet_names.get(self.sheet_index).cloned())
-                    .flatten();
-                let pick: Vec<usize> = sheet
-                    .cells
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, delta)| {
-                        only.as_ref()
-                            .is_none_or(|name| delta.sheet.trim() == name.trim())
-                    })
-                    .map(|(ix, _)| ix)
-                    .collect();
-                let count = pick.len();
-                let list = uniform_list(
-                    "cells",
-                    count,
-                    cx.processor(move |this, range: Range<usize>, _window, _cx| {
-                        let mut items = Vec::with_capacity(range.len());
-                        let Some(FileView::Sheet(sheet)) = this.file.as_ref() else {
-                            return items;
-                        };
-                        for pos in range {
-                            let Some(ix) = pick.get(pos).copied() else {
-                                continue;
-                            };
-                            if let Some(delta) = sheet.cells.get(ix) {
-                                items.push(sheet_row(ix, delta));
-                            }
                         }
-                        items
-                    }),
-                )
-                .h_full();
-                let mut col = div().flex().flex_col().h_full().w_full().min_w_0();
-                if let Some(tabs) = self.sheet_tabs(cx) {
-                    col = col.child(tabs);
-                }
-                col.child(div().flex_1().min_h_0().child(list))
+                    }
                     .into_any_element()
-            }
-            Some(FileView::Image { left, right }) => image_view(self, left, right, cx),
-            Some(FileView::Hex(hex)) => div()
-                .flex()
-                .flex_col()
-                .size_full()
-                .child(hex_header(hex, cx))
-                .child(
-                    uniform_list(
-                        "hex",
-                        hex.rows.len(),
-                        cx.processor(|this, range: Range<usize>, _window, _cx| {
+                }
+                Some(FileView::Grid(data)) => self.grid_view(data, half_w, cx),
+                Some(FileView::Sheet(sheet)) if sheet.cells.is_empty() => div()
+                    .p_4()
+                    .text_sm()
+                    .text_color(rgb(DIM))
+                    .child("两张表没有单元格差异")
+                    .into_any_element(),
+                Some(FileView::Sheet(sheet)) => {
+                    // 多张工作表时顶上那排标签说了算：列表只铺当前这张表的差异格。
+                    let only = (self.sheet_names.len() >= 2)
+                        .then(|| self.sheet_names.get(self.sheet_index).cloned())
+                        .flatten();
+                    let pick: Vec<usize> = sheet
+                        .cells
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, delta)| {
+                            only.as_ref()
+                                .is_none_or(|name| delta.sheet.trim() == name.trim())
+                        })
+                        .map(|(ix, _)| ix)
+                        .collect();
+                    let count = pick.len();
+                    let list = uniform_list(
+                        "cells",
+                        count,
+                        cx.processor(move |this, range: Range<usize>, _window, _cx| {
                             let mut items = Vec::with_capacity(range.len());
-                            let Some(FileView::Hex(hex)) = this.file.as_ref() else {
+                            let Some(FileView::Sheet(sheet)) = this.file.as_ref() else {
                                 return items;
                             };
-                            for ix in range {
-                                if let Some(row) = hex.rows.get(ix) {
-                                    items.push(hex_row(row));
+                            for pos in range {
+                                let Some(ix) = pick.get(pos).copied() else {
+                                    continue;
+                                };
+                                if let Some(delta) = sheet.cells.get(ix) {
+                                    items.push(sheet_row(ix, delta));
                                 }
                             }
                             items
                         }),
                     )
-                    .flex_1()
-                    .min_h_0(),
-                )
-                .into_any_element(),
-        };
+                    .h_full();
+                    let mut col = div().flex().flex_col().h_full().w_full().min_w_0();
+                    if let Some(tabs) = self.sheet_tabs(cx) {
+                        col = col.child(tabs);
+                    }
+                    col.child(div().flex_1().min_h_0().child(list))
+                        .into_any_element()
+                }
+                Some(FileView::Image { left, right }) => image_view(self, left, right, cx),
+                Some(FileView::Hex(hex)) => div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .child(hex_header(hex, cx))
+                    .child(
+                        uniform_list(
+                            "hex",
+                            hex.rows.len(),
+                            cx.processor(|this, range: Range<usize>, _window, _cx| {
+                                let mut items = Vec::with_capacity(range.len());
+                                let Some(FileView::Hex(hex)) = this.file.as_ref() else {
+                                    return items;
+                                };
+                                for ix in range {
+                                    if let Some(row) = hex.rows.get(ix) {
+                                        items.push(hex_row(row));
+                                    }
+                                }
+                                items
+                            }),
+                        )
+                        .flex_1()
+                        .min_h_0(),
+                    )
+                    .into_any_element(),
+            };
 
         div()
             .flex()
@@ -17958,9 +18730,21 @@ impl Fcmp {
         // 指向有内容那侧的箭头，点它就把对面这一行**删掉**，两边立刻一样。
         // 这和段首那枚「把这段写到对面」正好是一对反向操作：一个是把行补过去，
         // 一个是不补、直接把多出来的行去掉。
+        // 一个「只有一侧有内容」的连续差异段只挂**一枚**按钮，挂在段首那一行：
+        // 点一次把整段从有内容的那一侧抹掉，两边就一样了。早先是一行一枚，
+        // 一段 30 行的纯新增就挂 30 个箭头，满屏都是按钮，反倒看不清哪段是哪段。
+        let run_head = |ix: usize| -> bool {
+            match self.file.as_ref() {
+                Some(FileView::Lines { diff, .. }) => match diff.lines.get(ix) {
+                    Some(line) => ix == 0 || diff.lines[ix - 1].kind != line.kind,
+                    None => false,
+                },
+                _ => true,
+            }
+        };
         let one_sided: Option<(usize, Side)> = match (left_ix, right_ix) {
-            (Some(ix), None) => Some((ix, Side::Left)),
-            (None, Some(ix)) => Some((ix, Side::Right)),
+            (Some(ix), None) if run_head(ix) => Some((ix, Side::Left)),
+            (None, Some(ix)) if run_head(ix) => Some((ix, Side::Right)),
             _ => None,
         };
         // 段内应用槽（R1-1）：每段差异的第一行、各自栏位的**行首**挂一枚箭头，指哪边就
@@ -18301,7 +19085,7 @@ impl Fcmp {
                     if (held == Side::Left && in_right_chip)
                         || (held == Side::Right && in_left_chip)
                     {
-                        this.edit_row(ix, held, false, None, cx);
+                        this.delete_run(ix, held, cx);
                         return;
                     }
                 }
@@ -19635,6 +20419,30 @@ fn span_for(
 mod tests {
     use super::*;
     use crate::model::{DiffLine, FileDiff, LineKind, SectionRow};
+
+    #[test]
+    fn combos_are_written_in_a_fixed_order() {
+        assert_eq!(combo_parts(true, false, false, "r"), "ctrl+r");
+        assert_eq!(combo_parts(false, false, true, "F7"), "shift+f7");
+        assert_eq!(combo_parts(true, true, true, "Left"), "ctrl+alt+shift+left");
+        assert_eq!(combo_parts(false, false, false, "F5"), "f5");
+        assert_eq!(combo_parts(false, false, false, ""), "");
+    }
+
+    #[test]
+    fn every_action_has_a_default_and_no_two_share_one() {
+        for (id, label, keys) in KEY_ACTIONS {
+            assert!(!keys.is_empty(), "{id}「{label}」没写默认键位");
+            assert_eq!(default_key(id), *keys);
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for (id, ..) in KEY_ACTIONS {
+            let keys = default_key(id);
+            assert!(!seen.contains(&keys), "默认键位 {keys} 给了两个动作");
+            seen.push(keys);
+        }
+        assert_eq!(default_key("nothing"), "", "表里没有的动作就是没键位");
+    }
 
     fn line(kind: LineKind) -> DiffLine {
         DiffLine {

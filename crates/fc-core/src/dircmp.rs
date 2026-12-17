@@ -914,6 +914,14 @@ impl DirSession {
         self.content_from_cache = from_cache;
     }
 
+    /// 界面把一份文件逐行比完、结论是「两边内容真的一样」时回填：
+    /// 把这行记成内容相同，再把所有目录的结论重算一遍 —— 某个目录里
+    /// 最后一份差异被抹平之后，那个目录在「仅差异」里也就该整条消失了。
+    pub fn mark_content_same(&mut self, rel: &str) {
+        self.content.insert(rel.to_string(), true);
+        self.index_directories();
+    }
+
     /// Walk the union tree bottom-up and give every folder a size/mtime verdict.
     /// 统计与目录结论全部基于元数据 + 已缓存的逐字节结论，不读文件内容。
     fn index_directories(&mut self) {
