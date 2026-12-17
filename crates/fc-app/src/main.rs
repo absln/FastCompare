@@ -6150,7 +6150,7 @@ impl Fcmp {
             }
             None => {
                 self.bookmarks.push((side, no, rel));
-                self.status = format!("已加书签：第 {no} 行（F8 跳下一个）").into();
+                self.status = format!("已加书签：第 {no} 行（F8 下一个 · Shift+F8 上一个）").into();
             }
         }
         bookmarks::save(&self.bookmarks);
@@ -7189,7 +7189,7 @@ impl Fcmp {
     /// 不做成按钮塞进工具栏（那行早就满了），只留 F1 这一个口子；工具栏上那个 `?`
     /// 只是给不知道 F1 的人一条路。
     fn help_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
-        let groups: [(&str, &[(&str, &str)]); 4] = [
+        let groups: [(&str, &[(&str, &str)]); 5] = [
             (
                 "找差异",
                 &[
@@ -7197,27 +7197,35 @@ impl Fcmp {
                     ("下一个 / 上一个书签", "F8 / Shift+F8"),
                     ("给当前行挂 / 摘书签", "Ctrl+F2"),
                     ("下一个 / 上一个查找命中", "F3 / Shift+F3"),
+                    (
+                        "下一对 / 上一对差异文件",
+                        "Alt+↓ / Alt+↑（在目录里找下一个有差异的文件）",
+                    ),
                 ],
             ),
             (
-                "写回",
+                "写回与编辑",
                 &[
-                    ("当前这处写到右侧", "Ctrl+R"),
-                    ("当前这处写到左侧", "Ctrl+L"),
+                    ("当前这处写到右侧 / 左侧", "Ctrl+R / Ctrl+L"),
                     (
                         "使两侧相同（先确认再写）",
                         "Ctrl+Shift+R/L（或 Ctrl+Alt+R/L）",
                     ),
                     ("手动对齐一对行", "Ctrl+M"),
-                    ("保存行编辑", "Ctrl+S"),
-                    ("撤销 / 重做", "Ctrl+Z / Ctrl+Y"),
+                    ("编辑这一行 / 保存", "Enter（或右键「编辑」）/ Ctrl+S"),
+                    (
+                        "行编辑：下方插一行 / 删掉这一行",
+                        "Ctrl+Enter / Ctrl+Shift+K",
+                    ),
+                    ("撤销 / 重做", "Ctrl+Z / Ctrl+Shift+Z（或 Ctrl+Y）"),
                 ],
             ),
             (
                 "查找与视图",
                 &[
-                    ("查找 / 替换", "Ctrl+F / Ctrl+H"),
+                    ("查找 / 替换", "Ctrl+F / Ctrl+H（Esc 收起）"),
                     ("表格：网格 / 文本视图互换", "Ctrl+G"),
+                    ("网格：整块横向滚动", "Ctrl+← / Ctrl+→"),
                     ("重新扫描这一对", "F5"),
                     ("左右对调", "Ctrl+U"),
                     ("关掉弹层 / 取消确认", "Esc"),
@@ -7225,11 +7233,25 @@ impl Fcmp {
                 ],
             ),
             (
+                "目录与标签",
+                &[
+                    ("选上一行 / 下一行", "↑ / ↓（Shift 连选，Ctrl+A 全选）"),
+                    ("和选中的那一行开新比较", "空格（Compare to）"),
+                    ("打开 / 展开这一行", "Enter"),
+                    ("重命名 / 新建文件夹", "F2 / Ctrl+Shift+N"),
+                    ("路径框：改完比较 / 放弃", "Enter / Esc（Tab 换到另一侧）"),
+                    ("拖文件或文件夹进来", "落左半栏进左侧、落右半栏进右侧"),
+                ],
+            ),
+            (
                 "鼠标",
                 &[
                     ("这一段写到右 / 左", "差异行行尾的 → / ←"),
-                    ("在新标签打开对比", "双击目录里的行"),
-                    ("整段写回 / 排除 / 复制路径", "行上右键"),
+                    ("打开文件比较 / 展开目录", "双击目录里的行"),
+                    (
+                        "排除 / 复制路径 / 在本侧改名…",
+                        "行上右键（只作用于点的那一侧）",
+                    ),
                     (
                         "表格网格：选格 / 框选",
                         "单击 / Shift+单击，Ctrl+C 复制成 TSV",
@@ -9006,63 +9028,61 @@ impl Fcmp {
             keystroke.modifiers.alt
         ));
 
-        // F1：一页键位速查（R2-1）。再按一次、Esc、点遮罩都关。
-        if keystroke.key == "f1" {
-            self.help_open = !self.help_open;
-            cx.notify();
-            return;
-        }
-        if self.help_open && keystroke.key == "escape" {
-            self.help_open = false;
-            cx.notify();
-            return;
-        }
+        // ================================================================
+        // 按键分发有明确的层，先到先得，下层拿不到：改顺序时只改这里的分段，
+        // 不要把某层的关键分支挪到别的层里去（BUG-17 / BUG-18 就是顺序错位）。
+        //   L0 模态层：速查、各种菜单与下拉、输入弹窗、表格设置、会话改名、预览
+        //   L1 文本输入层：行内编辑、过滤框、路径框、查找条
+        //   L2 视图层：网格按键、查找 / 书签快捷键、列表上下键
+        //   L3 全局层：Ctrl+R/L、F7、F5、Ctrl+U、Ctrl+Z 等
+        // ================================================================
 
-        // Ctrl+G：表格在「网格 / 文本」两种视图间切（R3）。
-        if keystroke.modifiers.control && keystroke.key == "g" {
-            return self.toggle_grid(cx);
-        }
-
-        // 网格视图里：方向键移格、Ctrl+C 复制成 TSV、F7 跳差异。
-        if matches!(self.file, Some(FileView::Grid(_))) && self.line_edit.is_none() {
-            let grid_key = match keystroke.key.as_str() {
-                "left" | "right" | "up" | "down" | "f7" => true,
-                "c" if keystroke.modifiers.control => true,
-                _ => false,
-            };
-            if grid_key {
-                // Ctrl+左右＝整块横向滚动（表格列多时比拖条快）。
-                if keystroke.modifiers.control && matches!(keystroke.key.as_str(), "left" | "right")
-                {
-                    let cols = self.grid_cols_now();
-                    let step = if keystroke.key == "left" { -80.0 } else { 80.0 };
-                    let total: f32 = cols.iter().sum();
-                    self.grid_x = (self.grid_x + step).clamp(0.0, total);
-                    cx.notify();
-                    return;
-                }
-                match keystroke.key.as_str() {
-                    "left" => return self.grid_move(0, -1, cx),
-                    "right" => return self.grid_move(0, 1, cx),
-                    "up" => return self.grid_move(-1, 0, cx),
-                    "down" => return self.grid_move(1, 0, cx),
-                    "f7" => return self.grid_next_diff(!keystroke.modifiers.shift, cx),
-                    _ => return self.grid_copy(cx),
-                }
+        // ---- L0 模态层 ----
+        // F1 速查本质是「看」的界面，开着就吞掉除 F1 / Esc 以外的所有键。
+        if self.help_open {
+            if matches!(keystroke.key.as_str(), "f1" | "escape") {
+                self.help_open = false;
+                cx.notify();
             }
+            return;
+        }
+        if keystroke.key == "f1" && !keystroke.modifiers.control && !keystroke.modifiers.alt {
+            self.help_open = true;
+            cx.notify();
+            return;
         }
 
-        // 网格里这几个键归文本视图（写回 / 替换 / 手动对齐只作用在行上）：说清楚，别静默。
-        // 查找不在此列 —— 网格自己按单元格找（见 find_apply 的 Grid 分支）。
-        if matches!(self.file, Some(FileView::Grid(_)))
-            && keystroke.modifiers.control
-            && matches!(keystroke.key.as_str(), "h" | "r" | "l" | "m")
-        {
-            self.status = "写回 / 替换 / 手动对齐在文本视图里：Ctrl+G 切过去".into();
-            return cx.notify();
+        // 文件行右键菜单：只在 Esc 时收起，其余键归菜单自己（不往下穿）。
+        if self.line_menu.is_some() {
+            if keystroke.key == "escape" {
+                self.line_menu = None;
+                cx.notify();
+            }
+            return;
+        }
+        // 标题栏/工具栏菜单、筛选下拉、语言下拉：同上。
+        if self.menu.is_some() {
+            if keystroke.key == "escape" {
+                return self.close_menu(cx);
+            }
+            return;
+        }
+        if self.filter_menu.is_some() {
+            if keystroke.key == "escape" {
+                self.filter_menu = None;
+                cx.notify();
+            }
+            return;
+        }
+        if self.lang_menu.is_some() {
+            if keystroke.key == "escape" {
+                self.lang_menu = None;
+                cx.notify();
+            }
+            return;
         }
 
-        // 输入弹窗（新建文件夹 / 重命名）开着时，按键都归它。
+        // 输入弹窗（新建文件夹 / 重命名）：按键全归它。
         if self.prompt.is_some() {
             match keystroke.key.as_str() {
                 "enter" => self.commit_prompt(cx),
@@ -9091,13 +9111,239 @@ impl Fcmp {
             return;
         }
 
-        // Ctrl+Shift+N：新建文件夹。
+        // 表格设置弹层：Tab 换一格、回车重比、Esc 关掉。
+        if self.table_open {
+            match keystroke.key.as_str() {
+                "escape" => {
+                    self.table_open = false;
+                    cx.notify();
+                }
+                "enter" => self.commit_table_settings(cx),
+                "tab" => {
+                    self.table_field = 1 - self.table_field.min(1);
+                    cx.notify();
+                }
+                "backspace" => {
+                    if self.table_field == 0 {
+                        self.table_key_text.pop();
+                    } else {
+                        self.table_tol_text.pop();
+                    }
+                    cx.notify();
+                }
+                _ => {
+                    if let Some(text) = typed_text(keystroke) {
+                        // 只收数字和小数点：主键列是整数，容差可以有小数。
+                        let filtered: String = if self.table_field == 0 {
+                            text.chars().filter(|ch| ch.is_ascii_digit()).collect()
+                        } else {
+                            text.chars()
+                                .filter(|ch| ch.is_ascii_digit() || *ch == '.')
+                                .collect()
+                        };
+                        if !filtered.is_empty() {
+                            if self.table_field == 0 {
+                                self.table_key_text.push_str(&filtered);
+                            } else {
+                                self.table_tol_text.push_str(&filtered);
+                            }
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // 会话改名：和「保存当前比较」共用 `name_text` 当输入框。
+        if self.renaming.is_some() {
+            match keystroke.key.as_str() {
+                "enter" => return self.commit_rename(cx),
+                "escape" => {
+                    self.renaming = None;
+                    self.name_text.clear();
+                    cx.notify();
+                    return;
+                }
+                "backspace" => {
+                    self.name_text.pop();
+                    cx.notify();
+                    return;
+                }
+                _ => {
+                    if let Some(text) = typed_text(keystroke) {
+                        self.name_text.push_str(&text);
+                        cx.notify();
+                    }
+                    return;
+                }
+            }
+        }
+
+        // 会话面板：起名字的时候按键归输入框，否则只接 Esc 关闭。
+        if self.show_sessions {
+            if self.naming {
+                match keystroke.key.as_str() {
+                    "enter" => {
+                        let name = self.name_text.clone();
+                        return self.save_current_session(name, cx);
+                    }
+                    "escape" => {
+                        self.naming = false;
+                        self.name_text.clear();
+                        cx.notify();
+                        return;
+                    }
+                    "backspace" => {
+                        self.name_text.pop();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {
+                        if let Some(text) = typed_text(keystroke) {
+                            self.name_text.push_str(&text);
+                            cx.notify();
+                        }
+                        return;
+                    }
+                }
+            }
+            if keystroke.key == "escape" {
+                self.show_sessions = false;
+                cx.notify();
+            }
+            return;
+        }
+
+        // 预览浮层：Esc 关掉，别的键放过去也没意义，一并吞掉。
+        if self.preview.is_some() {
+            if keystroke.key == "escape" {
+                self.preview = None;
+                cx.notify();
+            }
+            return;
+        }
+
+        // ---- L1 文本输入层 ----
+        // 行内编辑：按键全归编辑框（Ctrl+S 由 edit_key 自己接）。
+        if self.line_edit.is_some() {
+            return self.edit_key(keystroke, cx);
+        }
+
+        // 过滤框输入中：只认自己的键。Ctrl+A 留给文本（不变成目录全选），
+        // Ctrl+Z / Ctrl+Y 也不许穿到磁盘撤销上去（BUG-18）。
+        if self.filtering {
+            match keystroke.key.as_str() {
+                "escape" | "enter" => {
+                    self.filtering = false;
+                    // 关闭时把规则与用法一起记下来，下次启动照旧。
+                    self.persist();
+                    cx.notify();
+                }
+                "backspace" => {
+                    self.filter_text.pop();
+                    self.rebuild_rows();
+                    cx.notify();
+                }
+                _ => {
+                    if keystroke.modifiers.control || keystroke.modifiers.alt {
+                        return;
+                    }
+                    if let Some(text) = typed_text(keystroke) {
+                        self.filter_text.push_str(&text);
+                        self.rebuild_rows();
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+
+        // 路径框输入中（含整条选中）：回车开比、Esc 放弃、Tab 换边、Ctrl+V 粘贴。
+        if self.editing.is_some() {
+            self.path_key(keystroke, window, cx);
+            return;
+        }
+
+        // 查找条开着：除它自己的快捷键，按键都归输入框。
+        if self.find_open && self.findable() {
+            return self.find_key(keystroke, cx);
+        }
+
+        // ---- L2 视图层 ----
+        // Ctrl+G：表格在「网格 / 文本」两种视图间切（R3）。
+        if keystroke.modifiers.control && !keystroke.modifiers.alt && keystroke.key == "g" {
+            return self.toggle_grid(cx);
+        }
+
+        // 网格视图里：方向键移格、Ctrl+C 复制成 TSV、F7 跳差异。
+        if matches!(self.file, Some(FileView::Grid(_))) && self.line_edit.is_none() {
+            let grid_key = match keystroke.key.as_str() {
+                // F7 带 Ctrl / Alt 时不归网格（那些组合键在别处有别的意思）。
+                "f7" => !keystroke.modifiers.control && !keystroke.modifiers.alt,
+                "left" | "right" | "up" | "down" => true,
+                "c" if keystroke.modifiers.control => true,
+                _ => false,
+            };
+            if grid_key {
+                // Ctrl+左右＝整块横向滚动（表格列多时比拖条快）。
+                if keystroke.modifiers.control && matches!(keystroke.key.as_str(), "left" | "right")
+                {
+                    let cols = self.grid_cols_now();
+                    let step = if keystroke.key == "left" { -80.0 } else { 80.0 };
+                    let total: f32 = cols.iter().sum();
+                    self.grid_x = (self.grid_x + step).clamp(0.0, total);
+                    cx.notify();
+                    return;
+                }
+                match keystroke.key.as_str() {
+                    "left" => return self.grid_move(0, -1, cx),
+                    "right" => return self.grid_move(0, 1, cx),
+                    "up" => return self.grid_move(-1, 0, cx),
+                    "down" => return self.grid_move(1, 0, cx),
+                    "f7" => return self.grid_next_diff(!keystroke.modifiers.shift, cx),
+                    _ => return self.grid_copy(cx),
+                }
+            }
+        }
+
+        // 网格里 Ctrl+H：查找条照开、替换行照展开，只是真正「替换」得在文本视图做
+        // （网格按单元格画，替换要改行文本）。别把用户这一步弹回去（BUG-19）。
+        if matches!(self.file, Some(FileView::Grid(_)))
+            && keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && keystroke.key == "h"
+        {
+            self.open_find(true, cx);
+            self.status = "替换要改行文本：Ctrl+G 切文本视图后回车替换，这里先按单元格查".into();
+            cx.notify();
+            return;
+        }
+
+        // 网格里写回 / 手动对齐只作用在行上：说清楚，别静默。
+        if matches!(self.file, Some(FileView::Grid(_)))
+            && keystroke.modifiers.control
+            && matches!(keystroke.key.as_str(), "r" | "l" | "m")
+        {
+            self.status = "写回 / 手动对齐在文本视图里：Ctrl+G 切过去".into();
+            return cx.notify();
+        }
+
+        // Ctrl+Shift+N：新建文件夹（只在目录列表里有意义）。
         if keystroke.modifiers.control && keystroke.modifiers.shift && keystroke.key == "n" {
+            if self.view != View::Dir {
+                self.status = "新建文件夹在目录视图里：先回到目录列表".into();
+                return cx.notify();
+            }
             return self.open_new_folder(None, cx);
         }
 
-        // F2：重命名选中行。
-        if keystroke.key == "f2" {
+        // F2：重命名选中行。带 Ctrl 的是 Ctrl+F2 挂书签，不能在这里被截住（BUG-16）。
+        if keystroke.key == "f2" && !keystroke.modifiers.control && !keystroke.modifiers.alt {
+            if self.view != View::Dir {
+                self.status = "重命名在目录视图里：先回到目录列表".into();
+                return cx.notify();
+            }
             return self.open_rename(None, cx);
         }
 
@@ -9130,11 +9376,6 @@ impl Fcmp {
             self.status = format!("已选 {} 个文件", all.len()).into();
             cx.notify();
             return;
-        }
-
-        // 行内编辑时，按键都归编辑框（Ctrl+S 仍然能保存）。
-        if self.line_edit.is_some() {
-            return self.edit_key(keystroke, cx);
         }
 
         // Ctrl+S：保存行内改动。
@@ -9212,6 +9453,15 @@ impl Fcmp {
             return self.swap_sides(cx);
         }
 
+        // Alt+↓ / Alt+↑：下一对 / 上一对「有差异的文件」（O11 的跨文件跳转，以前只能点按钮，BUG-24）。
+        if keystroke.modifiers.alt
+            && !keystroke.modifiers.control
+            && self.view == View::Dir
+            && matches!(keystroke.key.as_str(), "down" | "up")
+        {
+            return self.jump_next_file(keystroke.key == "down", cx);
+        }
+
         // F5 / Ctrl+F5：重新扫一遍当前这一对（R2-1）。
         if keystroke.key == "f5" && !keystroke.modifiers.alt {
             self.status = "重新扫描…".into();
@@ -9245,29 +9495,19 @@ impl Fcmp {
         // Ctrl+F：文件视图的查找条（r47）。开着时再按一次就收起。
         // 网格视图也能查：按单元格找，命中给「第几行第几列」（R3）。
         if self.findable() && keystroke.modifiers.control && keystroke.key == "f" {
-            self.find_open = !self.find_open;
             if self.find_open {
-                self.find_apply(cx);
-            } else {
-                self.find_hits.clear();
-                self.grid_hits.clear();
-                self.status = "已关闭查找".into();
-                cx.notify();
+                return self.close_find(cx);
             }
-            return;
+            return self.open_find(false, cx);
         }
 
         // Ctrl+H：直接展开替换行（O7），查找条没开就一起打开。
         if matches!(self.file, Some(FileView::Lines { .. }))
             && keystroke.modifiers.control
+            && !keystroke.modifiers.alt
             && keystroke.key == "h"
         {
-            if !self.find_open {
-                self.find_apply(cx);
-            }
-            self.find_open = true;
-            self.replace_open = true;
-            self.replace_focus = true;
+            self.open_find(true, cx);
             self.status =
                 "替换：输入要找的文字与替换成什么，Enter 替一个，Ctrl+Enter 全部替换".into();
             cx.notify();
@@ -9285,225 +9525,15 @@ impl Fcmp {
         {
             return self.jump_bookmark(!keystroke.modifiers.shift, cx);
         }
-        // 查找条开着时，按键归它：Enter 下一个、Shift+Enter 上一个、Esc 关掉。
-        if self.find_open && self.findable() {
-            match keystroke.key.as_str() {
-                "escape" => {
-                    self.find_open = false;
-                    self.replace_open = false;
-                    self.find_hits.clear();
-                    self.grid_hits.clear();
-                    self.status = "已关闭查找".into();
-                    cx.notify();
-                }
-                // Tab：在「查找」与「替换」两个框之间换焦点。
-                "tab" if self.replace_open => {
-                    self.replace_focus = !self.replace_focus;
-                    cx.notify();
-                }
-                "enter" => {
-                    if self.replace_focus && self.replace_open {
-                        let all = keystroke.modifiers.control;
-                        self.replace_hit(all, cx);
-                    } else {
-                        let dir = if keystroke.modifiers.shift { -1 } else { 1 };
-                        self.find_step(dir, cx);
-                    }
-                }
-                "backspace" => {
-                    if self.replace_focus && self.replace_open {
-                        self.replace_text.pop();
-                        cx.notify();
-                    } else {
-                        self.find_text.pop();
-                        self.find_apply(cx);
-                    }
-                }
-                _ => {
-                    // Ctrl 组合键（Ctrl+S / Ctrl+Z…）不往下走，也不当成文字。
-                    if keystroke.modifiers.control || keystroke.modifiers.alt {
-                        return;
-                    }
-                    if let Some(text) = typed_text(keystroke) {
-                        if self.replace_focus && self.replace_open {
-                            for ch in text.chars().filter(|ch| !ch.is_control()) {
-                                self.replace_text.push(ch);
-                            }
-                            cx.notify();
-                        } else {
-                            for ch in text.chars().filter(|ch| !ch.is_control()) {
-                                self.find_text.push(ch);
-                            }
-                            self.find_apply(cx);
-                        }
-                    }
-                }
-            }
-            return;
-        }
-
-        // 菜单开着时 Esc 先关菜单，其它键不往下走。
-        if self.menu.is_some() {
-            if keystroke.key == "escape" {
-                return self.close_menu(cx);
-            }
-            return;
-        }
-
-        // 筛选下拉开着时同理：Esc 收起，其它键交给它。
-        if self.filter_menu.is_some() {
-            if keystroke.key == "escape" {
-                self.filter_menu = None;
-                cx.notify();
-            }
-            return;
-        }
-
-        // 语言下拉开着时同上。
-        if self.lang_menu.is_some() {
-            if keystroke.key == "escape" {
-                self.lang_menu = None;
-                cx.notify();
-            }
-            return;
-        }
-
-        // 会话改名：和「保存当前比较」共用 `name_text` 当输入框。
-        if self.renaming.is_some() {
-            match keystroke.key.as_str() {
-                "enter" => {
-                    return self.commit_rename(cx);
-                }
-                "escape" => {
-                    self.renaming = None;
-                    self.name_text.clear();
-                    cx.notify();
-                    return;
-                }
-                "backspace" => {
-                    self.name_text.pop();
-                    cx.notify();
-                    return;
-                }
-                _ => {
-                    if let Some(text) = typed_text(keystroke) {
-                        self.name_text.push_str(&text);
-                        cx.notify();
-                    }
-                    return;
-                }
-            }
-        }
-
-        // 会话面板：起名字的时候按键归输入框，否则只接 Esc 关闭。
-        if self.show_sessions {
-            if self.naming {
-                match keystroke.key.as_str() {
-                    "enter" => {
-                        let name = self.name_text.clone();
-                        return self.save_current_session(name, cx);
-                    }
-                    "escape" => {
-                        self.naming = false;
-                        self.name_text.clear();
-                        cx.notify();
-                        return;
-                    }
-                    "backspace" => {
-                        self.name_text.pop();
-                        cx.notify();
-                        return;
-                    }
-                    _ => {
-                        if let Some(text) = typed_text(keystroke) {
-                            self.name_text.push_str(&text);
-                            cx.notify();
-                        }
-                        return;
-                    }
-                }
-            }
-            if keystroke.key == "escape" {
-                self.show_sessions = false;
-                cx.notify();
-            }
-            return;
-        }
-
-        // 表格设置弹层开着时，按键都归它：Tab 换一格、回车重比、Esc 关掉。
-        if self.table_open {
-            match keystroke.key.as_str() {
-                "escape" => {
-                    self.table_open = false;
-                    cx.notify();
-                }
-                "enter" => self.commit_table_settings(cx),
-                "tab" => {
-                    self.table_field = 1 - self.table_field.min(1);
-                    cx.notify();
-                }
-                "backspace" => {
-                    if self.table_field == 0 {
-                        self.table_key_text.pop();
-                    } else {
-                        self.table_tol_text.pop();
-                    }
-                    cx.notify();
-                }
-                _ => {
-                    if let Some(text) = typed_text(keystroke) {
-                        // 只收数字和小数点：主键列是整数，容差可以有小数。
-                        let filtered: String = if self.table_field == 0 {
-                            text.chars().filter(|ch| ch.is_ascii_digit()).collect()
-                        } else {
-                            text.chars()
-                                .filter(|ch| ch.is_ascii_digit() || *ch == '.')
-                                .collect()
-                        };
-                        if !filtered.is_empty() {
-                            if self.table_field == 0 {
-                                self.table_key_text.push_str(&filtered);
-                            } else {
-                                self.table_tol_text.push_str(&filtered);
-                            }
-                            cx.notify();
-                        }
-                    }
-                }
-            }
-            return;
-        }
-
-        // 过滤框处于输入状态时，按键都归它。
-        if self.filtering {
-            match keystroke.key.as_str() {
-                "escape" | "enter" => {
-                    self.filtering = false;
-                    // 关闭时把规则与用法一起记下来，下次启动照旧。
-                    self.persist();
-                    cx.notify();
-                }
-                "backspace" => {
-                    self.filter_text.pop();
-                    self.rebuild_rows();
-                    cx.notify();
-                }
-                _ => {
-                    if let Some(text) = typed_text(keystroke) {
-                        self.filter_text.push_str(&text);
-                        self.rebuild_rows();
-                        cx.notify();
-                    }
-                }
-            }
-            return;
-        }
-
-        if self.editing.is_none() && !self.rows.is_empty() {
+        // 目录列表：↑ / ↓ 选行，空格＝Compare to（和选中的那一行开新比较），回车＝打开 / 展开。
+        if self.view == View::Dir
+            && !self.rows.is_empty()
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+        {
             match keystroke.key.as_str() {
                 "down" => return self.move_cursor(1, cx),
                 "up" => return self.move_cursor(-1, cx),
-                // 空格 = Compare to：第一次记住当前行，第二次和它开一个新比较标签。
                 "space" => {
                     if let Some(ix) = self.cursor_index() {
                         return self.space_compare(ix, cx);
@@ -9518,6 +9548,24 @@ impl Fcmp {
                 _ => {}
             }
         }
+
+        // Esc：从文件视图退回目录列表（文件对标签页没有目录可回，不动它）。
+        if keystroke.key == "escape" {
+            self.path_all = false;
+            if self.view == View::File && !self.pair {
+                self.view = View::Dir;
+            }
+            cx.notify();
+        }
+    }
+
+    /// 路径框的按键（L1 文本层）：回车开比、Esc 放弃、Tab 换边、Ctrl+V 粘贴。
+    fn path_key(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match keystroke.key.as_str() {
             "enter" => {
                 // 路径框里回车＝直接开始比较（不再需要「比较」按钮）。
@@ -9528,19 +9576,11 @@ impl Fcmp {
             }
             "escape" => {
                 self.path_all = false;
-                if self.preview.is_some() {
-                    self.preview = None;
-                } else if self.editing.is_some() {
-                    // 路径框里按 Esc＝放弃这次编辑，路径回到点进来之前的样子。
-                    if let Some((side, saved)) = self.path_backup.take() {
-                        *self.path_mut(side) = saved;
-                        self.status = "已放弃路径修改".into();
-                    }
-                    self.editing = None;
-                } else if self.view == View::File && !self.pair {
-                    // 文件对标签页没有目录列表可回，Esc 不动它。
-                    self.view = View::Dir;
+                if let Some((side, saved)) = self.path_backup.take() {
+                    *self.path_mut(side) = saved;
+                    self.status = "已放弃路径修改".into();
                 }
+                self.editing = None;
                 cx.notify();
             }
             "backspace" => {
@@ -9629,6 +9669,109 @@ impl Fcmp {
                 }
                 self.path_mut(side).push_str(&text);
                 cx.notify();
+            }
+        }
+    }
+
+    /// 打开查找条（`with_replace` 时一并展开替换行）。
+    fn open_find(&mut self, with_replace: bool, cx: &mut Context<Self>) {
+        if !self.find_open {
+            self.find_open = true;
+            self.find_apply(cx);
+        }
+        if with_replace {
+            self.replace_open = true;
+            self.replace_focus = true;
+        }
+        cx.notify();
+    }
+
+    /// 关闭查找条（清掉命中，状态行说一句）。
+    fn close_find(&mut self, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.replace_open = false;
+        self.replace_focus = false;
+        self.find_hits.clear();
+        self.grid_hits.clear();
+        self.status = "已关闭查找".into();
+        cx.notify();
+    }
+
+    /// 查找条的按键（L1 文本层）：它自己的开关、书签键仍然有效，其余归输入框。
+    fn find_key(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) {
+        // Ctrl+F 收起、Ctrl+H 展开替换行：都属于查找条自己。
+        if keystroke.modifiers.control && keystroke.key == "f" {
+            return self.close_find(cx);
+        }
+        if keystroke.modifiers.control && !keystroke.modifiers.alt && keystroke.key == "h" {
+            return self.open_find(true, cx);
+        }
+        // Ctrl+S 还是保存（在查找条里也不该失灵）。
+        if keystroke.modifiers.control && keystroke.key == "s" {
+            return self.save_edits(cx);
+        }
+        // F3 / Shift+F3：不关查找条也能接着跳。
+        if keystroke.key.eq_ignore_ascii_case("f3")
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+        {
+            let dir = if keystroke.modifiers.shift { -1 } else { 1 };
+            return self.find_step(dir, cx);
+        }
+        // 书签键在查找条开着时也该能用。
+        if keystroke.modifiers.control && keystroke.key == "f2" {
+            return self.toggle_bookmark(cx);
+        }
+        if keystroke.key == "f8"
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && matches!(self.file, Some(FileView::Lines { .. }))
+        {
+            return self.jump_bookmark(!keystroke.modifiers.shift, cx);
+        }
+        match keystroke.key.as_str() {
+            "escape" => self.close_find(cx),
+            // Tab：在「查找」与「替换」两个框之间换焦点。
+            "tab" if self.replace_open => {
+                self.replace_focus = !self.replace_focus;
+                cx.notify();
+            }
+            "enter" => {
+                if self.replace_focus && self.replace_open {
+                    let all = keystroke.modifiers.control;
+                    self.replace_hit(all, cx);
+                } else {
+                    let dir = if keystroke.modifiers.shift { -1 } else { 1 };
+                    self.find_step(dir, cx);
+                }
+            }
+            "backspace" => {
+                if self.replace_focus && self.replace_open {
+                    self.replace_text.pop();
+                    cx.notify();
+                } else {
+                    self.find_text.pop();
+                    self.find_apply(cx);
+                }
+            }
+            _ => {
+                // Ctrl / Alt 组合键不再往下穿：查找条开着时不许删盘、不许换视图。
+                if keystroke.modifiers.control || keystroke.modifiers.alt {
+                    return;
+                }
+                if let Some(text) = typed_text(keystroke) {
+                    if self.replace_focus && self.replace_open {
+                        for ch in text.chars().filter(|ch| !ch.is_control()) {
+                            self.replace_text.push(ch);
+                        }
+                        cx.notify();
+                    } else {
+                        for ch in text.chars().filter(|ch| !ch.is_control()) {
+                            self.find_text.push(ch);
+                        }
+                        self.find_apply(cx);
+                    }
+                }
             }
         }
     }
@@ -10807,33 +10950,37 @@ impl Fcmp {
             let cols = self.grid_cols_now();
             let half = ((f32::from(window.viewport_size().width) - 1.0) / 2.0).max(320.0);
             if self.grid_max_x(&cols, half) > 0.0 {
+                // ◀ ▶ 一列一步（按当前左边缘那一列的宽度），比固定 160 px 好对位（BUG-21）。
+                let (first, last) = self.grid_visible_range(&cols, half);
+                let step = cols.get(first.saturating_sub(1)).copied().unwrap_or(160.0);
                 bar = bar
                     .child(sep())
                     .child(seg_text(
                         "◀",
                         "grid-x-left",
                         false,
-                        |this, cx| this.shift_grid_x(-160.0, cx),
+                        move |this, cx| this.shift_grid_x(-step, cx),
                         cx,
                     ))
                     .child(seg_text(
                         "▶",
                         "grid-x-right",
                         false,
-                        |this, cx| this.shift_grid_x(160.0, cx),
+                        move |this, cx| this.shift_grid_x(step, cx),
                         cx,
                     ))
                     .child(
                         div()
-                            .w(px(58.0))
+                            .w(px(96.0))
                             .flex_shrink_0()
                             .text_xs()
                             .text_center()
                             .text_color(rgb(DIM))
-                            .child(SharedString::from(format!(
-                                "第 {} 栏",
-                                (self.grid_x / 7.9) as usize
-                            ))),
+                            .child(SharedString::from(if first == last {
+                                format!("第 {first} 栏 / 共 {} 栏", cols.len())
+                            } else {
+                                format!("第 {first}–{last} 栏 / 共 {} 栏", cols.len())
+                            })),
                     )
                     .child(seg_text(
                         "⟲",
@@ -11726,7 +11873,15 @@ impl Fcmp {
                 .window_control_area(area)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |_this, _event, window: &mut Window, _cx| act(window)),
+                    cx.listener(move |this, _event, window: &mut Window, _cx| {
+                        // 关窗之前把标签页状态（列宽、展开的目录等）先落一次盘，
+                        // 否则「拖完列宽直接关窗」这次改动就丢了（BUG-20）。
+                        if close {
+                            this.sync_tab();
+                            this.persist();
+                        }
+                        act(window);
+                    }),
                 )
                 .child(glyph)
         };
@@ -14374,6 +14529,27 @@ impl Fcmp {
         (total - (half_w - self.grid_gutter()).max(40.0)).max(0.0)
     }
 
+    /// 视口里露出来的列区间（1 基、闭区间）：工具栏写「第 a–b 栏 / 共 N 栏」（BUG-21）。
+    fn grid_visible_range(&self, cols: &[f32], half_w: f32) -> (usize, usize) {
+        if cols.is_empty() {
+            return (1, 1);
+        }
+        let view_l = self.grid_x;
+        let view_r = self.grid_x + (half_w - self.grid_gutter()).max(40.0);
+        let mut start = 0.0;
+        let mut first = None;
+        let mut last = 1;
+        for (ix, w) in cols.iter().enumerate() {
+            let end = start + *w;
+            if end > view_l && start < view_r {
+                first.get_or_insert(ix + 1);
+                last = ix + 1;
+            }
+            start = end;
+        }
+        (first.unwrap_or(1), last.max(first.unwrap_or(1)))
+    }
+
     /// 画一侧的格子（表头也行）：行号列 + 一排定宽格子，整体按 `grid_x` 左移。
     #[allow(clippy::too_many_arguments)]
     fn grid_side(
@@ -14608,6 +14784,9 @@ impl Fcmp {
                     upper.update(cx, |this, cx| {
                         if this.grid_drag.take().is_some() {
                             this.status = "列宽已改 · 拖表头列边界再调，网格 / 文本视图共用".into();
+                            // 拖完就记进标签页并落盘：以前只有状态行改字，切标签/重启列宽就没了（BUG-20）。
+                            this.sync_tab();
+                            this.persist();
                             cx.notify();
                         }
                     });
@@ -14924,45 +15103,70 @@ impl Fcmp {
         cx.notify();
     }
 
-    /// 网格 F7 / Shift+F7：按「这一行有没有差异」跳。
+    /// 网格 F7 / Shift+F7：按「单元格」跳差异（BUG-22）。
+    ///
+    /// 旧版只看「这一行有没有差异」，同一行里改了 5 列也只当一处，跳过去光标还停在原位。
+    /// 现在按阅读顺序走：先把当前行里没走过的差异列走完，再换行；往回走反过来。
     fn grid_next_diff(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let (rows, columns) = match self.file.as_ref() {
-            Some(FileView::Grid(data)) => (data.grid.rows.len(), data.grid.columns),
+        let (rows, columns, row_diffs) = match self.file.as_ref() {
+            Some(FileView::Grid(data)) => (
+                data.grid.rows.len(),
+                data.grid.columns,
+                data.grid
+                    .rows
+                    .iter()
+                    .map(|row| row.diff_cols.clone())
+                    .collect::<Vec<_>>(),
+            ),
             _ => return,
         };
-        if rows == 0 {
+        if rows == 0 || columns == 0 {
             return;
         }
-        let Some(FileView::Grid(data)) = self.file.as_ref() else {
-            return;
-        };
-        let start = self.grid_cursor.0;
-        let mut target = None;
-        let mut ix = start as isize;
-        for _ in 0..rows {
-            ix = if forward { ix + 1 } else { ix - 1 };
-            if ix < 0 || ix as usize >= rows {
-                break;
-            }
-            if data.grid.rows[ix as usize].differs() {
-                target = Some(ix as usize);
-                break;
-            }
-        }
-        let Some(target) = target else {
-            self.status = if forward {
-                "下面没有差异行了".into()
+        let (cursor_row, cursor_col) = self.grid_cursor;
+        let (cursor_row, cursor_col) = (cursor_row.min(rows - 1), cursor_col.min(columns - 1));
+        // 一行里挑一个差异列：往后取「比当前大的里最小的」，往前取「比当前小的里最大的」。
+        let pick = |cols: &Vec<usize>, after: Option<usize>| -> Option<usize> {
+            if forward {
+                cols.iter()
+                    .copied()
+                    .filter(|c| after.is_none_or(|a| *c > a))
+                    .min()
             } else {
-                "上面没有差异行了".into()
+                cols.iter()
+                    .copied()
+                    .filter(|c| after.is_none_or(|a| *c < a))
+                    .max()
+            }
+        };
+        let mut target: Option<(usize, usize)> = None;
+        // 先在同一行里挪，再换行；整份表走到头就停（不绕回，和文本视图的 F7 一致）。
+        let mut probe = cursor_row as isize;
+        let mut first_round = true;
+        while probe >= 0 && (probe as usize) < rows {
+            let row_ix = probe as usize;
+            let cols = &row_diffs[row_ix];
+            let after = if first_round { Some(cursor_col) } else { None };
+            if let Some(col) = pick(cols, after) {
+                target = Some((row_ix, col));
+                break;
+            }
+            // 这一行没有能走的差异列 → 换到下一行 / 上一行继续找。
+            probe += if forward { 1 } else { -1 };
+            first_round = false;
+        }
+        let Some((row, col)) = target else {
+            self.status = if forward {
+                "下面没有差异格子了".into()
+            } else {
+                "上面没有差异格子了".into()
             };
             return cx.notify();
         };
-        let col = self.grid_cursor.1.min(columns.saturating_sub(1));
-        self.grid_cursor = (target, col);
-        self.grid_sel = Some(((target, col), (target, col)));
-        self.grid_scroll
-            .scroll_to_item(target, ScrollStrategy::Center);
-        self.status = format!("跳到第 {} 行差异", target + 1).into();
+        self.grid_cursor = (row, col);
+        self.grid_sel = Some(((row, col), (row, col)));
+        self.grid_scroll.scroll_to_item(row, ScrollStrategy::Center);
+        self.status = format!("跳到第 {} 行第 {} 列差异", row + 1, col + 1).into();
         cx.notify();
     }
 
