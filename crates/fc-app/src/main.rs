@@ -16,6 +16,7 @@ mod apply;
 mod archive_ops;
 mod bookmarks;
 mod dpi;
+mod dropzone;
 mod edit;
 mod fileview;
 mod highlight;
@@ -856,6 +857,8 @@ struct Fcmp {
     path_all: bool,
     /// 点进路径框那一刻的原文：Esc 退出编辑时原样还回去，编辑不落地。
     path_backup: Option<(Side, String)>,
+    /// 正有文件从系统里拖在窗口上：记下指针落在哪半边，松开就放到那一侧。
+    drop_side: Option<Side>,
     show_numbers: bool,
     /// 分段显示：只列差异块及其上下文，中间的相同行折叠。
     sections_on: bool,
@@ -1164,6 +1167,7 @@ impl Fcmp {
             focus_after_load: None,
             incoming: None,
             menu_installed: false,
+            drop_side: None,
         };
         // 会话列表和上次的路径一起读进来。
         app.saved = store::load();
@@ -1204,6 +1208,7 @@ impl Fcmp {
             Ok("visible-off") => shellmenu::set_with_visible(false),
             _ => {}
         }
+
         // 截图 / 验收用：`FCMP_DEBUG_FILTER_TEXT=*.rs` 预填过滤框，
         // 再给一个 `FCMP_DEBUG_FILTER_INCLUDE=1` 直接进「只看匹配」那一档。
         if let Ok(text) = std::env::var("FCMP_DEBUG_FILTER_TEXT") {
@@ -1303,6 +1308,26 @@ impl Fcmp {
                 .tabs
                 .iter()
                 .all(|rec| rec.left.trim().is_empty() && rec.right.trim().is_empty());
+        // 截图 / 验收用：`FCMP_DEBUG_DROP=left|<路径>` 把路径当成从系统里拖到该侧，
+        // `left|A|B` 是一次丢两个，多段用 `;;` 隔开（等于连拖几次）。它走的是
+        // `on_drop` 之后同一个 `drop_into`，验的是「落下来怎么比」，不是 OLE 那层。
+        if let Ok(spec) = std::env::var("FCMP_DEBUG_DROP") {
+            for part in spec.split(";;") {
+                let mut pieces = part.split('|');
+                let side = if pieces.next().unwrap_or("").trim() == "right" {
+                    Side::Right
+                } else {
+                    Side::Left
+                };
+                let paths: Vec<std::path::PathBuf> = pieces
+                    .map(|path| std::path::PathBuf::from(path.trim()))
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .collect();
+                if !paths.is_empty() {
+                    app.drop_into(paths, side, cx);
+                }
+            }
+        }
         app.sync_tab();
         app.start_watch(cx);
         app
@@ -1348,9 +1373,11 @@ impl Fcmp {
             }
             if let Some(path) = line.strip_prefix("left\t") {
                 self.pending_left = Some(path.to_string());
-                self.status =
-                    format!("已把 {path} 记为左侧：去资源管理器里对另一项点「{WITH_LEGEND}」")
-                        .into();
+                self.status = format!(
+                    "已把 {path} 记为左侧：去{}里对另一项点「{WITH_LEGEND}」",
+                    shellmenu::platform_label()
+                )
+                .into();
             } else if let Some(path) = line.strip_prefix("with\t") {
                 match self.pending_left.take() {
                     Some(left) => {
@@ -1379,6 +1406,111 @@ impl Fcmp {
         shellmenu::set_with_visible(self.pending_left.is_some());
         if !paired {
             cx.notify();
+        }
+    }
+
+    /// 从系统里拖进来的路径：一个就换指针那半边，两个就左一个右一个。
+    /// 拖进来之后要看到目录内容：从文件视图退回去，别把上一次的文件留在屏幕上。
+    fn leave_file_view(&mut self) {
+        if self.view != View::Dir || self.file.is_some() {
+            self.view = View::Dir;
+            self.file = None;
+            self.overrides.clear();
+            self.line_edit = None;
+            self.pins.clear();
+            self.pin_pick = None;
+            self.sync_pending = None;
+            self.hex_start = 0;
+        }
+    }
+
+    fn drop_into(&mut self, paths: Vec<std::path::PathBuf>, side: Side, cx: &mut Context<Self>) {
+        let other_side = if side == Side::Left {
+            self.right_path.clone()
+        } else {
+            self.left_path.clone()
+        };
+        let Some(plan) = dropzone::plan(&paths, side == Side::Left, &other_side) else {
+            self.status = "拖过来的东西本机找不到，没法比较".into();
+            cx.notify();
+            return;
+        };
+        if let Ok(log) = std::env::var("FCMP_DEBUG_DROP_LOG") {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+            {
+                let _ = writeln!(
+                    file,
+                    "side={:?} cur=({:?},{:?}) plan=({:?},{:?}) note={:?}",
+                    side, self.left_path, self.right_path, plan.left, plan.right, plan.note
+                );
+            }
+        }
+        if !plan.one_sided() {
+            // 两个路径：当成一次新建比较（当前标签是空白页就就地用它）。
+            let same = plan.left.trim() == self.left_path.trim()
+                && plan.right.trim() == self.right_path.trim();
+            // 就是现在这对路径：不放空话，直接重扫一遍，把目录内容刷新出来。
+            self.leave_file_view();
+            if same {
+                self.start_scan(cx);
+                self.status = "就是这对路径，已重新扫描".into();
+                return;
+            }
+            self.open_pair(plan.left, plan.right, cx);
+            if let Some(note) = plan.note {
+                self.status = note.into();
+            }
+            return;
+        }
+        // 一个路径：换这一侧，另一侧按规则配好（目录配目录、文件配同名）。
+        // 两侧都按 plan 落：`note` 里说的调整（把文件侧换成目录、给文件侧配同名）
+        // 就是 plan 对另一侧做的改动，不能只写落下来那一侧。
+        let dropped = if side == Side::Left {
+            plan.left.clone()
+        } else {
+            plan.right.clone()
+        };
+        if !plan.left.trim().is_empty() {
+            self.left_path = plan.left.clone();
+        }
+        if !plan.right.trim().is_empty() {
+            self.right_path = plan.right.clone();
+        }
+        self.pending_expanded.clear();
+        self.editing = None;
+        self.path_backup = None;
+        // 落下来的可能是目录：先退回目录视图，否则屏幕上还挂着上一次的文件比较。
+        self.leave_file_view();
+        let other_empty = if side == Side::Left {
+            self.right_path.trim().is_empty()
+        } else {
+            self.left_path.trim().is_empty()
+        };
+        if other_empty {
+            // 另一侧还没有路径：先离开主页把这一侧摆出来，等第二个路径。
+            self.home = false;
+            self.view = View::Dir;
+            self.status = format!(
+                "已把 {} 放到{}：另一侧还没有路径，再拖一个过来",
+                tail_path(&dropped, 40),
+                if side == Side::Left {
+                    "左侧"
+                } else {
+                    "右侧"
+                }
+            )
+            .into();
+            self.persist();
+            cx.notify();
+            return;
+        }
+        self.start_scan(cx);
+        if let Some(note) = plan.note {
+            self.status = note.into();
         }
     }
 
@@ -1443,7 +1575,7 @@ impl Fcmp {
                     )
                     .into()
                 } else {
-                    "已从资源管理器右键菜单移除".into()
+                    format!("已从{}菜单移除", shellmenu::platform_label()).into()
                 };
                 shellmenu::set_with_visible(self.menu_installed && self.pending_left.is_some());
             }
@@ -11247,9 +11379,15 @@ impl Fcmp {
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .child(if self.menu_installed {
-                                                "资源管理器右键已可用"
+                                                SharedString::from(format!(
+                                                    "{}已可用",
+                                                    shellmenu::platform_label()
+                                                ))
                                             } else {
-                                                "资源管理器右键比较"
+                                                SharedString::from(format!(
+                                                    "{}比较",
+                                                    shellmenu::platform_label()
+                                                ))
                                             }),
                                     )
                                     .child(
@@ -15054,27 +15192,109 @@ impl Render for Fcmp {
                     debug_event(&format!("window left down at {:?}", event.position));
                 }),
             )
+            // 系统的文件拖放（Windows 的 OLE / Linux 的 XDND / macOS 的拖放）由 gpui
+            // 统一成一次「内部拖拽」：拖动过程中按指针落在窗口哪半边定侧，松开就投。
+            .on_drag_move::<gpui::ExternalPaths>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
+                    let mid = event.bounds.center().x;
+                    let side = if event.event.position.x < mid {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    };
+                    if this.drop_side != Some(side) {
+                        this.drop_side = Some(side);
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drop::<gpui::ExternalPaths>(cx.listener(
+                |this, paths: &gpui::ExternalPaths, window, cx| {
+                    // 拖动过程中没收到移动事件时（极快的一拖一放）按指针位置兜底。
+                    let side = this.drop_side.take().unwrap_or_else(|| {
+                        if window.mouse_position().x < window.viewport_size().width / 2.0 {
+                            Side::Left
+                        } else {
+                            Side::Right
+                        }
+                    });
+                    this.drop_into(paths.paths().to_vec(), side, cx);
+                    cx.notify();
+                },
+            ))
+            // 拖到窗口外松手（或按 Esc 取消）时平台只给一个离开事件，高亮自己收。
+            .on_mouse_move(
+                cx.listener(|this, _event: &gpui::MouseMoveEvent, _window, cx| {
+                    if this.drop_side.is_some() && !cx.has_active_drag() {
+                        this.drop_side = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.title_bar(cx))
             .child(self.tab_bar(cx));
         if self.home {
             // 主页：只有新建入口和会话列表，不挂路径行和比较工具栏。
             root = root.child(self.home_view(cx));
         } else {
+            let mut panes = div()
+                .relative()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .child(match self.view {
+                    View::Dir => self.dir_table(window, cx),
+                    View::File => self.file_view(window, cx),
+                });
+            // 有文件拖在窗口上：亮出接到它的那半栏，别让人猜会落到哪边。
+            if let Some(side) = self.drop_side {
+                let lane = |label: &'static str| -> AnyElement {
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(rgb(ACCENT))
+                        .bg(gpui::rgba(0x2F81F72E))
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(rgb(FIELD))
+                                .border_1()
+                                .border_color(rgb(ACCENT))
+                                .text_sm()
+                                .text_color(rgb(FG))
+                                .child(label),
+                        )
+                        .into_any_element()
+                };
+                let blank = || -> AnyElement { div().flex_1().h_full().into_any_element() };
+                let (first, second) = if side == Side::Left {
+                    (lane("放到左侧"), blank())
+                } else {
+                    (blank(), lane("放到右侧"))
+                };
+                panes = panes.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .child(first)
+                        .child(second),
+                );
+            }
             root = root
                 .child(self.toolbar(cx))
                 .child(self.main_toolbar(window, cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(match self.view {
-                            View::Dir => self.dir_table(window, cx),
-                            View::File => self.file_view(window, cx),
-                        }),
-                )
+                .child(panes)
                 .child(self.status_bar(cx));
         }
 
