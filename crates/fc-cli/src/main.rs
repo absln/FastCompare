@@ -405,15 +405,29 @@ fn print_summary(diff: &DiffResult, ending: FinalNewline) {
     } else {
         None
     };
+    // 只有次要差异（空白 / 大小写）时，增删改计数全是 0，旧文案会变成
+    // 「0 insertion(s), 0 deletion(s), 0 changed block(s)」却 exit 1，自相矛盾。
+    let only_minor = diff.stats.minor > 0
+        && diff.stats.added == 0
+        && diff.stats.removed == 0
+        && diff.stats.changed == 0;
     if diff.stats.hunks == 0 {
         match tail {
             Some(tail) => println!("\nfiles differ only in the final newline ({tail})"),
             None => println!("\nfiles are identical"),
         }
+    } else if only_minor {
+        println!(
+            "\nfiles differ only in whitespace / letter case ({} minor line(s))",
+            diff.stats.minor
+        );
+        if let Some(tail) = tail {
+            println!("also: {tail}");
+        }
     } else {
         println!(
-            "\n{} insertion(s)(+), {} deletion(s)(-), {} changed block(s)",
-            diff.stats.added, diff.stats.removed, diff.stats.changed
+            "\n{} insertion(s)(+), {} deletion(s)(-), {} changed block(s), {} minor line(s)",
+            diff.stats.added, diff.stats.removed, diff.stats.changed, diff.stats.minor
         );
         if let Some(tail) = tail {
             println!("also: {tail}");
@@ -444,18 +458,31 @@ fn emit_table(
     context: usize,
 ) -> fc_core::Result<()> {
     if format == ReportArg::Csv {
-        let mut out = String::from("side,line,text\n");
+        // `kind` 列区分「内容改动」与「次要差异（空白 / 大小写）」：没有它，脚本
+        // 会把只差行尾空格的行也当成实改动。
+        let mut out = String::from("side,line,kind,text\n");
         for hunk in &diff.hunks {
             if hunk.tag == Tag::Equal {
                 continue;
             }
+            let kind = if hunk.tag == Tag::Minor {
+                "minor"
+            } else {
+                "change"
+            };
             for offset in 0..hunk.left_len {
                 let text = left.line(hunk.left_start + offset)?;
-                csv_row(&mut out, "left", hunk.left_start + offset + 1, &text);
+                csv_row(&mut out, "left", hunk.left_start + offset + 1, kind, &text);
             }
             for offset in 0..hunk.right_len {
                 let text = right.line(hunk.right_start + offset)?;
-                csv_row(&mut out, "right", hunk.right_start + offset + 1, &text);
+                csv_row(
+                    &mut out,
+                    "right",
+                    hunk.right_start + offset + 1,
+                    kind,
+                    &text,
+                );
             }
         }
         print!("{out}");
@@ -637,10 +664,12 @@ fn html_head(left: &str, right: &str) -> String {
     )
 }
 
-fn csv_row(out: &mut String, side: &str, line: usize, text: &str) {
+fn csv_row(out: &mut String, side: &str, line: usize, kind: &str, text: &str) {
     out.push_str(side);
     out.push(',');
     out.push_str(&line.to_string());
+    out.push(',');
+    out.push_str(kind);
     out.push_str(",\"");
     for ch in text.trim_end_matches(['\r', '\n']).chars() {
         if ch == '"' {
@@ -991,6 +1020,12 @@ fn table_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }))?
             );
         }
+        ReportArg::Csv => {
+            print!("{}", table_csv_report(cli, &opts, &sections));
+        }
+        ReportArg::Html => {
+            print!("{}", table_html_report(cli, &opts, &sections));
+        }
         _ => {
             let mut out = String::new();
             out.push_str(&format!(
@@ -1026,6 +1061,154 @@ fn table_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     })
 }
 
+fn row_kind_name(kind: fc_core::table::RowKind) -> &'static str {
+    use fc_core::table::RowKind;
+    match kind {
+        RowKind::Same => "same",
+        RowKind::Different => "different",
+        RowKind::LeftOnly => "left-only",
+        RowKind::RightOnly => "right-only",
+    }
+}
+
+fn cell_kind_name(kind: fc_core::table::CellKind) -> &'static str {
+    use fc_core::table::CellKind;
+    match kind {
+        CellKind::Same => "same",
+        CellKind::WithinTolerance => "within-tolerance",
+        CellKind::Different => "different",
+        CellKind::LeftOnly => "left-only",
+        CellKind::RightOnly => "right-only",
+    }
+}
+
+fn sheet_title(cli: &Cli, name: &str) -> String {
+    // 分隔符文本表没有工作表名：用文件名当标题。
+    if name.is_empty() {
+        cli.left
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default()
+    } else {
+        name.to_string()
+    }
+}
+
+/// 表格比较的 CSV：一行一条**有差的格**。`kind` / `cell_kind` 两列把
+/// 「整行只有一侧」「整行都变」「只有某几格变」「数值在容差内」分开，脚本才好筛。
+fn table_csv_report(
+    cli: &Cli,
+    _opts: &fc_core::table::TableOptions,
+    sections: &[(String, fc_core::table::TableDiff)],
+) -> String {
+    let mut out = String::from("sheet,kind,key,left_row,right_row,column,left,right,cell_kind\n");
+    for (name, diff) in sections {
+        let sheet = csv_quote(&sheet_title(cli, name));
+        for row in &diff.rows {
+            if row.kind == fc_core::table::RowKind::Same {
+                continue;
+            }
+            let left_row = row.left_row.map(|row| (row + 1).to_string());
+            let right_row = row.right_row.map(|row| (row + 1).to_string());
+            if row.cells.is_empty() {
+                out.push_str(&format!(
+                    "{sheet},{},{},{},{},,,,\n",
+                    row_kind_name(row.kind),
+                    csv_quote(&row.key),
+                    left_row.unwrap_or_default(),
+                    right_row.unwrap_or_default(),
+                ));
+                continue;
+            }
+            for cell in &row.cells {
+                out.push_str(&format!(
+                    "{sheet},{},{},{},{},{},{},{},{}\n",
+                    row_kind_name(row.kind),
+                    csv_quote(&row.key),
+                    left_row.clone().unwrap_or_default(),
+                    right_row.clone().unwrap_or_default(),
+                    csv_quote(&cell.label),
+                    csv_quote(&cell.left),
+                    csv_quote(&cell.right),
+                    cell_kind_name(cell.kind),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// 表格比较的 HTML：每张工作表一节，一行差异占两格（左行号 / 右行号），
+/// 下面逐格列出「哪一列、左值 → 右值」。
+fn table_html_report(
+    cli: &Cli,
+    opts: &fc_core::table::TableOptions,
+    sections: &[(String, fc_core::table::TableDiff)],
+) -> String {
+    let mut out = html_head(
+        &cli.left.display().to_string(),
+        &cli.right.display().to_string(),
+    );
+    out.push_str(&format!(
+        "<tr class=\"hunk\"><td colspan=\"4\">{}</td></tr>\n",
+        html_escape(table_settings_line(opts).trim_end())
+    ));
+    for (name, diff) in sections {
+        if diff
+            .rows
+            .iter()
+            .all(|row| row.kind == fc_core::table::RowKind::Same)
+        {
+            continue;
+        }
+        // h2 不能放在 table 里：关表、开标题、再开表。
+        out.push_str(&format!(
+            "</table>\n<h2>{}</h2>\n<table>\n",
+            html_escape(&sheet_title(cli, name))
+        ));
+        out.push_str(&format!(
+            "<tr class=\"hunk\"><td colspan=\"4\">行：相同 {} / 不同 {} / 只有左侧 {} / 只有右侧 {}</td></tr>\n",
+            diff.same, diff.different, diff.left_only, diff.right_only
+        ));
+        for row in &diff.rows {
+            if row.kind == fc_core::table::RowKind::Same {
+                continue;
+            }
+            let left = match row.left_row {
+                Some(row) => format!("左第 {} 行", row + 1),
+                None => "左：—".to_string(),
+            };
+            let right = match row.right_row {
+                Some(row) => format!("右第 {} 行", row + 1),
+                None => "右：—".to_string(),
+            };
+            out.push_str(&format!(
+                "<tr class=\"diff\"><td colspan=\"2\">{} · 主键 {}</td><td colspan=\"2\">{} · {}</td></tr>\n",
+                html_escape(&left),
+                html_escape(&row.key),
+                html_escape(&right),
+                html_escape(&row.note),
+            ));
+            for cell in &row.cells {
+                let class = if cell.kind == fc_core::table::CellKind::WithinTolerance {
+                    "minor"
+                } else {
+                    "diff"
+                };
+                out.push_str(&format!(
+                    "<tr class=\"{}\"><td colspan=\"4\">列「{}」：{} → {}（{}）</td></tr>\n",
+                    class,
+                    html_escape(&cell.label),
+                    html_escape(&cell.left),
+                    html_escape(&cell.right),
+                    cell_kind_name(cell.kind),
+                ));
+            }
+        }
+    }
+    out.push_str("</table>\n</body>\n</html>\n");
+    out
+}
 fn table_options(cli: &Cli) -> fc_core::table::TableOptions {
     fc_core::table::TableOptions {
         // `--key` 从 1 数（跟 Excel 的列号一致），内部按 0 数。

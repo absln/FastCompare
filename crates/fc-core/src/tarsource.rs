@@ -182,6 +182,36 @@ fn read_payload<R: Read>(reader: &mut R, pos: &mut u64, size: u64) -> io::Result
     Ok(String::from_utf8_lossy(&buffer).to_string())
 }
 
+/// 解压后的流像不像 tar：0 字节 / 全零块（空归档）或第一块校验和自洽。
+fn starts_with_tar_block(file: &mut File) -> io::Result<bool> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut head = Vec::new();
+    Read::by_ref(file)
+        .take(BLOCK as u64)
+        .read_to_end(&mut head)?;
+    if head.is_empty() || head.iter().all(|&b| b == 0) {
+        return Ok(true);
+    }
+    if head.len() < BLOCK {
+        return Ok(false);
+    }
+    let Some(stored) = parse_number(&head[148..156]) else {
+        return Ok(false);
+    };
+    let sum: u64 = head
+        .iter()
+        .enumerate()
+        .map(|(ix, &byte)| {
+            if (148..156).contains(&ix) {
+                u64::from(b' ')
+            } else {
+                u64::from(byte)
+            }
+        })
+        .sum();
+    Ok(sum == stored)
+}
+
 /// Walk every real member in order, handing `visit` the metadata and a reader
 /// over exactly `size` payload bytes. Whatever `visit` leaves unread is skipped.
 fn walk_tar<R: Read>(
@@ -229,6 +259,11 @@ fn walk_tar<R: Read>(
         }
         if let Some(path) = pax.remove("path") {
             name = path;
+        }
+        // GNU `L` / pax 的载荷是定长写进去的，尾巴上可能有 `\0` 填充：名字在第一个
+        // NUL 就结束了，留着它会让归档里的名字与目录里的名字永远对不上（BUG-02）。
+        if let Some(cut) = name.find('\0') {
+            name.truncate(cut);
         }
         let mtime = pax
             .remove("mtime")
@@ -336,10 +371,15 @@ impl TarSource {
         }
 
         if entries.is_empty() && is_gzip(path)? {
-            return Err(invalid(format!(
-                "{}：这是单个 gzip 文件，不是 tar 归档",
-                path.display()
-            )));
+            // gzip 外壳下面可能是「空 tar」（两个 512 零块，甚至 0 字节），也可能
+            // 只是被 gzip 压过的普通文件。前者是合法归档，不能一律拒掉（BUG-01）。
+            if !starts_with_tar_block(&mut self.file)? {
+                return Err(invalid(format!(
+                    "{}：这是单个 gzip 文件，不是 tar 归档",
+                    path.display()
+                )));
+            }
+            return Ok(());
         }
 
         for entry in entries {

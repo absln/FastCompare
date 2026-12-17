@@ -44,10 +44,32 @@ fn csv_report_lists_changed_lines_only() {
         right.to_str().unwrap(),
     ]);
 
-    assert!(text.starts_with("side,line,text\n"));
-    assert!(text.contains("left,2,\"b\""));
-    assert!(text.contains("right,2,\"B\""));
+    assert!(text.starts_with("side,line,kind,text\n"));
+    assert!(text.contains("left,2,change,\"b\""));
+    assert!(text.contains("right,2,change,\"B\""));
     assert!(!text.contains("left,1,"), "unchanged lines must not appear");
+}
+
+#[test]
+fn csv_report_marks_minor_rows_as_minor() {
+    let dir = tmpdir("txt-csv-minor");
+    let left = dir.join("left.txt");
+    let right = dir.join("right.txt");
+    fs::write(&left, "let x = 1;\n").unwrap();
+    fs::write(&right, "let x = 1;   \n").unwrap();
+    let text = run(&[
+        "--whitespace",
+        "trailing",
+        "--report",
+        "csv",
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+    ]);
+    assert!(text.contains("left,1,minor,"), "{text}");
+    assert!(
+        !text.contains(",change,"),
+        "只差行尾空格不该当成实改动：{text}"
+    );
 }
 
 #[test]
@@ -241,4 +263,65 @@ fn a_missing_final_newline_is_reported_and_exits_dirty() {
     );
     assert!(stdout.contains("末尾换行：左 有 / 右 无"), "{stdout}");
     assert_eq!(out.status.code(), Some(1));
+}
+#[test]
+fn text_summary_mentions_minor_lines() {
+    let dir = tmpdir("txt-minor");
+    let left = dir.join("left.txt");
+    let right = dir.join("right.txt");
+    fs::write(&left, "let x = 1;\n").unwrap();
+    fs::write(&right, "let x = 1;   \n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_fcmp"))
+        .args([
+            "--whitespace",
+            "trailing",
+            left.to_str().unwrap(),
+            right.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    // BUG-04：旧文案是「0 insertion(s), 0 deletion(s), 0 changed block(s)」却 exit 1。
+    assert!(
+        stdout.contains("differ only in whitespace / letter case (1 minor line(s))"),
+        "{stdout}"
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn table_csv_and_html_reports_are_not_silently_downgraded() {
+    let dir = tmpdir("table-formats");
+    let (left, right) = table_pair(&dir);
+    let csv = run(&[
+        "--table",
+        "--key",
+        "1",
+        "--tolerance",
+        "0.01",
+        "--report",
+        "csv",
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+    ]);
+    assert!(
+        csv.starts_with("sheet,kind,key,left_row,right_row,column,left,right,cell_kind\n"),
+        "{csv}"
+    );
+    assert!(csv.contains("\"name\",\"B\",\"BB\",different"), "{csv}");
+
+    let html = run(&[
+        "--table",
+        "--key",
+        "1",
+        "--tolerance",
+        "0.01",
+        "--report",
+        "html",
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+    ]);
+    assert!(html.starts_with("<!doctype html>"), "{html}");
+    assert!(html.contains("列「name」：B → BB"), "{html}");
+    assert!(html.trim_end().ends_with("</html>"), "{html}");
 }

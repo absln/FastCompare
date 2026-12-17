@@ -243,3 +243,39 @@ fn same_ending_on_both_sides_is_not_flagged() {
     assert!(!report.final_newline.differs());
     assert_eq!(report.final_newline.label(), "末尾换行 左有 · 右有");
 }
+
+#[test]
+fn ws_all_also_ignores_whitespace_inside_the_line() {
+    // BUG-05：`--whitespace all` 的文档写的是「忽略所有空白」，但旧实现只 trim 两端，
+    // 行内多一个空格就仍报差异。
+    let left = ["a b", "x_y"];
+    let right = ["a  b", "x_y"];
+    let diff = diff_slices(
+        &left,
+        &right,
+        &DiffOptions {
+            ws: WsPolicy::All,
+            ..Default::default()
+        },
+    );
+    // 「忽略」在本引擎里的口径是「不算内容改动、标成次要差异」——和 Trailing 一致：
+    // 行内有空白差不再算 Replace（旧实现会算成 1 处内容改动）。
+    assert_eq!(diff.stats.added, 0);
+    assert_eq!(diff.stats.removed, 0);
+    assert_eq!(diff.stats.changed, 0);
+    assert_eq!(diff.stats.minor, 1, "行内空白差应归入次要差异");
+    assert!(diff.hunks.iter().any(|h| h.tag == Tag::Minor));
+
+    // Trailing 只管行尾，行内空白仍算内容改动，两者不能混同。
+    let trailing = diff_slices(
+        &left,
+        &right,
+        &DiffOptions {
+            ws: WsPolicy::Trailing,
+            ..Default::default()
+        },
+    );
+    assert_eq!(trailing.stats.hunks, 1);
+    assert_eq!(trailing.stats.minor, 0);
+    assert_eq!(trailing.stats.changed, 1);
+}

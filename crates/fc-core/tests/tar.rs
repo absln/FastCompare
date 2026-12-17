@@ -230,3 +230,57 @@ fn compares_against_a_real_folder() {
     assert_eq!(status("sub"), Some(DirStatus::Same));
     assert_eq!(status("extra.txt"), Some(DirStatus::LeftOnly));
 }
+
+#[test]
+fn an_empty_tar_gz_is_a_valid_empty_archive() {
+    // BUG-01：`tarfile.open(..., "w:gz")` 出来的空归档只是两个零块被 gzip 包了一层，
+    // 以前会被当成「单个 gzip 文件」拒掉。
+    let dir = scratch("empty-gz");
+    let tar = dir.join("empty.tar.gz");
+    let raw = vec![0u8; 1024];
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&raw).unwrap();
+    fs::write(&tar, encoder.finish().unwrap()).unwrap();
+
+    assert!(rels(&tar).is_empty());
+    let folder = dir.join("empty");
+    fs::create_dir_all(&folder).unwrap();
+    let report = compare_dirs(&tar, &folder, &DirOptions::plain()).unwrap();
+    assert_eq!(report.entries.len(), 0);
+}
+
+#[test]
+fn a_plain_gzip_file_is_still_rejected() {
+    // 空归档被放行以后，真正的「单个 gzip 文件」还得照旧报错。
+    let dir = scratch("plain-gz");
+    let gz = dir.join("notes.txt.gz");
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(b"just a text file").unwrap();
+    fs::write(&gz, encoder.finish().unwrap()).unwrap();
+    let err = match tarsource::open(&gz) {
+        Ok(_) => panic!("single gzip 文件不该被当成归档"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("不是 tar 归档"), "err: {err}");
+}
+
+#[test]
+fn gnu_long_names_do_not_carry_a_trailing_nul() {
+    // BUG-02：单段名字超过 100 字节只能走 GNU `L` 头，载荷尾巴带 `\0` 会让名字
+    // 与目录里的名字对不上（以前只测了能落进 ustar prefix+name 拆分的名字）。
+    let dir = scratch("gnu-long");
+    let tar = dir.join("long.tar");
+    empty_tar(&tar);
+    let long = format!("{}.txt", "很长的名字".repeat(12));
+    assert!(
+        long.len() > 100,
+        "name must exceed one block: {}",
+        long.len()
+    );
+    update_archive_entries(&tar, &[(long.clone(), b"x".to_vec())], &[]).unwrap();
+
+    let listed = rels(&tar);
+    assert_eq!(listed.len(), 1, "listed: {listed:?}");
+    assert_eq!(listed[0].0, long);
+    assert!(!listed[0].0.contains('\0'));
+}

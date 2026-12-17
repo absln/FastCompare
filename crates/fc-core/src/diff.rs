@@ -448,17 +448,26 @@ pub fn normalized_line<'a>(line: &'a str, opts: &DiffOptions) -> Cow<'a, str> {
 }
 
 fn normalize<'a>(line: &'a str, opts: &DiffOptions) -> Cow<'a, str> {
-    let trimmed = match opts.ws {
-        WsPolicy::None => line,
-        WsPolicy::Trailing => line.trim_end_matches([' ', '\t']),
-        WsPolicy::All => line.trim_matches([' ', '\t']),
+    let mut out = match opts.ws {
+        WsPolicy::None => Cow::Borrowed(line),
+        WsPolicy::Trailing => Cow::Borrowed(line.trim_end_matches([' ', '\t'])),
+        // 「忽略所有空白」＝行内空白也去掉（BC 同义）：`a b` 与 `a  b` 视为同一行。
+        // 只 trim 两端会把这条选项做成「忽略行首尾空白」，与枚举文档不符（BUG-05）。
+        WsPolicy::All => {
+            if line.contains([' ', '\t']) {
+                Cow::Owned(
+                    line.chars()
+                        .filter(|ch| !matches!(ch, ' ' | '\t'))
+                        .collect::<String>(),
+                )
+            } else {
+                Cow::Borrowed(line)
+            }
+        }
     };
 
     if opts.ignore_case {
-        Cow::Owned(trimmed.to_lowercase())
-    } else if trimmed.len() == line.len() {
-        Cow::Borrowed(line)
-    } else {
-        Cow::Borrowed(trimmed)
+        out = Cow::Owned(out.to_lowercase());
     }
+    out
 }

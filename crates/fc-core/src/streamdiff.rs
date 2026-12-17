@@ -221,11 +221,25 @@ fn utf8_prefix_is_clean(bytes: &[u8]) -> bool {
 }
 
 fn hash_line(body: &[u8], opts: &DiffOptions) -> u64 {
-    let trimmed: &[u8] = match opts.ws {
-        WsPolicy::None => body,
-        WsPolicy::Trailing => trim_end(body),
-        WsPolicy::All => trim_end(trim_start(body)),
+    // 「忽略所有空白」要把行内空白也去掉：只按一端 trim 会让 `a b` / `a  b`
+    // 算出不同哈希，流式比较与整份比较的结论就对不上（BUG-05）。
+    let stripped: std::borrow::Cow<'_, [u8]> = match opts.ws {
+        WsPolicy::None => std::borrow::Cow::Borrowed(body),
+        WsPolicy::Trailing => std::borrow::Cow::Borrowed(trim_end(body)),
+        WsPolicy::All => {
+            if body.iter().any(|byte| matches!(byte, b' ' | b'\t')) {
+                std::borrow::Cow::Owned(
+                    body.iter()
+                        .copied()
+                        .filter(|byte| !matches!(byte, b' ' | b'\t'))
+                        .collect::<Vec<u8>>(),
+                )
+            } else {
+                std::borrow::Cow::Borrowed(body)
+            }
+        }
     };
+    let trimmed: &[u8] = stripped.as_ref();
 
     // Word-at-a-time mixing with the length folded in. FNV is serial by
     // nature (one multiply per byte) and made the scan the slowest part of a
@@ -261,14 +275,6 @@ fn trim_end(bytes: &[u8]) -> &[u8] {
         end -= 1;
     }
     &bytes[..end]
-}
-
-fn trim_start(bytes: &[u8]) -> &[u8] {
-    let mut start = 0;
-    while start < bytes.len() && matches!(bytes[start], b' ' | b'\t') {
-        start += 1;
-    }
-    &bytes[start..]
 }
 
 /// Diff two scans. Indices are line numbers, so the hunks are directly usable.
