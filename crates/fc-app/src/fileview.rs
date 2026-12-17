@@ -128,6 +128,8 @@ pub struct GridData {
     pub structural: Option<fc_core::structview::Kind>,
     /// 结构化视图两侧每个「路径」的值在原文里的字节区间（写回 `UX-09` 用）。
     pub spans: Option<StructSpans>,
+    /// 真表格是 xlsx 时两侧各自的工作表名（写回要落到 `工作表!B4` 上）；CSV 为 `None`。
+    pub sheets: Option<(String, String)>,
 }
 
 /// 两侧的路径 → 原文区间表。写回时按路径找区间，只替换那一段字节。
@@ -321,11 +323,14 @@ pub fn table_grid(
     };
     let table_diff = fc_core::table::compare(&left_table, &right_table, &table_opts);
     let summary = table_summary(&left_sheet, &right_sheet, right_matched, mode, &table_diff);
+    let sheets = (!left_sheet.is_empty() || !right_sheet.is_empty())
+        .then(|| (left_sheet.clone(), right_sheet.clone()));
     FileView::Grid(GridData {
         grid: fc_core::table::grid(&left_table, &right_table, &table_diff),
         summary,
         structural: None,
         spans: None,
+        sheets,
     })
 }
 
@@ -452,6 +457,7 @@ pub fn struct_grid(
         summary,
         structural: Some(sides.kind),
         spans: Some(spans),
+        sheets: None,
     }))
 }
 

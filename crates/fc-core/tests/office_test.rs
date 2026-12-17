@@ -1,9 +1,9 @@
 //! `.docx` and `.xlsx` are read as what a person typed, not as packed bytes.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
-use fc_core::office::{docx_lines, is_docx, is_xlsx, xlsx_diff, CellKind};
+use fc_core::office::{copy_cells, docx_lines, is_docx, is_xlsx, xlsx_diff, CellKind};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -88,6 +88,11 @@ fn xlsx_sheet(path: &Path, sheet: &str) {
             (
                 "xl/_rels/workbook.xml.rels",
                 r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            // 样式表只为「样式下标跨工作簿」这条测试存在：下标 0–4 都可引用。
+            (
+                "xl/styles.xml",
+                r#"<styleSheet><cellXfs count="5"><xf numFmtId="0"/><xf numFmtId="2"/><xf numFmtId="14"/><xf numFmtId="4"/><xf numFmtId="9"/></cellXfs></styleSheet>"#,
             ),
             ("xl/worksheets/sheet1.xml", sheet),
         ],
@@ -499,4 +504,236 @@ fn docx_headers_footers_comments_and_tracked_changes_are_compared() {
     assert_eq!(path("p[2]").unwrap().text, "⟦+15%⟧⟦-12%⟧");
     assert_eq!(path("ftr[1].p[1]").unwrap().text, "第 1 页");
     assert_eq!(path("cmt[2]").unwrap().text, "王五：已改");
+}
+
+/// 读 zip 里某个条目的原文（断言「搬过来的是一整段 `<c>`」用）。
+fn zip_entry(path: &Path, name: &str) -> String {
+    let file = std::fs::File::open(path).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    let mut entry = archive.by_name(name).unwrap();
+    let mut text = String::new();
+    entry.read_to_string(&mut text).unwrap();
+    text
+}
+
+fn sheet_xml(rows: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#
+    )
+}
+
+#[test]
+fn copy_cells_brings_the_formula_and_its_style_across() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("left.xlsx");
+    let right = temp.path().join("right.xlsx");
+    let book = |path: &Path, cached: &str| {
+        xlsx_sheet(
+            path,
+            &sheet_xml(&format!(
+                r#"<row r="1"><c r="A1" t="inlineStr"><is><t>合计</t></is></c></row><row r="2"><c r="B2" s="2"><f>SUM(B9:C9)</f><v>{cached}</v></c><c r="C2"><v>9</v></c></row>"#
+            )),
+        );
+    };
+    book(&left, "8");
+    book(&right, "3");
+
+    let cells = [("Sheet1".to_string(), "B2".to_string())];
+    let bytes = copy_cells(&left, &right, &cells).unwrap().unwrap();
+    std::fs::write(&right, &bytes).unwrap();
+
+    // 写回去的是整段 `<c>`：公式、缓存值、样式下标都在，不是「把 8 当文本塞进格子」。
+    let raw = zip_entry(&right, "xl/worksheets/sheet1.xml");
+    assert!(
+        raw.contains(r#"<c r="B2" s="2"><f>SUM(B9:C9)</f><v>8</v></c>"#),
+        "{raw}"
+    );
+    // 同一张表读出来，这一行和左边一样了。
+    let right_table = &fc_core::office::sheet_tables(&right).unwrap()[0].1;
+    let left_table = &fc_core::office::sheet_tables(&left).unwrap()[0].1;
+    assert_eq!(right_table.rows, left_table.rows);
+    // 再搬一次：已经一样，返回 None，不产生无意义的写盘。
+    assert!(copy_cells(&left, &right, &cells).unwrap().is_none());
+}
+
+#[test]
+fn copy_cells_inserts_missing_cells_in_column_and_row_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("left.xlsx");
+    let right = temp.path().join("right.xlsx");
+    xlsx_sheet(
+        &left,
+        &sheet_xml(
+            r#"<row r="3"><c r="B3"><v>7</v></c></row><row r="5"><c r="A5"><v>42</v></c></row>"#,
+        ),
+    );
+    xlsx_sheet(
+        &right,
+        &sheet_xml(r#"<row r="3"><c r="C3"><v>99</v></c></row>"#),
+    );
+
+    let cells = [
+        ("Sheet1".to_string(), "B3".to_string()),
+        ("Sheet1".to_string(), "A5".to_string()),
+    ];
+    let bytes = copy_cells(&left, &right, &cells).unwrap().unwrap();
+    std::fs::write(&right, &bytes).unwrap();
+    let raw = zip_entry(&right, "xl/worksheets/sheet1.xml");
+    // 行内按列序放在 C3 前面
+    assert!(
+        raw.contains(r#"<row r="3"><c r="B3"><v>7</v></c><c r="C3"><v>99</v></c></row>"#),
+        "{raw}"
+    );
+    // 整行都没有时按行号顺序补一行
+    assert!(
+        raw.contains(r#"<row r="5"><c r="A5"><v>42</v></c></row>"#),
+        "{raw}"
+    );
+}
+
+#[test]
+fn copy_cells_inlines_a_shared_string_so_the_text_survives() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("left.xlsx");
+    let right = temp.path().join("right.xlsx");
+    // 两边共享字符串表的排列故意不同：同一个索引指着不同的字。
+    let book = |path: &Path, shared: &[&str]| {
+        let sst = format!(
+            r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{}</sst>"#,
+            shared
+                .iter()
+                .map(|text| format!("<si><t>{text}</t></si>"))
+                .collect::<String>()
+        );
+        let sheet = sheet_xml(r#"<row r="2"><c r="A2" t="s"><v>1</v></c></row>"#);
+        write_zip(
+            path,
+            &[
+                ("[Content_Types].xml", "<Types/>"),
+                (
+                    "xl/workbook.xml",
+                    r#"<workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+                ),
+                ("xl/sharedStrings.xml", &sst),
+                ("xl/worksheets/sheet1.xml", &sheet),
+            ],
+        );
+    };
+    book(&left, &["合计", "甲"]);
+    book(&right, &["乙", "丙", "合计"]);
+
+    let cells = [("Sheet1".to_string(), "A2".to_string())];
+    let bytes = copy_cells(&left, &right, &cells).unwrap().unwrap();
+    std::fs::write(&right, &bytes).unwrap();
+    let raw = zip_entry(&right, "xl/worksheets/sheet1.xml");
+    // 不能照抄 `t="s"><v>1</v>`（那在右表里是「丙」），要把文字内联过来。
+    assert!(
+        raw.contains(r#"<c r="A2" t="inlineStr"><is><t xml:space="preserve">甲</t></is></c>"#),
+        "{raw}"
+    );
+    let table = &fc_core::office::sheet_tables(&right).unwrap()[0].1;
+    assert_eq!(table.rows[1][0], "甲");
+}
+
+#[test]
+fn copy_cells_drops_a_style_index_the_target_does_not_have() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("left.xlsx");
+    let right = temp.path().join("right.xlsx");
+    let book = |path: &Path, styles_xml: &str, cell: &str| {
+        let sheet = sheet_xml(&format!("<row r=\"2\">{cell}</row>"));
+        write_zip(
+            path,
+            &[
+                ("[Content_Types].xml", "<Types/>"),
+                (
+                    "xl/workbook.xml",
+                    r#"<workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+                ),
+                ("xl/styles.xml", styles_xml),
+                ("xl/worksheets/sheet1.xml", &sheet),
+            ],
+        );
+    };
+    // 左表有 5 个 cellXfs（下标 0–4），右表只有 1 个。
+    book(
+        &left,
+        r#"<styleSheet><cellXfs count="5"><xf numFmtId="0"/><xf numFmtId="2"/><xf numFmtId="14"/><xf numFmtId="4"/><xf numFmtId="9"/></cellXfs></styleSheet>"#,
+        r#"<c r="A2" s="4"><v>0.45</v></c>"#,
+    );
+    book(
+        &right,
+        r#"<styleSheet><cellXfs count="1"><xf numFmtId="0"/></cellXfs></styleSheet>"#,
+        r#"<c r="A2"><v>1</v></c>"#,
+    );
+
+    let cells = [("Sheet1".to_string(), "A2".to_string())];
+    let bytes = copy_cells(&left, &right, &cells).unwrap().unwrap();
+    std::fs::write(&right, &bytes).unwrap();
+    let raw = zip_entry(&right, "xl/worksheets/sheet1.xml");
+    // 右表没有第 4 号样式：下标留着 Excel 会报文件有问题，所以丢掉。
+    assert!(raw.contains(r#"<c r="A2"><v>0.45</v></c>"#), "{raw}");
+}
+
+#[test]
+fn copy_cells_turns_a_shared_follower_into_an_explicit_formula() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("left.xlsx");
+    let right = temp.path().join("right.xlsx");
+    // 左：E2 是共享公式主格，E3 只有 `<f t="shared" si="0"/>` 这个从格标记。
+    xlsx_sheet(
+        &left,
+        &sheet_xml(
+            r#"<row r="2"><c r="B2"><v>1</v></c><c r="D2"><v>3</v></c><c r="E2"><f t="shared" ref="E2:E3" si="0">SUM(B2:D2)</f><v>4</v></c></row><row r="3"><c r="B3"><v>2</v></c><c r="D3"><v>5</v></c><c r="E3"><f t="shared" si="0"/><v>7</v></c></row>"#,
+        ),
+    );
+    xlsx_sheet(
+        &right,
+        &sheet_xml(r#"<row r="3"><c r="E3"><v>9</v></c></row>"#),
+    );
+
+    let cells = [("Sheet1".to_string(), "E3".to_string())];
+    let bytes = copy_cells(&left, &right, &cells).unwrap().unwrap();
+    std::fs::write(&right, &bytes).unwrap();
+    let raw = zip_entry(&right, "xl/worksheets/sheet1.xml");
+    // 跨工作簿照抄 `si` 编号会让 Excel 报「文件需修复」：换成按本格地址平移过的显式公式。
+    assert!(raw.contains("<f>SUM(B3:D3)</f>"), "{raw}");
+    assert!(!raw.contains("t=\"shared\""), "{raw}");
+    // 单元格本身也读得出来了（公式 + 缓存值）。
+    let table = &fc_core::office::sheet_tables(&right).unwrap()[0].1;
+    assert!(table
+        .rows
+        .iter()
+        .flatten()
+        .any(|cell| cell == "=SUM(B3:D3) ⇒ 7"));
+}
+
+#[test]
+fn copy_cells_clears_a_cell_the_other_side_does_not_have() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("left.xlsx");
+    let right = temp.path().join("right.xlsx");
+    xlsx_sheet(
+        &left,
+        &sheet_xml(r#"<row r="2"><c r="A2"><v>1</v></c></row>"#),
+    );
+    xlsx_sheet(
+        &right,
+        &sheet_xml(r#"<row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>5</v></c></row>"#),
+    );
+
+    let cells = [("Sheet1".to_string(), "B2".to_string())];
+    let bytes = copy_cells(&left, &right, &cells).unwrap().unwrap();
+    std::fs::write(&right, &bytes).unwrap();
+    let raw = zip_entry(&right, "xl/worksheets/sheet1.xml");
+    assert!(!raw.contains(r#"r="B2""#), "{raw}");
+    assert!(raw.contains(r#"<c r="A2"><v>1</v></c>"#), "{raw}");
 }

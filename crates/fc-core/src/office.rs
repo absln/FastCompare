@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Cursor, Read, Seek, Write};
 use std::path::Path;
 
 use zip::ZipArchive;
@@ -41,7 +41,7 @@ fn read_entry(archive: &mut ZipArchive<BufReader<File>>, name: &str) -> std::io:
     Ok(text)
 }
 
-fn read_entry_opt(archive: &mut ZipArchive<BufReader<File>>, name: &str) -> Option<String> {
+fn read_entry_opt<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Option<String> {
     let mut entry = archive.by_name(name).ok()?;
     let mut text = String::new();
     entry.read_to_string(&mut text).ok()?;
@@ -807,7 +807,7 @@ pub fn sheet_tables(path: &Path) -> std::io::Result<Vec<(String, crate::table::T
         .collect())
 }
 
-fn shared_strings(archive: &mut ZipArchive<BufReader<File>>) -> Vec<String> {
+fn shared_strings<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Vec<String> {
     let Some(xml) = read_entry_opt(archive, "xl/sharedStrings.xml") else {
         return Vec::new();
     };
@@ -828,7 +828,7 @@ fn shared_strings(archive: &mut ZipArchive<BufReader<File>>) -> Vec<String> {
 }
 
 /// Sheet name + the zip entry that holds its XML, in workbook order.
-fn sheet_plan(archive: &mut ZipArchive<BufReader<File>>) -> Vec<(String, String)> {
+fn sheet_plan<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Vec<(String, String)> {
     let mut rels: BTreeMap<String, String> = BTreeMap::new();
     if let Some(xml) = read_entry_opt(archive, "xl/_rels/workbook.xml.rels") {
         let mut cursor = 0usize;
@@ -937,7 +937,7 @@ fn builtin_format(id: u32) -> Option<&'static str> {
     }
 }
 
-fn styles(archive: &mut ZipArchive<BufReader<File>>) -> Styles {
+fn styles<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Styles {
     let Some(xml) = read_entry_opt(archive, "xl/styles.xml") else {
         return Styles::default();
     };
@@ -1463,6 +1463,403 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     let start = tag.find(&needle)? + needle.len();
     let end = tag[start..].find('"')? + start;
     Some(tag[start..end].to_string())
+}
+
+// ---------------------------------------------------------------- xlsx 写回
+
+/// 把 `source` 里那几格（`(工作表, "B4")`）的 XML 原样搬进 `target` 的同一位置，
+/// 返回整份新的 target 字节。一处都不用改（或对面本来没有这一格）时返回 `None`。
+///
+/// 「使两侧相同」在 xlsx 上就是这个动作：`<c>` 整段照抄，公式、类型 `t`、样式下标 `s`
+/// 跟着一起过来。按显示值反推单元格结构做不到这件事——把 `=SUM(B3:D3)` 写成它的缓存值
+/// 就等于把公式删了，而 `0.00` 格式的 `3.14159` 也没法从 `3.14` 还原回去。
+pub fn copy_cells(
+    source: &Path,
+    target: &Path,
+    cells: &[(String, String)],
+) -> std::io::Result<Option<Vec<u8>>> {
+    let src = std::fs::read(source)?;
+    let tgt = std::fs::read(target)?;
+    copy_cells_bytes(&src, &tgt, cells)
+}
+
+/// `copy_cells` 的字节版：归档里的 xlsx 也能写回来（写盘与撤销交给上层事务）。
+pub fn copy_cells_bytes(
+    source: &[u8],
+    target: &[u8],
+    cells: &[(String, String)],
+) -> std::io::Result<Option<Vec<u8>>> {
+    if cells.is_empty() {
+        return Ok(None);
+    }
+    let mut src = zip_of(source)?;
+    let mut tgt = zip_of(target)?;
+    let shared = shared_strings(&mut src);
+    let style_count = styles(&mut tgt).xfs.len();
+    let mut wanted: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (sheet, address) in cells {
+        wanted
+            .entry(sheet.clone())
+            .or_default()
+            .push(address.clone());
+    }
+    let mut patches: BTreeMap<String, String> = BTreeMap::new();
+    for (sheet, addresses) in &wanted {
+        let (Some(src_entry), Some(tgt_entry)) =
+            (sheet_entry(&mut src, sheet), sheet_entry(&mut tgt, sheet))
+        else {
+            continue;
+        };
+        let (Some(src_xml), Some(tgt_xml)) = (
+            read_entry_opt(&mut src, &src_entry),
+            read_entry_opt(&mut tgt, &tgt_entry),
+        ) else {
+            continue;
+        };
+        let mut xml = tgt_xml;
+        let mut changed = false;
+        for address in addresses {
+            match cell_span(&src_xml, address) {
+                Some((start, end)) => {
+                    let cell = explicit_formula(&src_xml[start..end], &src_xml, address);
+                    let cell = inline_shared_string(&cell, &shared);
+                    let cell = fit_style(&cell, style_count);
+                    if let Some(next) = put_cell(&xml, address, &cell) {
+                        xml = next;
+                        changed = true;
+                    }
+                }
+                // 对面干脆没有这一格：把目标这一格删掉，才算「两侧相同」。
+                None => {
+                    if let Some(next) = drop_cell(&xml, address) {
+                        xml = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            patches.insert(tgt_entry, xml);
+        }
+    }
+    if patches.is_empty() {
+        return Ok(None);
+    }
+    rebuild_zip(target, &patches).map(Some)
+}
+
+/// 共享公式的写法（`<f t="shared" ref="E2:E3" si="0">`、从格只有 `<f t="shared" si="0"/>`）
+/// 只在同一个工作簿里成立：`si` 是全局编号，从格靠它找主格。照抄到另一个工作簿时那边的
+/// 编号对不上，Excel 会说「文件已损坏，需要修复」。所以搬过去之前先换成显式公式：
+/// 主格取它自己的 `<f>` 文本，从格按主格公式平移到本格地址。
+fn explicit_formula(cell: &str, sheet_xml: &str, address: &str) -> String {
+    let Some(at) = find_open(cell, 0, "<f") else {
+        return cell.to_string();
+    };
+    let Some(tag_end) = cell[at..].find('>') else {
+        return cell.to_string();
+    };
+    let ftag = &cell[at..at + tag_end];
+    if attr(ftag, "t").as_deref() != Some("shared") {
+        return cell.to_string();
+    }
+    let self_closing = ftag.ends_with('/');
+    let body_end = if self_closing {
+        at + tag_end + 1
+    } else {
+        match cell[at..].find("</f>") {
+            Some(offset) => at + offset + 4,
+            None => return cell.to_string(),
+        }
+    };
+    let text = if self_closing {
+        let Some(si) = attr(ftag, "si") else {
+            return cell.to_string();
+        };
+        let Some((formula, master)) = shared_masters(sheet_xml).get(&si).cloned() else {
+            return cell.to_string();
+        };
+        shift_formula(&formula, &master, address)
+    } else {
+        unescape(&cell[tag_end + 1..body_end - 4])
+    };
+    let mut out = String::with_capacity(cell.len() + text.len());
+    out.push_str(&cell[..at]);
+    out.push_str("<f>");
+    out.push_str(&escape_xml(&text));
+    out.push_str("</f>");
+    out.push_str(&cell[body_end..]);
+    out
+}
+
+fn escape_xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// 样式下标 `s` 指本工作簿 `styles.xml` 里 `cellXfs` 的第 N 项；对侧的下标在目标里
+/// 可能根本不存在（Excel 打开会说文件有问题）。越界就丢掉 `s`：宁可显示成常规格式，
+/// 也不让一个格式差异把整份工作簿弄坏。
+fn fit_style(cell: &str, count: usize) -> String {
+    let Some(tag_end) = cell.find('>') else {
+        return cell.to_string();
+    };
+    let tag = &cell[..tag_end];
+    let Some(index) = attr(tag, "s").and_then(|value| value.trim().parse::<usize>().ok()) else {
+        return cell.to_string();
+    };
+    if index < count {
+        return cell.to_string();
+    }
+    let stripped = tag.replacen(&format!(" s=\"{index}\""), "", 1);
+    format!("{stripped}{}", &cell[tag_end..])
+}
+
+/// 共享字符串（`t="s"` 指 `sharedStrings.xml` 的第 N 条）只在同一个工作簿里成立：
+/// 两边的字符串表排列不同，照抄索引会显示成别的字。搬过去时按原文内联（`t="inlineStr"`），
+/// 内容一定对，代价只是不再复用共享表——一处差异换一次落盘，这点体积无所谓。
+fn inline_shared_string(cell: &str, shared: &[String]) -> String {
+    let Some(tag_end) = cell.find('>') else {
+        return cell.to_string();
+    };
+    let tag = &cell[..tag_end];
+    if attr(tag, "t").as_deref() != Some("s") {
+        return cell.to_string();
+    }
+    let self_closing = tag.ends_with('/');
+    let body_start = tag_end + 1;
+    let body_end = if self_closing {
+        body_start
+    } else {
+        cell[body_start..]
+            .find("</c>")
+            .map(|offset| body_start + offset)
+            .unwrap_or(cell.len())
+    };
+    let Some(index) =
+        raw_value(&cell[body_start..body_end]).and_then(|value| value.trim().parse::<usize>().ok())
+    else {
+        return cell.to_string();
+    };
+    let Some(text) = shared.get(index) else {
+        return cell.to_string();
+    };
+    let head = tag.replacen(r#"t="s""#, r#"t="inlineStr""#, 1);
+    let head = head.trim_end_matches('/').trim_end();
+    let inline = format!(
+        "<is><t xml:space=\"preserve\">{}</t></is>",
+        escape_xml(text)
+    );
+    if self_closing {
+        return format!("{head}>{inline}</c>");
+    }
+    let body = &cell[body_start..body_end];
+    let rest = match (body.find("<v>"), body.find("</v>")) {
+        (Some(open), Some(close)) if close > open => &body[close + 4..],
+        _ => body,
+    };
+    format!("{head}>{inline}{rest}</c>")
+}
+
+fn zip_of(bytes: &[u8]) -> std::io::Result<ZipArchive<Cursor<&[u8]>>> {
+    ZipArchive::new(Cursor::new(bytes))
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))
+}
+
+/// 工作表名 → 装它 XML 的 zip 条目；名字对不上（对面把表改名了）就退回第一张。
+fn sheet_entry<R: Read + Seek>(archive: &mut ZipArchive<R>, sheet: &str) -> Option<String> {
+    let plan = sheet_plan(archive);
+    plan.iter()
+        .find(|(name, _)| name.trim() == sheet.trim())
+        .or_else(|| plan.first())
+        .map(|(_, target)| target.clone())
+}
+
+/// `<c r="B4" …/>` 或 `<c r="B4" …>…</c>` 在 XML 里的字节区间。
+fn cell_span(xml: &str, address: &str) -> Option<(usize, usize)> {
+    let mut cursor = 0usize;
+    while let Some(offset) = xml[cursor..].find("<c ") {
+        let at = cursor + offset;
+        let tag_end = xml[at..].find('>')? + at;
+        let tag = &xml[at..tag_end];
+        let self_closing = tag.ends_with('/');
+        let end = if self_closing {
+            tag_end + 1
+        } else {
+            xml[tag_end..]
+                .find("</c>")
+                .map(|offset| tag_end + offset + 4)
+                .unwrap_or(xml.len())
+        };
+        if attr(tag, "r").as_deref() == Some(address) {
+            return Some((at, end));
+        }
+        cursor = end;
+    }
+    None
+}
+
+/// 把 `cell` 放到 XML 的 `address` 处：有这一格就整段替换，没有就按列序插进那一行，
+/// 行也没有就按行序新建一行。返回 `None` 表示原文里已经一模一样，不用动。
+fn put_cell(xml: &str, address: &str, cell: &str) -> Option<String> {
+    if let Some((start, end)) = cell_span(xml, address) {
+        if xml[start..end] == *cell {
+            return None;
+        }
+        let mut out = String::with_capacity(xml.len() + cell.len());
+        out.push_str(&xml[..start]);
+        out.push_str(cell);
+        out.push_str(&xml[end..]);
+        return Some(out);
+    }
+    let (row, column) = cell_ref(address)?;
+    insert_into_row(xml, row, column, cell)
+}
+
+/// 删掉 `address` 那一格（对面本来就没有这一格时用）。返回 `None` 表示本来就没有。
+fn drop_cell(xml: &str, address: &str) -> Option<String> {
+    let (start, end) = cell_span(xml, address)?;
+    let mut out = String::with_capacity(xml.len());
+    out.push_str(&xml[..start]);
+    out.push_str(&xml[end..]);
+    Some(out)
+}
+
+fn insert_into_row(xml: &str, row: i64, column: i64, cell: &str) -> Option<String> {
+    let want = row.to_string();
+    let mut cursor = 0usize;
+    while let Some(offset) = xml[cursor..].find("<row ") {
+        let at = cursor + offset;
+        let tag_end = xml[at..].find('>')? + at;
+        let tag = &xml[at..tag_end];
+        if attr(tag, "r").as_deref() != Some(want.as_str()) {
+            cursor = tag_end + 1;
+            continue;
+        }
+        if tag.ends_with('/') {
+            // `<row r="3"/>`：展开成一个带格子的行。
+            let open = xml[at..tag_end].trim_end_matches('/').trim_end();
+            let expanded = format!("{open}>{cell}</row>");
+            let mut out = String::with_capacity(xml.len() + expanded.len());
+            out.push_str(&xml[..at]);
+            out.push_str(&expanded);
+            out.push_str(&xml[tag_end + 1..]);
+            return Some(out);
+        }
+        let body_start = tag_end + 1;
+        let body_end = xml[body_start..]
+            .find("</row>")
+            .map(|offset| body_start + offset)
+            .unwrap_or(xml.len());
+        let at_body = cell_position(&xml[body_start..body_end], column);
+        let mut out = String::with_capacity(xml.len() + cell.len());
+        out.push_str(&xml[..body_start + at_body]);
+        out.push_str(cell);
+        out.push_str(&xml[body_start + at_body..]);
+        return Some(out);
+    }
+    // 整行都没有：按行号顺序建一行。
+    let expanded = format!("<row r=\"{row}\">{cell}</row>");
+    let at = row_position(xml, row);
+    let mut out = String::with_capacity(xml.len() + expanded.len());
+    out.push_str(&xml[..at]);
+    out.push_str(&expanded);
+    out.push_str(&xml[at..]);
+    Some(out)
+}
+
+/// 行内插入点：第一格列号更大的就插在它前面，都不大就插到行尾（`</row>` 之前）。
+fn cell_position(body: &str, column: i64) -> usize {
+    let mut cursor = 0usize;
+    while let Some(offset) = body[cursor..].find("<c ") {
+        let at = cursor + offset;
+        let Some(tag_end) = body[at..].find('>') else {
+            return body.len();
+        };
+        let tag = &body[at..at + tag_end];
+        if let Some((_, other)) = attr(tag, "r").as_deref().and_then(cell_ref) {
+            if other > column {
+                return at;
+            }
+        }
+        let self_closing = tag.ends_with('/');
+        let end = if self_closing {
+            tag_end + 1
+        } else {
+            body[tag_end..]
+                .find("</c>")
+                .map(|offset| tag_end + offset + 4)
+                .unwrap_or(body.len())
+        };
+        cursor = end;
+    }
+    body.len()
+}
+
+/// 新行的位置：按 `r` 升序找第一个更大的行，都没有就放到 `</sheetData>` 前。
+fn row_position(xml: &str, row: i64) -> usize {
+    let mut cursor = 0usize;
+    while let Some(offset) = xml[cursor..].find("<row ") {
+        let at = cursor + offset;
+        let Some(tag_end) = xml[at..].find('>') else {
+            break;
+        };
+        let tag = &xml[at..at + tag_end];
+        let number = attr(tag, "r").and_then(|value| value.parse::<i64>().ok());
+        if number.is_some_and(|value| value > row) {
+            return at;
+        }
+        let self_closing = tag.ends_with('/');
+        let end = if self_closing {
+            tag_end + 1
+        } else {
+            xml[tag_end..]
+                .find("</row>")
+                .map(|offset| tag_end + offset + 6)
+                .unwrap_or(xml.len())
+        };
+        cursor = end;
+    }
+    xml.find("</sheetData>").unwrap_or(xml.len())
+}
+
+/// 重打 zip：只换补丁里的条目，其余逐条原样搬（压缩方式与时间戳照旧，
+/// 这样 Excel 不会因为「另一个工具重写过」而重置什么）。
+fn rebuild_zip(target: &[u8], patches: &BTreeMap<String, String>) -> std::io::Result<Vec<u8>> {
+    let mut archive = zip_of(target)?;
+    let mut out = Cursor::new(Vec::with_capacity(target.len() + 4096));
+    {
+        let mut writer = zip::ZipWriter::new(&mut out);
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).map_err(zip_problem)?;
+            let name = entry.name().to_string();
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(entry.compression())
+                .last_modified_time(entry.last_modified().unwrap_or_default());
+            if entry.is_dir() || name.ends_with('/') {
+                writer
+                    .add_directory(name.trim_end_matches('/'), options)
+                    .map_err(zip_problem)?;
+                continue;
+            }
+            writer
+                .start_file(name.clone(), options)
+                .map_err(zip_problem)?;
+            match patches.get(&name) {
+                Some(xml) => writer.write_all(xml.as_bytes())?,
+                None => {
+                    std::io::copy(&mut entry, &mut writer)?;
+                }
+            }
+        }
+        writer.finish().map_err(zip_problem)?;
+    }
+    Ok(out.into_inner())
+}
+
+fn zip_problem(err: zip::result::ZipError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
