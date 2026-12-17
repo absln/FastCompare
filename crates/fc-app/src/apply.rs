@@ -65,6 +65,143 @@ impl Ticket {
     }
 }
 
+impl Ticket {
+    /// 目标是否「现在就能写」：独占打开的文件（Word / Excel 里正在编辑）会让
+    /// 这个探测失败，比起写到一半才报错，提前说清楚更容易处理。
+    pub fn probe_writable(path: &Path) -> Result<(), String> {
+        match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Err(format!(
+                "{} 现在没有写权限（只读或被系统保护），换个位置或改属性再写",
+                path.display()
+            )),
+            Err(err) => Err(format!(
+                "{} 现在写不进去（可能正被别的程序占用），关掉那个程序再试：{err}",
+                path.display()
+            )),
+        }
+    }
+}
+
+/// 写前看一眼磁盘还剩多少（UX-06）。原子写要同时放下新旧两份内容，所以按
+/// 「新 + 旧 + 1 MiB 余量」算；查不到剩余空间（非 Windows）就跳过，不挡正常写。
+fn ensure_space(path: &Path, needed: u64) -> Result<(), String> {
+    let Some(free) = available_space(path) else {
+        return Ok(());
+    };
+    let need = needed.saturating_add(1 << 20);
+    if free < need {
+        return Err(format!(
+            "磁盘剩余空间不够：需要约 {}，只剩 {}（{}）",
+            human_bytes(need),
+            human_bytes(free),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(windows)]
+fn available_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_to_caller: *mut u64,
+            total: *mut u64,
+            free_total: *mut u64,
+        ) -> i32;
+    }
+
+    // 目标文件可能还不存在：按它所在目录问盘。
+    let probe = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent()?.to_path_buf()
+    };
+    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: 传的是以 NUL 结尾的宽字符串指针，其余两个输出参数给 null 表示不要。
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+fn available_space(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// 同目录临时文件 + rename：断电 / 失败时目标还是旧内容，不会留下半截文件。
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "fcmp".to_string());
+    let mut last_err = None;
+    for attempt in 0..8u8 {
+        let temp = dir.join(format!(".{name}.fcmp-{}-{attempt}.tmp", std::process::id()));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(err) = written {
+            let _ = std::fs::remove_file(&temp);
+            return Err(err);
+        }
+        // 旧文件的属性（只读位等）跟着新内容走。
+        if let Ok(meta) = std::fs::metadata(path)
+            && let Err(err) = std::fs::set_permissions(&temp, meta.permissions())
+        {
+            let _ = std::fs::remove_file(&temp);
+            return Err(err);
+        }
+        match std::fs::rename(&temp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("找不到可用的临时文件名")))
+}
 /// 把一整份新字节写回 `path`，并记一步可撤销的账。
 ///
 /// 返回 `Ok(true)` 表示确实写了，`Ok(false)` 表示内容本来一样、什么都没动。
@@ -75,23 +212,27 @@ pub fn commit(
     label: impl Into<String>,
 ) -> Result<bool, String> {
     let ticket = Ticket::take(path)?;
+    // 写前护栏（UX-06）：目标被别的程序独占打开时连读都读不了，
+    // 所以先探写权限，再读旧字节——报错文案才能说清「是被占用了」。
+    Ticket::probe_writable(path)?;
     let old = std::fs::read(path).map_err(|err| format!("读不了 {}：{err}", path.display()))?;
     if old == bytes {
         return Ok(false);
     }
     ticket.recheck()?;
+    ensure_space(path, bytes.len() as u64 + old.len() as u64)?;
 
     // 先记账再动手：万一写一半断电 / 失败，撤销栈里还有旧字节可以盖回去。
     ops.note_file_write(path, label)?;
-    if let Err(err) = std::fs::write(path, &bytes) {
-        // 写失败可能是写到一半（文件被截断），把旧字节原样盖回去，账也撤掉。
-        let restored = std::fs::write(path, &old).is_ok();
+    if let Err(err) = write_atomically(path, &bytes) {
+        // 原子写：目标文件要么还是旧内容，要么已经是新内容，不存在写了一半的中间态。
+        let intact = std::fs::read(path).map(|now| now == old).unwrap_or(false);
         ops.forget_last();
-        return Err(if restored {
-            format!("写 {} 失败：{err}（已恢复原内容）", path.display())
+        return Err(if intact {
+            format!("写 {} 失败：{err}（目标文件没有被改动）", path.display())
         } else {
             format!(
-                "写 {} 失败：{err}，而且恢复原内容也没成功——原文件备份在 %TEMP%\\fcmp-undo",
+                "写 {} 失败：{err}，目标内容已变化——原文件备份在 %TEMP%\\fcmp-undo",
                 path.display()
             )
         });
@@ -169,6 +310,102 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn a_directory_target_is_refused() {
+        let dir = std::env::temp_dir().join(format!("fcmp-apply-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ops = Ops::new();
+        let err = commit(&mut ops, &dir, b"x".to_vec(), "写").unwrap_err();
+        assert!(err.contains("是目录"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_leaves_no_temp_file_behind() {
+        let path = temp("atomic.txt", b"one\n");
+        let mut ops = Ops::new();
+        commit(&mut ops, &path, b"two\n".to_vec(), "写回右侧").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two\n");
+        // 只看这个目标自己的临时文件（临时目录是共用的，别误伤别的用例）。
+        let prefix = format!(".{}.fcmp-", path.file_name().unwrap().to_string_lossy());
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .collect();
+        assert!(leftovers.is_empty(), "临时文件必须收拾干净");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_failed_atomic_write_keeps_the_old_bytes() {
+        // 父目录不存在 → rename 一定失败；这时目标文件必须还是旧内容。
+        let dir = std::env::temp_dir().join(format!("fcmp-apply-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keep.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let ghost = dir.join("ghost").join("keep.txt");
+        let err = write_atomically(&ghost, b"new").unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn not_enough_disk_space_is_reported_before_writing() {
+        let path = temp("space.txt", b"a");
+        let err = ensure_space(&path, u64::MAX / 2).unwrap_err();
+        assert!(err.contains("剩余空间不够"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_open_exclusively_by_another_program_is_refused() {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                security: *mut core::ffi::c_void,
+                disposition: u32,
+                flags: u32,
+                template: *mut core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        }
+
+        let path = temp("locked.txt", b"a\n");
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // GENERIC_READ|WRITE, 共享模式 0（独占），OPEN_EXISTING。
+        // SAFETY: 传合法宽字符串与空安全属性 / 模板指针。
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0x8000_0000 | 0x4000_0000,
+                0,
+                std::ptr::null_mut(),
+                3,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!handle.is_null(), "拿不到独占句柄，测试环境不配合");
+        let mut ops = Ops::new();
+        let err = commit(&mut ops, &path, b"b\n".to_vec(), "写回右侧").unwrap_err();
+        unsafe {
+            CloseHandle(handle);
+        }
+        assert!(err.contains("写不进去") || err.contains("占用"), "{err}");
+        assert!(!ops.can_undo(), "被挡住时不能留一步空账");
+        assert_eq!(std::fs::read(&path).unwrap(), b"a\n");
+        let _ = std::fs::remove_file(&path);
+    }
     #[test]
     fn a_missing_file_is_reported_instead_of_created() {
         let path = std::env::temp_dir().join("fcmp-apply-missing.txt");

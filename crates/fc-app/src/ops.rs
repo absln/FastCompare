@@ -17,10 +17,14 @@ const LIMIT: usize = 200;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum Action {
     /// 复制：撤销是删掉副本，重做是从源再复制一次。
+    /// 目标原本就存在时先把它备份到 `backup`，撤销才能把被覆盖的原件搬回来
+    /// （旧实现撤销只是 delete 目标，原件就永久丢了）。
     Copy {
         from: PathBuf,
         to: PathBuf,
         rel: String,
+        #[serde(default)]
+        backup: Option<PathBuf>,
     },
     /// 移动：撤销是移回去。
     Move {
@@ -135,14 +139,17 @@ impl Ops {
         rel: &str,
         verb: &str,
     ) -> Result<String, String> {
-        let result = fc_core::ops::copy(from, to, rel).map_err(|err| err.to_string())?;
         let target = PathBuf::from(to).join(rel);
+        // 覆盖前先把原件备份下来：撤销时才有东西搬回去。备份失败就不动手。
+        let backup = self.backup_target(&target, rel)?;
+        let result = fc_core::ops::copy(from, to, rel).map_err(|err| err.to_string())?;
         self.record(Step {
             label: format!("{verb} {rel}"),
             action: Action::Copy {
                 from: PathBuf::from(from),
                 to: PathBuf::from(to),
                 rel: rel.to_string(),
+                backup,
             },
         });
         Ok(format!(
@@ -203,15 +210,37 @@ impl Ops {
 
     /// 文件已经在外面搬好了：只把它记进账本，撤销 / 重做照常。
     /// 批量搬运在后台线程里跑（R2-4），回来这里补记，账本顺序仍是用户点下去的顺序。
-    pub fn record_copy(&mut self, from: &Path, to: &Path, rel: &str, verb: &str) {
+    /// `backup` 是搬之前对覆盖目标做的备份，撤销靠它把原件搬回来。
+    pub fn record_copy(
+        &mut self,
+        from: &Path,
+        to: &Path,
+        rel: &str,
+        verb: &str,
+        backup: Option<PathBuf>,
+    ) {
         self.record(Step {
             label: format!("{verb} {rel}"),
             action: Action::Copy {
                 from: PathBuf::from(from),
                 to: PathBuf::from(to),
                 rel: rel.to_string(),
+                backup,
             },
         });
+    }
+
+    /// 覆盖目标前的一份备份：目标不存在就返回 `None`（没有东西要救）。
+    /// 批量复制由后台线程在动手前调 `backup_any`，这里给单条路径用。
+    pub fn backup_target(&mut self, target: &Path, rel: &str) -> Result<Option<PathBuf>, String> {
+        if !target.exists() {
+            return Ok(None);
+        }
+        let slot = self.slot(rel);
+        let _ = std::fs::remove_dir_all(&slot);
+        let _ = std::fs::remove_file(&slot);
+        backup_any(target, &slot).map_err(|err| format!("备份被覆盖的原件失败：{err}"))?;
+        Ok(Some(slot))
     }
 
     /// 同上，移动。
@@ -414,10 +443,23 @@ impl Ops {
     /// 执行一个动作；撤销与重做都从这里走。
     fn apply(&self, action: &Action) -> Result<(), String> {
         match action {
-            Action::Copy { from, to, rel } => {
+            Action::Copy {
+                from,
+                to,
+                rel,
+                backup,
+            } => {
                 let target = to.join(rel);
                 if target.exists() {
-                    fc_core::ops::delete(to, rel).map_err(|err| err.to_string())?;
+                    // 重做时如果目标又冒出来了（用户自己改过），先把旧目标挪进备份，
+                    // 不能直接 delete 掉——那会把用户新放的文件扔掉。
+                    if let Some(backup) = backup {
+                        let _ = std::fs::remove_dir_all(backup);
+                        let _ = std::fs::remove_file(backup);
+                        backup_any(&target, backup).map_err(|err| format!("备份失败：{err}"))?;
+                    } else {
+                        fc_core::ops::delete(to, rel).map_err(|err| err.to_string())?;
+                    }
                 }
                 fc_core::ops::copy(from, to, rel)
                     .map(|_| ())
@@ -477,14 +519,22 @@ impl Ops {
     /// 反向动作：撤销用它，重做时也用它算新的撤销条目。
     fn inverse(&mut self, action: &Action) -> Result<Action, String> {
         Ok(match action {
-            Action::Copy { to, rel, .. } => {
-                let backup = self.slot(rel);
-                Action::Delete {
-                    backup,
+            Action::Copy {
+                to, rel, backup, ..
+            } => match backup {
+                // 复制时覆盖过原件：撤销把备份搬回去，而不是把目标删掉了事。
+                Some(backup) => Action::Restore {
+                    backup: backup.clone(),
                     base: to.clone(),
                     rel: rel.clone(),
-                }
-            }
+                },
+                // 目标原本不存在：撤销就是删掉新复制出来的这一项。
+                None => Action::Delete {
+                    backup: self.slot(rel),
+                    base: to.clone(),
+                    rel: rel.clone(),
+                },
+            },
             Action::Move { from, to, rel } => Action::Move {
                 from: to.clone(),
                 to: from.clone(),
@@ -708,6 +758,45 @@ mod tests {
         assert!(!root.join("b.txt").exists());
     }
 
+    #[test]
+    fn undoing_a_copy_that_overwrote_a_file_brings_the_original_back() {
+        let root = sandbox("copy-overwrite");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"new").unwrap();
+        std::fs::write(right.join("a.txt"), b"old").unwrap();
+
+        let mut ops = Ops::new();
+        ops.copy(&left, &right, "a.txt", "复制").expect("copy");
+        assert_eq!(std::fs::read(right.join("a.txt")).unwrap(), b"new");
+
+        // BUG-10：旧实现撤销只是删掉目标，右侧原来的内容永久丢了。
+        ops.undo().expect("undo");
+        assert_eq!(
+            std::fs::read(right.join("a.txt")).unwrap(),
+            b"old",
+            "撤销要还原被覆盖的原件"
+        );
+    }
+
+    #[test]
+    fn redo_of_an_overwriting_copy_writes_the_source_again() {
+        let root = sandbox("copy-overwrite-redo");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"new").unwrap();
+        std::fs::write(right.join("a.txt"), b"old").unwrap();
+
+        let mut ops = Ops::new();
+        ops.copy(&left, &right, "a.txt", "复制").expect("copy");
+        ops.undo().expect("undo");
+        ops.redo().expect("redo");
+        assert_eq!(std::fs::read(right.join("a.txt")).unwrap(), b"new");
+    }
     #[test]
     fn undo_then_redo_puts_the_copy_back() {
         let root = sandbox("redo-copy");

@@ -581,7 +581,19 @@ impl DiskPlan {
                 let outcome: std::io::Result<()> = match kind {
                     DiskKind::Copy => to.as_ref().map_or_else(
                         || Err(std::io::Error::other("缺少目标目录")),
-                        |to| fc_core::ops::copy_until(&from, to, rel, &stop).map(|_| ()),
+                        |to| {
+                            // 目标已有同名项：先备份原件，撤销才能还回去（不是删掉了事）。
+                            if let Some(slot) = slots.get(ix) {
+                                let target = to.join(rel);
+                                if target.exists() {
+                                    let _ = std::fs::remove_dir_all(slot);
+                                    let _ = std::fs::remove_file(slot);
+                                    crate::ops::backup_any(&target, slot)
+                                        .map_err(std::io::Error::other)?;
+                                }
+                            }
+                            fc_core::ops::copy_until(&from, to, rel, &stop).map(|_| ())
+                        },
                     ),
                     DiskKind::Move => to.as_ref().map_or_else(
                         || Err(std::io::Error::other("缺少目标目录")),
@@ -637,6 +649,25 @@ struct Prompt {
     text: String,
 }
 
+/// 差异列表里的一行：第几处、哪种差异、落在两侧哪一行、第一行长什么样。
+#[derive(Clone)]
+struct DiffEntry {
+    /// 这一段的段首在 `diff.lines` 里的下标（点击落点）。
+    start: usize,
+    kind: &'static str,
+    left: Option<usize>,
+    right: Option<usize>,
+    summary: String,
+}
+/// 「使两侧相同」的待确认状态：光有处数没法判断影响面，所以把文件数与字节数
+/// 一起算出来放在确认条上（BUG-11 / S-05）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SyncPending {
+    from: Side,
+    hunks: usize,
+    files: usize,
+    bytes: u64,
+}
 /// 文件视图里右键点某一行后的菜单：位置、它是第几个差异行、点的是哪一栏。
 #[derive(Clone)]
 struct LineMenu {
@@ -787,6 +818,11 @@ struct Fcmp {
     lang_menu: Option<(f32, f32)>,
     /// 跨文件跳差异时记下方向：文件读完后自动滚到首处（或末处）差异。
     jump_after_load: Option<bool>,
+    /// 写回后重读时，从「刚写过的这一行」往后找下一处（UX-01）。
+    jump_after_load_line: Option<usize>,
+    /// 因为「写回 / 同步 / 复制」触发了重新加载时，加载完成要顶回状态行的那句提示。
+    /// 否则 `view.summary()` 会把「写好了，可 Ctrl+Z」当场盖掉（BUG-09 / BUG-11）。
+    pending_note: Option<SharedString>,
     /// 未保存的行改动（键是原始行号），和正在编辑的那一行。
     overrides: edit::Overrides,
     line_edit: Option<LineEdit>,
@@ -937,7 +973,10 @@ struct Fcmp {
     /// 「使两侧相同」的两步确认：`Some((以哪一侧为准, 会改动几处))`。
     /// 第一下只算清范围并换成确认态，第二下才真写字——一次同步会覆盖很多行，
     /// 不能点一下就动手。
-    sync_pending: Option<(Side, usize)>,
+    /// 「使两侧相同」的第一下：确认条要交代清楚改哪个方向、几处、几个文件、大约多少字节。
+    sync_pending: Option<SyncPending>,
+    /// 差异列表浮层（UX-04）：序号 + 类型 + 位置 + 首行摘要，点一行跳过去。
+    diff_list_open: bool,
     /// 图片视图当前怎么看，以及算好的热力图。
     image_mode: ImageMode,
     heat: Option<HeatState>,
@@ -1092,6 +1131,8 @@ impl Fcmp {
             lang_override: None,
             lang_menu: None,
             jump_after_load: None,
+            jump_after_load_line: None,
+            pending_note: None,
             overrides: edit::Overrides::default(),
             line_edit: None,
             last_file_click: None,
@@ -1154,6 +1195,7 @@ impl Fcmp {
             review_rel: None,
             review_total: None,
             sync_pending: None,
+            diff_list_open: false,
             image_mode: ImageMode::Side,
             heat: None,
             archive_run: None,
@@ -3186,6 +3228,8 @@ impl Fcmp {
         self.token += 1;
         let token = self.token;
         self.sync_pending = None;
+        self.jump_after_load = None;
+        self.jump_after_load_line = None;
         self.pair = true;
         self.busy = true;
         self.session = None;
@@ -3239,7 +3283,13 @@ impl Fcmp {
                     return;
                 }
                 this.busy = false;
-                this.status = view.summary().into();
+                let summary = view.summary();
+                // 这次加载是「写完之后的重读」时，状态行要留住那句写回提示，
+                // 不能被「左 12 行 / 右 12 行，3 处差异」冲掉。
+                this.status = match this.pending_note.take() {
+                    Some(note) => note,
+                    None => summary.into(),
+                };
                 this.install_view(view);
                 this.x_shift = 0.0;
                 cx.notify();
@@ -3328,13 +3378,25 @@ impl Fcmp {
                 if this.token != token {
                     return;
                 }
-                this.status = view.summary().into();
+                let summary = view.summary();
+                this.status = match this.pending_note.take() {
+                    Some(note) => note,
+                    None => summary.into(),
+                };
                 this.install_view(view);
                 this.x_shift = 0.0;
-                // 跨文件跳过来时，落地就滚到第一处（或最后一处）差异。
+                // 跨文件跳过来时，落地就滚到第一处（或最后一处）差异；
+                // 写回后的重读则从「刚写的那一行」往后找，直接停在下一处待处理差异上。
                 if let Some(forward) = this.jump_after_load.take() {
                     this.line_focus = if forward { usize::MAX } else { 0 };
+                    if let Some(no) = this.jump_after_load_line.take()
+                        && let Some(ix) = this.row_index_of_line_no(no)
+                    {
+                        this.line_focus = ix;
+                    }
                     this.jump_line(forward, cx);
+                } else {
+                    this.jump_after_load_line = None;
                 }
                 // 插行之后重新读出来，光标落到新空行上接着编辑。
                 if let Some((side, no)) = this.focus_after_load.take() {
@@ -4681,8 +4743,15 @@ impl Fcmp {
             return;
         }
         // 删除要先把备份槽占好（撤销靠它把旧内容搬回来），删完再记账。
+        // 复制也一样：目标位置已经有同名项时，先占槽，由后台线程在动手前备份原件。
         let mut plan = plan;
-        if plan.kind == DiskKind::Delete && plan.slots.is_empty() {
+        let needs_slots = plan.kind == DiskKind::Delete
+            || (plan.kind == DiskKind::Copy
+                && plan
+                    .to
+                    .as_ref()
+                    .is_some_and(|to| plan.rels.iter().any(|rel| to.join(rel).exists())));
+        if needs_slots && plan.slots.is_empty() {
             let rels = plan.rels.clone();
             plan.slots = rels.iter().map(|rel| self.ops.reserve_slot(rel)).collect();
         }
@@ -4779,7 +4848,14 @@ impl Fcmp {
             match plan.kind {
                 DiskKind::Copy => {
                     if let Some(to) = plan.to.as_ref() {
-                        self.ops.record_copy(&plan.from, to, rel, &verb);
+                        let backup = plan
+                            .rels
+                            .iter()
+                            .position(|at| at == rel)
+                            .and_then(|ix| plan.slots.get(ix))
+                            .filter(|slot| slot.exists())
+                            .cloned();
+                        self.ops.record_copy(&plan.from, to, rel, &verb, backup);
                     }
                 }
                 DiskKind::Move => {
@@ -6795,10 +6871,22 @@ impl Fcmp {
             } else {
                 "复制到左侧"
             };
-            return match std::fs::copy(&from, &to) {
-                Ok(_) => {
-                    self.status = format!("{label}：{}", to.display()).into();
+            // 目标已存在就走统一事务：先备份、进撤销栈、原子写。
+            // 目标还不存在时保留 fs::copy（新建出来的文件没有「旧内容」可救）。
+            let written = if to.exists() {
+                std::fs::read(&from)
+                    .map_err(|err| format!("读不了 {}：{err}", from.display()))
+                    .and_then(|bytes| apply::commit(&mut self.ops, &to, bytes, label).map(|_| ()))
+            } else {
+                std::fs::copy(&from, &to)
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+            };
+            return match written {
+                Ok(()) => {
+                    let done = format!("{label}：{}（Ctrl+Z 可撤销）", to.display());
                     self.overrides.clear();
+                    self.pending_note = Some(done.into());
                     self.open_files(
                         PathBuf::from(self.left_path.trim()),
                         PathBuf::from(self.right_path.trim()),
@@ -6846,7 +6934,13 @@ impl Fcmp {
                         if let Some(parent) = path.parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
-                        match std::fs::write(&path, bytes) {
+                        // 归档成员 → 本地：目标已存在时必须走事务（备份 + 撤销 + 原子写）。
+                        let written = if path.exists() {
+                            apply::commit(&mut self.ops, &path, bytes, label).map(|_| ())
+                        } else {
+                            std::fs::write(&path, bytes).map_err(|err| err.to_string())
+                        };
+                        match written {
                             Ok(()) => {
                                 self.status = format!("{label}：{}", path.display()).into();
                                 self.preselect = Some(rel);
@@ -6881,6 +6975,10 @@ impl Fcmp {
 
     /// 重新读取当前文件（外部改动后手动刷新）。
     fn refresh_file(&mut self, cx: &mut Context<Self>) {
+        // 重新读盘之后，旧的差异位置就不可信了，确认条与待跳位置一起作废。
+        self.sync_pending = None;
+        self.jump_after_load = None;
+        self.jump_after_load_line = None;
         if self.pair {
             let left = PathBuf::from(self.left_path.trim());
             let right = PathBuf::from(self.right_path.trim());
@@ -7197,6 +7295,10 @@ impl Fcmp {
                     ("下一个 / 上一个书签", "F8 / Shift+F8"),
                     ("给当前行挂 / 摘书签", "Ctrl+F2"),
                     ("下一个 / 上一个查找命中", "F3 / Shift+F3"),
+                    (
+                        "差异列表（点一行跳过去）",
+                        "Ctrl+Shift+L（或点状态栏的「已处理 x/N」）",
+                    ),
                     (
                         "下一对 / 上一对差异文件",
                         "Alt+↓ / Alt+↑（在目录里找下一个有差异的文件）",
@@ -8326,6 +8428,184 @@ impl Fcmp {
         }
     }
 
+    /// 差异列表的数据（UX-04）：每段一条，带类型、两侧行号与首行摘要。
+    fn diff_entries(&self) -> Vec<DiffEntry> {
+        let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+            return Vec::new();
+        };
+        hunk_spans(diff)
+            .into_iter()
+            .map(|(start, end)| {
+                let span = &diff.lines[start..end];
+                let left = span.iter().find_map(|line| line.left_no);
+                let right = span.iter().find_map(|line| line.right_no);
+                let kind = match (left.is_some(), right.is_some()) {
+                    (true, true) => "改",
+                    (false, true) => "右增",
+                    (true, false) => "左删",
+                    (false, false) => "—",
+                };
+                let summary = span
+                    .iter()
+                    .map(|line| line.text.trim())
+                    .find(|text| !text.is_empty())
+                    .map(|text| {
+                        let mut out: String = text.chars().take(48).collect();
+                        if text.chars().count() > 48 {
+                            out.push('…');
+                        }
+                        out
+                    })
+                    .unwrap_or_else(|| "（空行）".to_string());
+                DiffEntry {
+                    start,
+                    kind,
+                    left,
+                    right,
+                    summary,
+                }
+            })
+            .collect()
+    }
+
+    /// 点差异列表里的某一条：光标落到那一段的段首，面板关掉。
+    fn focus_diff_entry(&mut self, start: usize, cx: &mut Context<Self>) {
+        let rows = self.visible_rows();
+        let found = rows.iter().position(|row| match row {
+            SectionRow::Line(ix) => *ix == start,
+            SectionRow::Pair(left, right) => *left == start || *right == start,
+            SectionRow::Gap { .. } | SectionRow::Fold { .. } | SectionRow::More { .. } => false,
+        });
+        if let Some(ix) = found {
+            self.line_focus = ix;
+        } else {
+            self.status = "这一处被当前筛选挡住了：切回「全部」再来".into();
+        }
+        self.diff_list_open = false;
+        cx.notify();
+    }
+
+    /// 差异列表浮层：右侧停靠，不挡正文（对比 BC 的「差异列表」）。
+    fn diff_list_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let entries = self.diff_entries();
+        let total = entries.len();
+        let mut list = div()
+            .id("diff-list-scroll")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        for (index, entry) in entries.into_iter().enumerate() {
+            let start = entry.start;
+            let pos = match (entry.left, entry.right) {
+                (Some(left), Some(right)) => format!("左 {left} / 右 {right}"),
+                (Some(left), None) => format!("左 {left}"),
+                (None, Some(right)) => format!("右 {right}"),
+                (None, None) => "—".to_string(),
+            };
+            let row = div()
+                .id(("diff-entry", index))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(FIELD)))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.focus_diff_entry(start, cx);
+                }))
+                .child(
+                    div()
+                        .w(px(30.0))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(SharedString::from(format!("{}", index + 1))),
+                )
+                .child(
+                    div()
+                        .w(px(34.0))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(ACCENT))
+                        .child(SharedString::from(entry.kind)),
+                )
+                .child(
+                    div()
+                        .w(px(110.0))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(SharedString::from(pos)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_xs()
+                        .text_color(rgb(FG))
+                        .child(SharedString::from(entry.summary)),
+                );
+            list = list.child(row);
+        }
+
+        div()
+            .id("diff-list")
+            .absolute()
+            .top(px(64.0))
+            .right(px(16.0))
+            .bottom(px(34.0))
+            .w(px(460.0))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(FG))
+                            .child(SharedString::from(format!("差异列表 {total} 处"))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child("点一行跳过去 · Esc 关闭"),
+                    )
+                    .child(
+                        div()
+                            .id("diff-list-close")
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child("✕")
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.diff_list_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(list)
+            .into_any_element()
+    }
     /// 「使两侧相同」的第一下：算清会改动几处，把按钮换成确认态。
     /// 第二下（同一个方向）才真的写；换方向就重算。
     fn sync_step(&mut self, from: Side, cx: &mut Context<Self>) {
@@ -8337,22 +8617,57 @@ impl Fcmp {
             return;
         }
         match self.sync_pending {
-            Some((pending, _)) if pending == from => self.sync_all(from, hunks.len(), cx),
+            Some(pending) if pending.from == from => self.sync_all(from, hunks.len(), cx),
             _ => {
-                self.sync_pending = Some((from, hunks.len()));
+                // 影响面：目标侧会改多少字节（按要写入的行粗算）、改几个文件。
                 let target = if from == Side::Left {
-                    "右侧"
+                    Side::Right
                 } else {
-                    "左侧"
+                    Side::Left
                 };
+                let bytes = {
+                    let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+                        self.sync_pending = None;
+                        cx.notify();
+                        return;
+                    };
+                    hunks
+                        .iter()
+                        .map(|(start, end)| {
+                            span_for(diff, *start, *end, target)
+                                .2
+                                .iter()
+                                .map(|line| line.len() as u64 + 1)
+                                .sum::<u64>()
+                        })
+                        .sum()
+                };
+                let target_label = if target == Side::Left {
+                    "左侧"
+                } else {
+                    "右侧"
+                };
+                let source_label = if from == Side::Left {
+                    "左侧"
+                } else {
+                    "右侧"
+                };
+                let unsaved = self.overrides.len();
+                let mut heads_up = String::new();
+                if unsaved > 0 {
+                    heads_up =
+                        format!("；未保存的 {unsaved} 处行内改动会先丢掉（同步以磁盘内容为准）");
+                }
+                self.sync_pending = Some(SyncPending {
+                    from,
+                    hunks: hunks.len(),
+                    files: 1,
+                    bytes,
+                });
                 self.status = format!(
-                    "再点一次确认：把{target}改成与{}一致（{} 处差异，可用 Ctrl+Z 整体撤销）",
-                    if from == Side::Left {
-                        "左侧"
-                    } else {
-                        "右侧"
-                    },
-                    hunks.len()
+                    "再点一次确认：把{target_label}改成与{source_label}一致（{} 处差异 · 1 个文件 · 约 {}{heads_up}；可用 Ctrl+Z 整体撤销）",
+                    hunks.len(),
+                    apply::human_bytes(bytes)
                 )
                 .into();
                 cx.notify();
@@ -8451,16 +8766,18 @@ impl Fcmp {
                     }
                 );
                 self.status = done.clone().into();
+                // 同步触发的重读同样要留住完成提示（BUG-11）。
+                self.pending_note = Some(done.into());
                 if self.pair {
                     self.open_files(
                         PathBuf::from(self.left_path.trim()),
                         PathBuf::from(self.right_path.trim()),
                         cx,
                     );
-                    self.status = done.into();
                 } else if let Some(ix) = self.cursor_index() {
                     self.open_diff(ix, cx);
                 } else {
+                    self.pending_note = None;
                     cx.notify();
                 }
             }
@@ -8610,6 +8927,8 @@ impl Fcmp {
                         self.overrides.clear();
                         self.line_edit = None;
                     }
+                    // 单段写回之后，之前算好的「使两侧相同」确认就作废了（BUG-11）。
+                    self.sync_pending = None;
                     self.start_jobs(
                         vec![Job::WriteMember {
                             target: base,
@@ -8651,15 +8970,23 @@ impl Fcmp {
                             self.overrides.clear();
                             self.line_edit = None;
                         }
+                        // 写回触发的重读：完成提示挂在 `pending_note` 上，等加载完再顶回
+                        // 状态行；目录比较时读完后从刚写过的行继续找下一处差异（UX-01）。
+                        self.sync_pending = None;
+                        self.pending_note = Some(note_line.into());
+                        self.jump_after_load = Some(true);
+                        self.jump_after_load_line = Some(at + 1);
                         if self.pair {
                             // 两个文件直接比：重新读这一对，差异当场消失。
                             let left = PathBuf::from(self.left_path.trim());
                             let right = PathBuf::from(self.right_path.trim());
                             self.open_files(left, right, cx);
-                            self.status = note_line.into();
                         } else if let Some(ix) = self.cursor_index() {
                             self.open_diff(ix, cx);
                         } else {
+                            self.jump_after_load = None;
+                            self.jump_after_load_line = None;
+                            self.pending_note = None;
                             cx.notify();
                         }
                         true
@@ -8755,6 +9082,26 @@ impl Fcmp {
     }
 
     /// 按行号把编辑光标落在某一侧的那一行上。
+    /// 某一侧第 `no` 行（1 基）落在可见列表的第几行；用来在重读之后把光标
+    /// 放回「刚写过的地方」，接着往后跳下一处差异。
+    fn row_index_of_line_no(&self, no: usize) -> Option<usize> {
+        let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+            return None;
+        };
+        let rows = self.visible_rows();
+        rows.iter().position(|row| {
+            let hit = |ix: usize| {
+                diff.lines
+                    .get(ix)
+                    .is_some_and(|line| line.left_no == Some(no) || line.right_no == Some(no))
+            };
+            match row {
+                SectionRow::Line(ix) => hit(*ix),
+                SectionRow::Pair(l, r) => hit(*l) || hit(*r),
+                SectionRow::Gap { .. } | SectionRow::Fold { .. } | SectionRow::More { .. } => false,
+            }
+        })
+    }
     fn focus_line_no(&mut self, side: Side, no: usize, cx: &mut Context<Self>) {
         let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
             return;
@@ -9329,6 +9676,17 @@ impl Fcmp {
             return cx.notify();
         }
 
+        // Ctrl+Shift+L：差异列表（UX-04）。只在文本 / 表格视图里有意义。
+        if keystroke.modifiers.control && keystroke.modifiers.shift && keystroke.key == "l" {
+            if !matches!(self.file, Some(FileView::Lines { .. })) {
+                self.status = "差异列表在文件比较视图里：先打开一个文件对比".into();
+                return cx.notify();
+            }
+            self.diff_list_open = !self.diff_list_open;
+            cx.notify();
+            return;
+        }
+
         // Ctrl+Shift+N：新建文件夹（只在目录列表里有意义）。
         if keystroke.modifiers.control && keystroke.modifiers.shift && keystroke.key == "n" {
             if self.view != View::Dir {
@@ -9345,6 +9703,13 @@ impl Fcmp {
                 return cx.notify();
             }
             return self.open_rename(None, cx);
+        }
+
+        // Esc：先收掉差异列表浮层。
+        if keystroke.key == "escape" && self.diff_list_open {
+            self.diff_list_open = false;
+            cx.notify();
+            return;
         }
 
         // Esc：先收掉文件行的右键菜单。
@@ -10235,7 +10600,7 @@ impl Fcmp {
     }
 
     /// 窗口底部状态栏：结果摘要和操作提示都放这，不跟工具栏抢宽度。
-    fn status_bar(&self, _cx: &mut Context<Self>) -> AnyElement {
+    fn status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         // 审阅进度（R1-3）：还剩几处、已经处理几处，一直挂在状态栏右端。
         let progress = self.review_total.filter(|total| *total > 0).map(|total| {
             let remaining = self.all_hunks().len().min(total);
@@ -10263,14 +10628,22 @@ impl Fcmp {
                     .child(self.status.clone()),
             )
             .when_some(progress, |bar, text| {
+                // 点一下就是差异列表（UX-04）：审阅进度旁边最自然的入口，不用再占工具栏。
                 bar.child(
                     div()
+                        .id("review-capsule")
                         .flex_shrink_0()
                         .px_2()
                         .rounded_sm()
                         .bg(rgb(FIELD))
                         .text_color(rgb(ACCENT))
-                        .child(SharedString::from(text)),
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x232833)))
+                        .child(SharedString::from(text))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.diff_list_open = true;
+                            cx.notify();
+                        })),
                 )
             })
             .into_any_element()
@@ -11040,7 +11413,7 @@ impl Fcmp {
                     _ => Side::Left,
                 };
                 let target = if from == Side::Left { "右" } else { "左" };
-                let pending = matches!(self.sync_pending, Some((side, _)) if side == from);
+                let pending = matches!(self.sync_pending, Some(pending) if pending.from == from);
                 let count = self.all_hunks().len();
                 let label = if pending {
                     format!("确认写入 {count} 处 →{target}")
@@ -15522,6 +15895,9 @@ impl Render for Fcmp {
         }
         if self.line_menu.is_some() {
             root = root.child(self.line_menu_overlay(cx));
+        }
+        if self.diff_list_open {
+            root = root.child(self.diff_list_overlay(cx));
         }
         if self.help_open {
             root = root.child(self.help_overlay(cx));
