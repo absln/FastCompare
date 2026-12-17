@@ -325,3 +325,37 @@ fn table_csv_and_html_reports_are_not_silently_downgraded() {
     assert!(html.contains("列「name」：B → BB"), "{html}");
     assert!(html.trim_end().ends_with("</html>"), "{html}");
 }
+
+/// `UX-10`：`--preview-adopt` 只列会改哪几处、多少行，绝不写盘。
+#[test]
+fn preview_adopt_lists_places_without_writing() {
+    let dir = tmpdir("preview-adopt");
+    let left = dir.join("left.csv");
+    let right = dir.join("right.csv");
+    fs::write(&left, "苹果,10\n橘子,30\n葡萄,50\n").unwrap();
+    fs::write(&right, "苹果,11\n橘子,33\n葡萄,50\n香蕉,70\n").unwrap();
+    let before = fs::read(&right).unwrap();
+
+    let text = run(&[
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+        "--preview-adopt",
+        "left",
+    ]);
+    assert!(text.contains("只读预览"), "{text}");
+    assert!(text.contains("目标第 1–2 行"), "{text}");
+    assert!(text.contains("删掉目标第 4 行"), "{text}");
+    assert!(text.contains("共 2 处"), "{text}");
+    assert!(!text.contains("+++"), "预览不该顺带打一份完整 diff：{text}");
+    assert_eq!(fs::read(&right).unwrap(), before, "预览不能改文件");
+
+    let other = run(&[
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+        "--preview-adopt",
+        "right",
+    ]);
+    assert!(other.contains("若全部采用右侧"), "{other}");
+    assert!(other.contains("在目标第 4 行前插入"), "{other}");
+    assert_eq!(fs::read(&right).unwrap(), before);
+}

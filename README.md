@@ -112,7 +112,7 @@ target\release\fcmp-gpui.exe path\to\old.txt path\to\new.txt
 fcmp <left> <right> [--mode auto|text|bin]
                     [--whitespace none|trailing|all]
                     [--ignore-case] [--ignore-blank]
-                    [--context N] [--json] [--stats-only] [--mapped]
+                    [--context N] [--json] [--stats-only] [--mapped]`r`n                    [--preview-adopt left|right]
 
 fcmp <left> <right> --dir [--json] [--stats-only]
 ```
@@ -131,7 +131,7 @@ fcmp ./old ./new.zip --dir          # 归档被当作目录展开比较
 
 JSON 报告字段：`mode`、`left`/`right`（路径、大小、行数、编码、换行符）、`stats`（added / removed / changed / minor / hunks）、`hunks`（每块的 `tag` 与左右起止）。`minor` 是只差行尾空白或大小写的「次要差异」，不算内容改动但单独计数。
 
-`--report html` 出单文件 HTML（内嵌样式，深浅两套配色），`--report csv` 出 `kind,left_no,right_no,text` 四列；`--table` 的报告按「一行一条有差格」给出（`key` 列 + 每列左右值），不再退化成纯文本摘要。`--whitespace all` 是「不算内容改动、标次要差异、退出码仍为 1」，不是「完全等价」。
+`--report html` 出单文件 HTML（内嵌样式，深浅两套配色），`--report csv` 出 `kind,left_no,right_no,text` 四列；`--table` 的报告按「一行一条有差格」给出（`key` 列 + 每列左右值），不再退化成纯文本摘要。`--whitespace all` 是「不算内容改动、标次要差异、退出码仍为 1」，不是「完全等价」。`--preview-adopt left|right` 是只读预览：逐个差异段说清「目标第 1–2 行 → 换成源第 1–2 行」「删掉目标第 4 行」「在目标第 4 行前插入源第 4 行」，末尾给「共 N 处 · M 行 · 约 X B」，全程不写盘，退出码与真比较一致——动手改之前先看一眼。
 
 ## 界面
 

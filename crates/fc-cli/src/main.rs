@@ -83,6 +83,18 @@ struct Cli {
     /// Use it when the headers were renamed, so name matching finds nothing.
     #[arg(long)]
     map: Option<String>,
+
+    /// Read-only preview: list what "make the right like the left" (or the other
+    /// way round) would change, without writing anything
+    #[arg(long, value_enum)]
+    preview_adopt: Option<SideArg>,
+}
+
+/// Which side would be copied over the other one (for `--preview-adopt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SideArg {
+    Left,
+    Right,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -202,6 +214,12 @@ fn text_report(
     let ending = FinalNewline::of(left, right);
     let format = cli.format();
 
+    // `--preview-adopt`：只说「若全部采用某一侧」会改哪几处、多少字节，不写盘。
+    if let Some(side) = cli.preview_adopt {
+        print_adopt_preview(cli, left, right, opts, &diff, side);
+        return Ok(exit_code(diff.stats.hunks, ending.differs()));
+    }
+
     match format {
         ReportArg::Json => {
             let report = TextReport {
@@ -257,6 +275,18 @@ fn text_report_streamed(
     let diff = streamdiff::diff_scans(left, right);
     let ending = FinalNewline::of_paths(&left.path, &right.path);
     let format = cli.format();
+
+    // 走流式管线时也一样：`--preview-adopt` 只列要改哪几处，不写盘。
+    if let Some(side) = cli.preview_adopt {
+        // 流式路径不接 `opts`，口径按命令行现算一份，只用于这一段提示。
+        let opts = DiffOptions {
+            ws: cli.whitespace.into(),
+            ignore_case: cli.ignore_case,
+            ignore_blank: cli.ignore_blank,
+        };
+        print_adopt_preview_streamed(cli, left, right, &opts, &diff, side);
+        return Ok(exit_code(diff.stats.hunks, ending.differs()));
+    }
 
     match format {
         ReportArg::Json => {
@@ -396,6 +426,234 @@ fn print_context(file: &mut dyn Lines, start: usize, count: usize) -> fc_core::R
         println!(" {}", file.line(index)?);
     }
     Ok(())
+}
+
+/// `--preview-adopt`：只读预览「若全部采用某一侧」，逐个差异段说清改哪几行、换进什么、
+/// 一共多少字节。不做任何写盘，方便在动手之前先看一眼。
+fn print_adopt_preview(
+    cli: &Cli,
+    left: &TextFile,
+    right: &TextFile,
+    opts: &DiffOptions,
+    diff: &DiffResult,
+    side: SideArg,
+) {
+    let left_lines = left.line_strs();
+    let right_lines = right.line_strs();
+    let (from_name, to_name) = match side {
+        SideArg::Left => (
+            cli.left.display().to_string(),
+            cli.right.display().to_string(),
+        ),
+        SideArg::Right => (
+            cli.right.display().to_string(),
+            cli.left.display().to_string(),
+        ),
+    };
+    println!(
+        "若全部采用{}侧（只读预览，没有写任何文件）",
+        side_label(side)
+    );
+    println!("  源：{from_name}");
+    println!("  目标：{to_name}");
+    println!("  对比口径：{}", describe_opts(opts));
+
+    let mut places = 0usize;
+    let mut moved_lines = 0usize;
+    let mut bytes = 0u64;
+    let mut shown = 0usize;
+    for hunk in diff.hunks.iter().filter(|hunk| hunk.tag.is_change()) {
+        let (from_lines, to_range) = match side {
+            SideArg::Left => (
+                &left_lines[hunk.left_start..hunk.left_start + hunk.left_len],
+                (hunk.right_start, hunk.right_len),
+            ),
+            SideArg::Right => (
+                &right_lines[hunk.right_start..hunk.right_start + hunk.right_len],
+                (hunk.left_start, hunk.left_len),
+            ),
+        };
+        places += 1;
+        moved_lines += from_lines.len();
+        bytes += from_lines
+            .iter()
+            .map(|line| line.len() as u64 + 1)
+            .sum::<u64>();
+        if shown >= cli.context.max(1) * 3 {
+            continue;
+        }
+        shown += 1;
+        let (from_start, from_len) = match side {
+            SideArg::Left => (hunk.left_start, hunk.left_len),
+            SideArg::Right => (hunk.right_start, hunk.right_len),
+        };
+        println!(
+            "  · {}",
+            describe_place(to_range.0, to_range.1, from_start, from_len)
+        );
+        let sample_cap = cli.context.clamp(1, 3);
+        for line in from_lines.iter().take(sample_cap) {
+            println!("      {}", line.trim_end_matches(['\r', '\n']));
+        }
+        if from_lines.len() > sample_cap {
+            println!("      …（还有 {} 行）", from_lines.len() - sample_cap);
+        }
+    }
+    if diff.hunks.iter().all(|hunk| !hunk.tag.is_change()) {
+        // 只差末尾换行也算「有差异」，但那不是按行能搬的。
+        if diff.stats.minor > 0 {
+            println!(
+                "  只有 {} 行「次要差异」（空白 / 大小写），按当前口径不算改动",
+                diff.stats.minor
+            );
+        } else {
+            println!("  两侧已经一样，没有要改的地方");
+        }
+    }
+    println!(
+        "共 {places} 处 · {moved_lines} 行 · 约 {}（只读预览，没有写盘；去掉 --preview-adopt 才是真比较）",
+        human_bytes(bytes)
+    );
+}
+
+fn human_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// 流式管线上的同一份预览：行按需从文件里取，不把整份文件读进内存。
+fn print_adopt_preview_streamed(
+    cli: &Cli,
+    left: &Scan,
+    right: &Scan,
+    opts: &DiffOptions,
+    diff: &DiffResult,
+    side: SideArg,
+) {
+    let (from_name, to_name, from_scan) = match side {
+        SideArg::Left => (
+            cli.left.display().to_string(),
+            cli.right.display().to_string(),
+            left,
+        ),
+        SideArg::Right => (
+            cli.right.display().to_string(),
+            cli.left.display().to_string(),
+            right,
+        ),
+    };
+    println!(
+        "若全部采用{}侧（只读预览，没有写任何文件）",
+        side_label(side)
+    );
+    println!("  源：{from_name}");
+    println!("  目标：{to_name}");
+    println!("  对比口径：{}", describe_opts(opts));
+    let mut lines = streamdiff::LineReader::new(from_scan).ok();
+    let mut places = 0usize;
+    let mut moved = 0usize;
+    let mut bytes = 0u64;
+    let mut shown = 0usize;
+    for hunk in diff.hunks.iter().filter(|hunk| hunk.tag.is_change()) {
+        let (from_start, from_len, to_start, to_len) = match side {
+            SideArg::Left => (
+                hunk.left_start,
+                hunk.left_len,
+                hunk.right_start,
+                hunk.right_len,
+            ),
+            SideArg::Right => (
+                hunk.right_start,
+                hunk.right_len,
+                hunk.left_start,
+                hunk.left_len,
+            ),
+        };
+        places += 1;
+        moved += from_len;
+        let mut sample = Vec::new();
+        if let Some(reader) = lines.as_mut() {
+            for index in from_start..from_start + from_len {
+                if let Ok(line) = reader.line(index) {
+                    bytes += line.len() as u64;
+                    if sample.len() < 3 {
+                        sample.push(line);
+                    }
+                }
+            }
+        }
+        if shown >= 3 {
+            continue;
+        }
+        shown += 1;
+        println!(
+            "  · {}",
+            describe_place(to_start, to_len, from_start, from_len)
+        );
+        for line in &sample {
+            println!("      {}", line.trim_end_matches(['\r', '\n']));
+        }
+    }
+    if places == 0 {
+        println!("  两侧已经一样，没有要改的地方");
+    }
+    println!(
+        "共 {places} 处 · {moved} 行 · 约 {}（只读预览，没有写盘）",
+        human_bytes(bytes)
+    );
+}
+
+/// 一处差异的人话说明：换掉 / 删掉 / 在前面插入。行号从 1 数给用户看。
+fn describe_place(to_start: usize, to_len: usize, from_start: usize, from_len: usize) -> String {
+    let range = |start: usize, len: usize| -> String {
+        if len <= 1 {
+            format!("第 {} 行", start + 1)
+        } else {
+            format!("第 {}–{} 行", start + 1, start + len)
+        }
+    };
+    match (from_len, to_len) {
+        // 源侧没有对应行：采用过去就是把这截删掉。
+        (0, n) if n > 0 => format!("删掉目标{}（{n} 行）——源侧没有对应内容", range(to_start, n)),
+        // 目标侧没有对应行：采用过去就是插进去。
+        (m, 0) if m > 0 => format!(
+            "在目标第 {} 行前插入源{}（{m} 行）",
+            to_start + 1,
+            range(from_start, m)
+        ),
+        (m, n) => format!(
+            "目标{}（{n} 行）→ 换成源{}（{m} 行）",
+            range(to_start, n),
+            range(from_start, m)
+        ),
+    }
+}
+
+fn side_label(side: SideArg) -> &'static str {
+    match side {
+        SideArg::Left => "左",
+        SideArg::Right => "右",
+    }
+}
+
+fn describe_opts(opts: &DiffOptions) -> String {
+    let mut parts = vec![match opts.ws {
+        WsPolicy::None => "空白照常".to_string(),
+        WsPolicy::Trailing => "忽略行尾空白".to_string(),
+        WsPolicy::All => "忽略所有空白".to_string(),
+    }];
+    if opts.ignore_case {
+        parts.push("忽略大小写".to_string());
+    }
+    if opts.ignore_blank {
+        parts.push("忽略空行".to_string());
+    }
+    parts.join(" · ")
 }
 
 fn print_summary(diff: &DiffResult, ending: FinalNewline) {
