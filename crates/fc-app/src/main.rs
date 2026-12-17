@@ -699,6 +699,8 @@ enum PromptKind {
     NewFolder { parent: String },
     /// 把某一侧的 `rel` 改名。
     Rename { rel: String, side: Side },
+    /// 网格里就地改一格（CSV / TSV）：`pos` 是网格行号，`col` 是网格列号。
+    CellEdit { pos: usize, col: usize, side: Side },
 }
 
 /// 一个比较标签页只记住两侧路径和选中的文件，切回来时重新扫描，
@@ -792,6 +794,10 @@ struct Fcmp {
     sheet_index: usize,
     sheet_names: Vec<String>,
     sheet_for: String,
+    /// 每张工作表的差异行数（`(表名, 行数)`），后台算好供标签上标数字。
+    /// `sheet_counts_key` 记着这批数字配的是哪一对文件 + 哪套表格设置，键变了就重数。
+    sheet_counts: Vec<(String, usize)>,
+    sheet_counts_key: String,
     /// 手动对齐过的行对 `(左行下标, 右行下标)`，从 0 数（O10）。重建视图时重新应用。
     pins: Vec<(usize, usize)>,
     /// 点了第一行、等着点第二行的「手动对齐」暂存位。
@@ -896,6 +902,9 @@ struct Fcmp {
     grid_x: f32,
     grid_drag: Option<(usize, f32, f32)>,
     grid_cell_drag: bool,
+    /// 改完一格重比之后要落回的光标位置（`(行, 列)`）：重比会把光标打回 A1，
+    /// 写回后得自己站回原处（`debug_after_load` 里取用一次即清）。
+    grid_restore: Option<(usize, usize)>,
     /// 网格视图自己的滚动句柄（和文本视图分开，切换视图不互相带跑位置）。
     grid_scroll: UniformListScrollHandle,
     /// 网格列表区的几何（left, top, 半栏宽），canvas 每帧刷新：拖动框选按指针推行列。
@@ -1114,6 +1123,7 @@ impl Fcmp {
             grid_x: 0.0,
             grid_drag: None,
             grid_cell_drag: false,
+            grid_restore: None,
             grid_scroll: UniformListScrollHandle::new(),
             grid_geom: std::rc::Rc::new(std::cell::Cell::new(None)),
             grid_max: std::rc::Rc::new(std::cell::Cell::new(0.0)),
@@ -1128,6 +1138,8 @@ impl Fcmp {
             sheet_index: 0,
             sheet_names: Vec::new(),
             sheet_for: String::new(),
+            sheet_counts: Vec::new(),
+            sheet_counts_key: String::new(),
             pins: Vec::new(),
             pin_pick: None,
             show_ext: false,
@@ -3311,6 +3323,8 @@ impl Fcmp {
                     None => summary.into(),
                 };
                 this.install_view(view);
+                this.kick_sheet_counts(cx);
+                this.debug_after_load(cx);
                 this.x_shift = 0.0;
                 cx.notify();
             })
@@ -3404,6 +3418,8 @@ impl Fcmp {
                     None => summary.into(),
                 };
                 this.install_view(view);
+                this.kick_sheet_counts(cx);
+                this.debug_after_load(cx);
                 this.x_shift = 0.0;
                 // 跨文件跳过来时，落地就滚到第一处（或最后一处）差异；
                 // 写回后的重读则从「刚写的那一行」往后找，直接停在下一处待处理差异上。
@@ -4234,6 +4250,503 @@ impl Fcmp {
         )
     }
 
+    /// 网格顶上那排工作表标签（工作簿不止一张表时才出）：表名 + 差异数，
+    /// 点一下就看这张表。数字是后台数出来的，没数完就先显 `…`。
+    fn sheet_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let total = self.sheet_names.len();
+        if total < 2 {
+            return None;
+        }
+        let mut strip = div()
+            .id("sheet-tabs")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .flex_shrink_0()
+            .w_full()
+            .bg(rgb(0x1b2028))
+            .border_b_1()
+            .border_color(rgb(BORDER));
+        for (ix, name) in self.sheet_names.iter().enumerate() {
+            let active = ix == self.sheet_index;
+            // 单元格差异视图（xlsx 默认）直接数差分格；网格视图用后台按表格口径数出来的行数。
+            let count = match self.file.as_ref() {
+                Some(FileView::Sheet(sheet)) => Some(
+                    sheet
+                        .cells
+                        .iter()
+                        .filter(|delta| {
+                            delta.sheet.trim() == name.trim()
+                                && !matches!(delta.kind, fc_core::office::CellKind::Same)
+                        })
+                        .count(),
+                ),
+                _ => self
+                    .sheet_counts
+                    .iter()
+                    .find(|(sheet, _)| sheet.trim() == name.trim())
+                    .map(|(_, rows)| *rows),
+            };
+            let label = match count {
+                Some(0) => format!("{name} · 相同"),
+                Some(diffs) => format!("{name} · {diffs} 处"),
+                None => format!("{name} · …"),
+            };
+            let (bg, fg) = if active {
+                (rgb(FIELD_ACTIVE), rgb(FG))
+            } else {
+                (rgb(PANEL), rgb(DIM))
+            };
+            strip = strip.child(
+                div()
+                    .id(SharedString::from(format!("sheet-tab-{ix}")))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(bg)
+                    .text_xs()
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child(SharedString::from(label))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            let delta = ix as isize - this.sheet_index as isize;
+                            if delta != 0 {
+                                this.step_sheet(delta, cx);
+                            }
+                        }),
+                    ),
+            );
+        }
+        Some(strip.into_any_element())
+    }
+
+    /// 后台数每张工作表的差异行数（切表标签上显示）。键 = 两侧路径 + 表格设置，
+    /// 变了才重算；归档里的工作簿不数（要临时解包，不值当）。
+    fn kick_sheet_counts(&mut self, cx: &mut Context<Self>) {
+        if self.sheet_names.len() < 2 || self.sheet_counts_key == self.sheet_for {
+            return;
+        }
+        let (Some(left), Some(right)) = (
+            self.side_disk_path(Side::Left),
+            self.side_disk_path(Side::Right),
+        ) else {
+            self.sheet_counts.clear();
+            return;
+        };
+        let key = format!(
+            "{}\u{0}{}|{}|{}",
+            self.sheet_for, self.table_key, self.table_tolerance, self.ignore_case
+        );
+        self.sheet_counts_key = key;
+        self.sheet_counts.clear();
+        let mode = fileview::TableMode {
+            key: self.table_key,
+            tolerance: self.table_tolerance,
+            sheet: 0,
+        };
+        let ignore_case = self.ignore_case;
+        cx.spawn(async move |this, cx| {
+            let counts = cx
+                .background_executor()
+                .spawn(async move { fileview::sheet_counts(&left, &right, &mode, ignore_case) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.sheet_counts = counts;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 读完之后给脚本留的两个口子（截图 / 链路验收用）：
+    /// `FCMP_DEBUG_SHEET=2` 切到第 3 张工作表；`FCMP_DEBUG_CELL=left:3:1` 摆出改格弹窗、
+    /// `FCMP_DEBUG_CELL_SET=left:3:1:99` 直接写一格（后者只跑一次，避免写回后重读再写）。
+    fn debug_after_load(&mut self, cx: &mut Context<Self>) {
+        // 改完一格重比后站回原来那格（重比会把光标打回 A1）。
+        if let Some((row, col)) = self.grid_restore.take()
+            && let Some(FileView::Grid(data)) = self.file.as_ref()
+            && data
+                .grid
+                .rows
+                .get(row)
+                .is_some_and(|row| row.left.len() > col)
+        {
+            self.grid_cursor = (row, col);
+            self.grid_sel = Some(((row, col), (row, col)));
+        }
+        if let Ok(spec) = std::env::var("FCMP_DEBUG_SHEET")
+            && let Ok(ix) = spec.trim().parse::<usize>()
+            && ix < self.sheet_names.len()
+        {
+            self.sheet_index = ix;
+        }
+        static CELL_ONCE: std::sync::Once = std::sync::Once::new();
+        CELL_ONCE.call_once(|| {
+            let spec =
+                std::env::var("FCMP_DEBUG_CELL_SET").or_else(|_| std::env::var("FCMP_DEBUG_CELL"));
+            let Ok(spec) = spec else {
+                return;
+            };
+            let mut parts = spec.split(':');
+            let side = match parts.next().unwrap_or("left").trim() {
+                "right" => Side::Right,
+                _ => Side::Left,
+            };
+            let row = parts
+                .next()
+                .and_then(|text| text.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let col = parts
+                .next()
+                .and_then(|text| text.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            match parts.next() {
+                Some(value) => self.commit_cell_edit(row, col, side, value.to_string(), cx),
+                None => self.open_cell_edit(row, col, side, cx),
+            }
+        });
+    }
+
+    /// 这一侧当前文件在磁盘上的路径；归档成员或没选中就是 `None`。
+    fn side_disk_path(&self, side: Side) -> Option<PathBuf> {
+        if self.pair {
+            let raw = match side {
+                Side::Left => &self.left_path,
+                Side::Right => &self.right_path,
+            };
+            let path = PathBuf::from(raw.trim());
+            return path.is_file().then_some(path);
+        }
+        let base = self.base(side)?;
+        if archive_ops::is_archive(&base) {
+            return None;
+        }
+        Some(base.join(self.selected.clone()?))
+    }
+
+    /// 这一侧当前文件的落点 `(基准, 相对路径, 是不是归档成员)`：两文件直比时
+    /// 相对路径为空、基准就是那个文件；目录比较时基准是根、相对路径是选中项。
+    fn grid_target(&self, side: Side) -> Option<(PathBuf, String, bool)> {
+        if self.pair {
+            let raw = match side {
+                Side::Left => &self.left_path,
+                Side::Right => &self.right_path,
+            };
+            let path = PathBuf::from(raw.trim());
+            return (!path.as_os_str().is_empty()).then(|| (path, String::new(), false));
+        }
+        let base = self.base(side)?;
+        let rel = self.selected.clone()?;
+        let archive = archive_ops::is_archive(&base);
+        Some((base, rel, archive))
+    }
+
+    /// 双击网格里的一格：能写的格式（CSV / TSV）就地弹输入框；别的格式说清为什么。
+    /// 网格第 `pos` 行在原表里的行号（1 起，Excel 口径）：有表头时列表第 1 行是原表第 2 行。
+    /// 明细栏与改写弹窗都按这个号说话，别一个按列表、一个按文件行，用户会看糊涂。
+    fn grid_row_no(&self, pos: usize) -> usize {
+        match &self.file {
+            Some(FileView::Grid(data)) => data
+                .grid
+                .rows
+                .get(pos)
+                .and_then(|row| row.left_row.or(row.right_row))
+                .map(|no| no + 1)
+                .unwrap_or(pos + 1),
+            _ => pos + 1,
+        }
+    }
+
+    fn open_cell_edit(&mut self, pos: usize, col: usize, side: Side, cx: &mut Context<Self>) {
+        let Some(FileView::Grid(data)) = self.file.as_ref() else {
+            return;
+        };
+        let Some(row) = data.grid.rows.get(pos) else {
+            return;
+        };
+        let cells = if side == Side::Left {
+            &row.left
+        } else {
+            &row.right
+        };
+        let Some(text) = cells.get(col).cloned() else {
+            return;
+        };
+        // 这一侧这一行在原表里的行号：对面独有 / 本侧独有的行也能改，只要本侧有。
+        let exists = match side {
+            Side::Left => row.left_row.is_some(),
+            Side::Right => row.right_row.is_some(),
+        };
+        if !exists {
+            self.status = "这一侧这行不存在（对面独有），改不了".into();
+            return cx.notify();
+        }
+        let Some((base, rel, archive)) = self.grid_target(side) else {
+            self.status = "找不到这一侧的文件".into();
+            return cx.notify();
+        };
+        let path = if rel.is_empty() {
+            base
+        } else {
+            base.join(&rel)
+        };
+        let name = if archive {
+            PathBuf::from(&rel)
+        } else {
+            path.clone()
+        };
+        if !fc_core::table::is_table_text(&name) {
+            self.status = if name
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "xlsx" | "xlsm"))
+            {
+                "xlsx 只读：网格里改不了，Ctrl+G 切文本视图看差异（写回走 Excel）".into()
+            } else {
+                format!("{}：网格里只能改 CSV / TSV", name.display()).into()
+            };
+            return cx.notify();
+        }
+        self.grid_cursor = (pos, col);
+        self.grid_sel = Some(((pos, col), (pos, col)));
+        self.prompt = Some(Prompt {
+            kind: PromptKind::CellEdit { pos, col, side },
+            text,
+        });
+        self.status = "改这一格：回车写入并重比 · Esc 取消".into();
+        cx.notify();
+    }
+
+    /// 提交单元格改写：只换那一行的那一格，走统一写回事务（备份 + Ctrl+Z 一步撤销）。
+    fn commit_cell_edit(
+        &mut self,
+        pos: usize,
+        col: usize,
+        side: Side,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        let target = (|| -> Option<(usize, usize)> {
+            let Some(FileView::Grid(data)) = self.file.as_ref() else {
+                return None;
+            };
+            let row = data.grid.rows.get(pos)?;
+            let (left_col, right_col) = data.grid.map.get(col).copied()?;
+            let table_col = if side == Side::Left {
+                left_col
+            } else {
+                right_col
+            }?;
+            let table_row = if side == Side::Left {
+                row.left_row
+            } else {
+                row.right_row
+            }?;
+            Some((table_row, table_col))
+        })();
+        let Some((table_row, table_col)) = target else {
+            self.status = "这一侧这行这列在原表里没有，改不了".into();
+            return cx.notify();
+        };
+        let Some((base, rel, archive)) = self.grid_target(side) else {
+            self.status = "找不到这一侧的文件".into();
+            return cx.notify();
+        };
+        let path = if rel.is_empty() {
+            base.clone()
+        } else {
+            base.join(&rel)
+        };
+        let side_label = if side == Side::Left { "左" } else { "右" };
+        let note = format!(
+            "改 {side_label}侧 {}{}",
+            table_col_letter(col),
+            self.grid_row_no(pos)
+        );
+        let bytes = if archive {
+            archive_ops::read_any_entry(&base, &rel)
+        } else {
+            std::fs::read(&path).map_err(|err| format!("读不了 {}：{err}", path.display()))
+        };
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.status = format!("{note}失败：{err}").into();
+                return cx.notify();
+            }
+        };
+        match edit::cell_bytes(&bytes, table_row, table_col, &value) {
+            Ok((_, 0)) => {
+                self.status = format!("{note}：这一格本来就是这个值，没有写").into();
+                cx.notify();
+            }
+            Ok((new_bytes, _)) if archive => {
+                self.status = format!("正在{note}…").into();
+                self.grid_restore = Some((pos, col));
+                self.start_jobs(
+                    vec![Job::WriteMember {
+                        target: base,
+                        rel: rel.clone(),
+                        bytes: new_bytes,
+                    }],
+                    note,
+                    Some(rel),
+                    cx,
+                );
+            }
+            Ok((new_bytes, _)) => {
+                match apply::commit(&mut self.ops, &path, new_bytes, note.clone()) {
+                    Ok(true) => {
+                        let note_line = format!("{note} · {}（Ctrl+Z 可撤销）", path.display());
+                        self.status = note_line.clone().into();
+                        self.sync_pending = None;
+                        self.pending_note = Some(note_line.into());
+                        self.jump_after_load = Some(true);
+                        self.jump_after_load_line = Some(table_row + 1);
+                        self.grid_restore = Some((pos, col));
+                        if self.pair {
+                            let left = PathBuf::from(self.left_path.trim());
+                            let right = PathBuf::from(self.right_path.trim());
+                            self.open_files(left, right, cx);
+                        } else if let Some(ix) = self.cursor_index() {
+                            self.open_diff(ix, cx);
+                        } else {
+                            self.jump_after_load = None;
+                            self.jump_after_load_line = None;
+                            cx.notify();
+                        }
+                    }
+                    Ok(false) => {
+                        self.status = format!("{note}：这一格没有变化，没有写").into();
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        self.status = format!("{note}失败：{err}").into();
+                        cx.notify();
+                    }
+                }
+            }
+            Err(err) => {
+                self.status = format!("{note}失败：{err}").into();
+                cx.notify();
+            }
+        }
+    }
+
+    /// 网格底部明细栏：当前格在哪、两侧各是什么、公式与值分开、这格算不算差异。
+    fn grid_detail(&self, data: &fileview::GridData) -> AnyElement {
+        let (row_ix, col) = self.grid_cursor;
+        let Some(row) = data.grid.rows.get(row_ix) else {
+            return div().into_any_element();
+        };
+        let left = row.left.get(col).map(String::as_str).unwrap_or("");
+        let right = row.right.get(col).map(String::as_str).unwrap_or("");
+        let header = data.grid.header.get(col).map(String::as_str).unwrap_or("");
+        let show = |text: &str| -> String {
+            let text = text.trim();
+            if text.is_empty() {
+                return "（空）".to_string();
+            }
+            if text.chars().count() > 40 {
+                let head: String = text.chars().take(40).collect();
+                return format!("{head}…");
+            }
+            text.to_string()
+        };
+        let formula = left
+            .split_once(" ⇒ ")
+            .or_else(|| right.split_once(" ⇒ "))
+            .map(|(formula, value)| (formula.to_string(), value.to_string()));
+        let kind = if formula.is_some() {
+            "公式"
+        } else {
+            let probe = if !left.trim().is_empty() { left } else { right };
+            let probe = probe.trim().replace(',', "");
+            if probe.is_empty() {
+                "空"
+            } else if probe.parse::<f64>().is_ok() {
+                "数值"
+            } else {
+                "文本"
+            }
+        };
+        let (state, color) = if left.trim() == right.trim() {
+            ("两侧相同", DIM)
+        } else if row.diff_cols.contains(&col) {
+            ("这一格不同", 0xd9645f)
+        } else {
+            ("只这一侧有", 0x8a93a1)
+        };
+        let mut bar = div()
+            .id("grid-detail")
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_2()
+            .h(px(22.0))
+            .flex_shrink_0()
+            .w_full()
+            .bg(rgb(0x161a21))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .text_xs()
+            .text_color(rgb(FG))
+            .child(
+                div()
+                    .text_color(rgb(ACCENT))
+                    .child(SharedString::from(format!(
+                        "{}{}",
+                        table_col_letter(col),
+                        self.grid_row_no(row_ix)
+                    ))),
+            );
+        if !header.is_empty() {
+            bar = bar.child(
+                div()
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(format!("[{header}]"))),
+            );
+        }
+        let side_text = |label: &str, no: Option<usize>, text: &str| -> String {
+            match no {
+                Some(no) => format!("{label} {no} 行 {text}"),
+                None => format!("{label} — {text}"),
+            }
+        };
+        bar = bar
+            .child(div().child(SharedString::from(side_text(
+                "左",
+                row.left_row.map(|no| no + 1),
+                &show(left),
+            ))))
+            .child(div().child(SharedString::from(side_text(
+                "右",
+                row.right_row.map(|no| no + 1),
+                &show(right),
+            ))));
+        if let Some((formula, value)) = formula {
+            bar = bar.child(
+                div()
+                    .text_color(rgb(0x9bb0c9))
+                    .child(SharedString::from(format!("{formula} ⇒ {value}"))),
+            );
+        }
+        bar.child(div().text_color(rgb(DIM)).child(SharedString::from(kind)))
+            .child(
+                div()
+                    .text_color(rgb(color))
+                    .child(SharedString::from(state)),
+            )
+            .into_any_element()
+    }
+
     /// 「表格对齐」开关：开了 CSV / TSV 按主键配对再比，关着还是普通按行文本比较。
     fn toggle_table_mode(&mut self, cx: &mut Context<Self>) {
         self.table_mode = !self.table_mode;
@@ -4323,6 +4836,8 @@ impl Fcmp {
         };
         self.status = view.summary_with(self.ignore_minor).into();
         self.install_view(view);
+        self.kick_sheet_counts(cx);
+        self.debug_after_load(cx);
         self.open_gaps.clear();
         self.x_shift = 0.0;
         cx.notify();
@@ -7335,6 +7850,12 @@ impl Fcmp {
         let Some(prompt) = self.prompt.take() else {
             return;
         };
+        if let PromptKind::CellEdit { pos, col, side } = &prompt.kind {
+            // 单元格改写不 trim：首尾空格本身就是内容。
+            let (pos, col, side, value) = (*pos, *col, *side, prompt.text.clone());
+            self.commit_cell_edit(pos, col, side, value, cx);
+            return;
+        }
         let text = prompt.text.trim().to_string();
         if text.is_empty() {
             self.status = "名称不能为空".into();
@@ -7343,6 +7864,8 @@ impl Fcmp {
             return;
         }
         let outcome: Result<(String, Option<String>), String> = match prompt.kind {
+            // 单元格改写上面已经处理完，走不到这里。
+            PromptKind::CellEdit { .. } => return,
             PromptKind::NewFolder { parent } => {
                 let side = self.selected_side.unwrap_or(Side::Left);
                 let base = self
@@ -7475,6 +7998,11 @@ impl Fcmp {
                     ("查找 / 替换", "Ctrl+F / Ctrl+H（Esc 收起）"),
                     ("表格：网格 / 文本视图互换", "Ctrl+G"),
                     ("网格：整块横向滚动", "Ctrl+← / Ctrl+→"),
+                    ("网格：改这一格（CSV / TSV）", "双击 / F2"),
+                    (
+                        "工作簿：上一张 / 下一张工作表",
+                        "Ctrl+PgUp / Ctrl+PgDn（或点顶上标签）",
+                    ),
                     ("重新扫描这一对", "F5"),
                     ("左右对调", "Ctrl+U"),
                     ("关掉弹层 / 取消确认", "Esc"),
@@ -7609,6 +8137,21 @@ impl Fcmp {
                 }
             }
             PromptKind::Rename { rel, .. } => SharedString::from(format!("重命名 {rel}")),
+            PromptKind::CellEdit { pos, col, side } => {
+                let name = match side {
+                    Side::Left => "左",
+                    Side::Right => "右",
+                };
+                SharedString::from(format!(
+                    "改 {name}侧 {}{}",
+                    table_col_letter(*col),
+                    self.grid_row_no(*pos)
+                ))
+            }
+        };
+        let hint: &str = match &prompt.kind {
+            PromptKind::CellEdit { .. } => "回车写入并重新比较 · Esc 取消 · 空内容＝清空格子",
+            _ => "回车确定 · Esc 取消 · 名称不能带 \\ / : * ? \" < > |",
         };
         let text = SharedString::from(prompt.text.clone());
 
@@ -7651,13 +8194,7 @@ impl Fcmp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(rgb(DIM))
-                                    .child("回车确定 · Esc 取消 · 名称不能带 \\ / : * ? \" < > |"),
-                            )
+                            .child(div().flex_1().text_xs().text_color(rgb(DIM)).child(hint))
                             .child(
                                 div()
                                     .id("prompt-cancel")
@@ -9770,11 +10307,22 @@ impl Fcmp {
             return self.toggle_grid(cx);
         }
 
-        // 网格视图里：方向键移格、Ctrl+C 复制成 TSV、F7 跳差异。
+        // 工作簿多张表时 Ctrl+PgUp / Ctrl+PgDn 翻表：不打字也能走，鼠标标签之外的第二条路。
+        if keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && matches!(keystroke.key.as_str(), "pageup" | "pagedown")
+            && self.sheet_names.len() >= 2
+        {
+            let delta = if keystroke.key == "pageup" { -1 } else { 1 };
+            return self.step_sheet(delta, cx);
+        }
+
+        // 网格视图里：方向键移格、Ctrl+C 复制成 TSV、F7 跳差异、F2 / 双击改一格。
         if matches!(self.file, Some(FileView::Grid(_))) && self.line_edit.is_none() {
             let grid_key = match keystroke.key.as_str() {
                 // F7 带 Ctrl / Alt 时不归网格（那些组合键在别处有别的意思）。
                 "f7" => !keystroke.modifiers.control && !keystroke.modifiers.alt,
+                "f2" => !keystroke.modifiers.control && !keystroke.modifiers.alt,
                 "left" | "right" | "up" | "down" => true,
                 "c" if keystroke.modifiers.control => true,
                 _ => false,
@@ -9796,6 +10344,11 @@ impl Fcmp {
                     "up" => return self.grid_move(-1, 0, cx),
                     "down" => return self.grid_move(1, 0, cx),
                     "f7" => return self.grid_next_diff(!keystroke.modifiers.shift, cx),
+                    "f2" => {
+                        let (row, col) = self.grid_cursor;
+                        let side = self.selected_side.unwrap_or(Side::Left);
+                        return self.open_cell_edit(row, col, side, cx);
+                    }
                     _ => return self.grid_copy(cx),
                 }
             }
@@ -13409,24 +13962,49 @@ impl Fcmp {
                 .text_color(rgb(DIM))
                 .child("两张表没有单元格差异")
                 .into_any_element(),
-            Some(FileView::Sheet(sheet)) => uniform_list(
-                "cells",
-                sheet.cells.len(),
-                cx.processor(|this, range: Range<usize>, _window, _cx| {
-                    let mut items = Vec::with_capacity(range.len());
-                    let Some(FileView::Sheet(sheet)) = this.file.as_ref() else {
-                        return items;
-                    };
-                    for ix in range {
-                        if let Some(delta) = sheet.cells.get(ix) {
-                            items.push(sheet_row(ix, delta));
+            Some(FileView::Sheet(sheet)) => {
+                // 多张工作表时顶上那排标签说了算：列表只铺当前这张表的差异格。
+                let only = (self.sheet_names.len() >= 2)
+                    .then(|| self.sheet_names.get(self.sheet_index).cloned())
+                    .flatten();
+                let pick: Vec<usize> = sheet
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, delta)| {
+                        only.as_ref()
+                            .is_none_or(|name| delta.sheet.trim() == name.trim())
+                    })
+                    .map(|(ix, _)| ix)
+                    .collect();
+                let count = pick.len();
+                let list = uniform_list(
+                    "cells",
+                    count,
+                    cx.processor(move |this, range: Range<usize>, _window, _cx| {
+                        let mut items = Vec::with_capacity(range.len());
+                        let Some(FileView::Sheet(sheet)) = this.file.as_ref() else {
+                            return items;
+                        };
+                        for pos in range {
+                            let Some(ix) = pick.get(pos).copied() else {
+                                continue;
+                            };
+                            if let Some(delta) = sheet.cells.get(ix) {
+                                items.push(sheet_row(ix, delta));
+                            }
                         }
-                    }
-                    items
-                }),
-            )
-            .h_full()
-            .into_any_element(),
+                        items
+                    }),
+                )
+                .h_full();
+                let mut col = div().flex().flex_col().h_full().w_full().min_w_0();
+                if let Some(tabs) = self.sheet_tabs(cx) {
+                    col = col.child(tabs);
+                }
+                col.child(div().flex_1().min_h_0().child(list))
+                    .into_any_element()
+            }
             Some(FileView::Image { left, right }) => image_view(self, left, right, cx),
             Some(FileView::Hex(hex)) => div()
                 .flex()
@@ -15377,6 +15955,14 @@ impl Fcmp {
                 } else {
                     grid_col_at(&cols, local - gutter + this.grid_x).map(|(col, _)| col)
                 };
+                // 双击一格＝改这一格（CSV / TSV 能写；别的格式在状态行说清原因）。
+                if event.click_count >= 2 {
+                    if let Some(col) = col {
+                        this.open_cell_edit(pos, col, side, cx);
+                    }
+                    this.grid_cell_drag = false;
+                    return;
+                }
                 this.grid_click(pos, col, side, event.modifiers.shift, cx);
                 // 按下就开始框选：指针一动，终点按窗口级监听跟过去（单击不移动就只是一格）。
                 this.grid_cell_drag = true;
@@ -15427,6 +16013,8 @@ impl Fcmp {
         self.grid_max.set(max_x);
         let grid_x = self.grid_x.clamp(0.0, max_x);
         let head = self.grid_head(data, &cols, half_w, grid_x, cx);
+        let detail = self.grid_detail(data);
+        let tabs = self.sheet_tabs(cx);
         let count = grid.rows.len();
         let row_cols = cols.clone();
         let list = uniform_list(
@@ -15514,7 +16102,8 @@ impl Fcmp {
         body = body
             .child(tracker)
             .child(div().flex_shrink_0().child(head))
-            .child(list);
+            .child(list)
+            .child(detail);
         // 横滚条放在 grid 容器外面的一层：它自己收点击，不被上面那个 absolute
         // 几何监听层叠住（叠住就点不动，只能看见）。
         let find_bar = if self.find_open {
@@ -15528,8 +16117,11 @@ impl Fcmp {
             .h_full()
             .w_full()
             .min_w_0()
-            .child(find_bar)
-            .child(div().flex_1().min_h_0().child(body));
+            .child(find_bar);
+        if let Some(tabs) = tabs {
+            outer = outer.child(tabs);
+        }
+        let mut outer = outer.child(div().flex_1().min_h_0().child(body));
         if max_x > 0.0 {
             let track = half_w * 2.0 + 1.0;
             let visible = (track * (1.0 - max_x / total)).clamp(40.0, track);
@@ -15872,6 +16464,18 @@ fn grid_col_at(cols: &[f32], x: f32) -> Option<(usize, f32)> {
         left += width;
     }
     None
+}
+
+/// 网格列号 → Excel 式列字母（0 → A，26 → AA）。明细栏和改写弹窗都用它指认格子。
+fn table_col_letter(col: usize) -> String {
+    let mut n = col + 1;
+    let mut out = String::new();
+    while n > 0 {
+        let rem = (n - 1) % 26;
+        out.insert(0, (b'A' + rem as u8) as char);
+        n = (n - 1) / 26;
+    }
+    out
 }
 
 /// 网格的行号列 / 书签列宽：左右都留，缺了会让两侧的列错开。

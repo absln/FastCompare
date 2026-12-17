@@ -140,6 +140,9 @@ pub struct Grid {
     pub header_diff: Vec<usize>,
     pub rows: Vec<GridRow>,
     pub columns: usize,
+    /// 每个网格列在左右原表里的列号（`diff.columns` 原样带过来）。写单元格时靠它
+    /// 把「界面第几列」换回「原表第几列」——列映射过之后两者不一定相等。
+    pub map: Vec<(Option<usize>, Option<usize>)>,
 }
 
 impl Grid {
@@ -161,6 +164,7 @@ pub fn grid(left: &Table, right: &Table, diff: &TableDiff) -> Grid {
     let columns = diff.columns.len();
     let mut out = Grid {
         columns,
+        map: diff.columns.clone(),
         ..Grid::default()
     };
     if columns == 0 {
@@ -363,6 +367,60 @@ fn split_line(line: &str, delimiter: char) -> Vec<String> {
     }
     out.push(cell);
     out
+}
+
+/// 文本表格（csv/tsv）用的分隔符：和 `parse_text` 同一套判定。
+pub fn delimiter_of(text: &str) -> char {
+    let first = text.split('\n').next().unwrap_or("");
+    detect_delimiter(first.strip_suffix('\r').unwrap_or(first))
+}
+
+/// `parse_text` 会跳过全空行，所以「第 row 条文表行」在原文里不一定就是第 row 行。
+/// 这里按同一口径数回去，拿到原文的行下标（0 起，`\n` 分隔）。
+pub fn raw_line_of_row(text: &str, row: usize) -> Option<usize> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let delimiter = delimiter_of(text);
+    let mut seen = 0usize;
+    for (ix, line) in text.split('\n').enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let cells = split_line(line, delimiter);
+        if cells.len() == 1 && cells[0].trim().is_empty() {
+            continue;
+        }
+        if seen == row {
+            return Some(ix);
+        }
+        seen += 1;
+    }
+    None
+}
+
+/// 把一行里第 `col` 格换成 `value`（quote-aware），列数不够就补齐空格子。
+pub fn set_cell_in_line(line: &str, delimiter: char, col: usize, value: &str) -> String {
+    let mut cells = split_line(line, delimiter);
+    if cells.len() <= col {
+        cells.resize(col + 1, String::new());
+    }
+    cells[col] = value.to_string();
+    let out: Vec<String> = cells
+        .iter()
+        .map(|cell| quote_cell(cell, delimiter))
+        .collect();
+    out.join(&delimiter.to_string())
+}
+
+/// 写回一格：只有非引不行的情况才加引号（含分隔符 / 引号 / 换行 / 首尾空白）。
+fn quote_cell(cell: &str, delimiter: char) -> String {
+    let need = cell.contains(delimiter)
+        || cell.contains('"')
+        || cell.contains('\n')
+        || cell.contains('\r')
+        || cell.trim() != cell;
+    if need {
+        format!("\"{}\"", cell.replace('"', "\"\""))
+    } else {
+        cell.to_string()
+    }
 }
 
 /// 从 xlsx 的一批工作表建表（工作表名 + 表）。
@@ -820,6 +878,30 @@ mod tests {
 
     fn table(text: &str) -> Table {
         parse_text(text, true)
+    }
+
+    #[test]
+    fn a_cell_can_be_rewritten_in_place() {
+        // 带引号的格子改回去仍要按需加引号，分隔符是逗号。
+        let text = "名称,金额\r\n\"张,三\",12.5\r\nb,3\r\n";
+        let row = raw_line_of_row(text, 2).unwrap();
+        let line = text.split('\n').nth(row).unwrap().trim_end_matches('\r');
+        let new = set_cell_in_line(line, delimiter_of(text), 1, "9,5");
+        assert_eq!(new, "b,\"9,5\"");
+        let cell = set_cell_in_line(line, delimiter_of(text), 1, "8");
+        assert_eq!(cell, "b,8");
+        // 表头行不动，第 0 行就是表头。
+        assert_eq!(raw_line_of_row(text, 0), Some(0));
+        assert_eq!(delimiter_of("a\tb"), '\t');
+        assert_eq!(delimiter_of("a;b"), ';');
+    }
+
+    #[test]
+    fn blank_lines_are_not_counted_as_rows() {
+        // parse_text 跳过全空行，写回时行号得按同一口径数。
+        let text = "a,b\n\n  \nc,d\n";
+        assert_eq!(raw_line_of_row(text, 1), Some(3));
+        assert_eq!(raw_line_of_row(text, 2), None);
     }
 
     #[test]

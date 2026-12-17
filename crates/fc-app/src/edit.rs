@@ -108,6 +108,32 @@ pub fn spliced_bytes(
     Ok((join_bytes(bytes, &lines), new_lines.len().max(removed)))
 }
 
+/// 文本表格（CSV / TSV）改一格：第 `row` 条文表行（`parse_text` 口径，含表头）
+/// 第 `col` 格换成 `value`，返回整份新字节和改了几行。
+///
+/// 只动那一行的原文，不动别的行：引号只在必要时补，分隔符沿用原文的。
+pub fn cell_bytes(
+    bytes: &[u8],
+    row: usize,
+    col: usize,
+    value: &str,
+) -> Result<(Vec<u8>, usize), String> {
+    let lines = lines_from_bytes(bytes, Path::new("member"))?;
+    let text = lines.join("\n");
+    let Some(raw) = fc_core::table::raw_line_of_row(&text, row) else {
+        return Err(format!("原文里找不到第 {} 行", row + 1));
+    };
+    let delimiter = fc_core::table::delimiter_of(&text);
+    let old = lines.get(raw).cloned().unwrap_or_default();
+    let new_line = fc_core::table::set_cell_in_line(&old, delimiter, col, value);
+    if new_line == old {
+        return Ok((bytes.to_vec(), 0));
+    }
+    let mut changes = BTreeMap::new();
+    changes.insert(raw + 1, new_line);
+    patched_bytes(bytes, &changes)
+}
+
 /// 字节解码成行（按原编码与换行风格）。
 fn lines_from_bytes(bytes: &[u8], name: &Path) -> Result<Vec<String>, String> {
     let file = TextFile::from_bytes(name.to_path_buf(), bytes.to_vec())
@@ -184,6 +210,27 @@ mod tests {
         let (bytes, changed) = spliced_bytes(b"one\ntwo\nthree\n", 1, 2, &new_lines).unwrap();
         assert!(changed > 0);
         assert_eq!(bytes, b"one\ntwo\nextra\nthree\n");
+    }
+
+    #[test]
+    fn a_csv_cell_is_rewritten_on_its_own_line() {
+        // 只动那一行那一格：别的行、别的格子、行尾换行都照旧。
+        let text = "名称,金额,备注\r\n苹果,12,ok\r\n梨,3,\r\n";
+        let (bytes, changed) = cell_bytes(text.as_bytes(), 1, 1, "13").unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "名称,金额,备注\r\n苹果,13,ok\r\n梨,3,\r\n"
+        );
+        // 值里有分隔符就补引号。
+        let (bytes, _) = cell_bytes(text.as_bytes(), 2, 2, "a,b").unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "名称,金额,备注\r\n苹果,12,ok\r\n梨,3,\"a,b\"\r\n"
+        );
+        // 同一个值再写一遍：报告 0 行，字节不动。
+        let (_, changed) = cell_bytes(text.as_bytes(), 1, 0, "苹果").unwrap();
+        assert_eq!(changed, 0);
     }
 
     #[test]

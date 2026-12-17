@@ -181,10 +181,15 @@ fn table_summary(
         String::new()
     } else if right_matched {
         // 配对成功：写清「左边第几张、两边各叫什么」，改过名也能对上就对得上。
-        format!(
-            "工作表第 {} 张 {left_sheet} ↔ {right_sheet} · ",
-            mode.sheet + 1
-        )
+        // 两边同名时不再「汇总 ↔ 汇总」重一遍，只报一次表名。
+        if left_sheet == right_sheet {
+            format!("工作表「{left_sheet}」 · ")
+        } else {
+            format!(
+                "工作表第 {} 张 {left_sheet} ↔ {right_sheet} · ",
+                mode.sheet + 1
+            )
+        }
     } else {
         // 按名字没配上，退回同位置——得说清楚，否则用户以为自己在看同一张表。
         format!(
@@ -289,6 +294,46 @@ pub fn table_grid(
         grid: fc_core::table::grid(&left_table, &right_table, &table_diff),
         summary,
     })
+}
+
+/// 多工作表时每张表各有几行差异（`(表名, 行数)`），给网格上的工作表标签标数字。
+///
+/// 口径和 `table_grid` 一致：按主键 / 容差 / 忽略大小写比，右表按表名配、
+/// 配不上退回同位置。只在磁盘上的工作簿上跑（归档里的不数）。
+pub fn sheet_counts(
+    left: &Path,
+    right: &Path,
+    mode: &TableMode,
+    ignore_case: bool,
+) -> Vec<(String, usize)> {
+    let Ok(left_sheets) = fc_core::office::sheet_tables(left) else {
+        return Vec::new();
+    };
+    let Ok(right_sheets) = fc_core::office::sheet_tables(right) else {
+        return Vec::new();
+    };
+    let opts = fc_core::table::TableOptions {
+        key: Some(mode.key),
+        tolerance: mode.tolerance,
+        has_header: true,
+        ignore_case,
+    };
+    let mut out = Vec::new();
+    for (ix, (name, mut left_table)) in left_sheets.into_iter().enumerate() {
+        left_table.has_header = true;
+        let at = right_sheets
+            .iter()
+            .position(|(right_name, _)| right_name.trim() == name.trim())
+            .unwrap_or_else(|| ix.min(right_sheets.len().saturating_sub(1)));
+        let Some((_, right_table)) = right_sheets.get(at) else {
+            continue;
+        };
+        let mut right_table = right_table.clone();
+        right_table.has_header = true;
+        let diff = fc_core::table::compare(&left_table, &right_table, &opts);
+        out.push((name, diff.different + diff.left_only + diff.right_only));
+    }
+    out
 }
 
 impl FileView {
@@ -828,7 +873,7 @@ mod tests {
                     "第 2 张必须看得见差异"
                 );
                 assert!(
-                    two.summary.contains("工作表第 2 张 Two ↔ Two"),
+                    two.summary.contains("工作表「Two」"),
                     "摘要要说清看的是第几张：{}",
                     two.summary
                 );
@@ -897,7 +942,7 @@ mod tests {
         else {
             panic!("expected lines");
         };
-        assert!(diff.summary.contains("One ↔ One"), "{}", diff.summary);
+        assert!(diff.summary.contains("工作表「One」"), "{}", diff.summary);
         assert!(
             diff.lines
                 .iter()
