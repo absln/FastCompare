@@ -215,6 +215,65 @@ pub struct DiffLine {
 pub struct FileDiff {
     pub lines: Vec<DiffLine>,
     pub summary: String,
+    /// 「左 N 行 / 右 M 行」里的两个行数（大文件只比前一段时也是整份的行数）。
+    pub left_total: usize,
+    pub right_total: usize,
+    /// 摘要前面的定语（「末尾换行不同 · 左有 / 右无 · 」这类），空串表示没有。
+    pub prefix: String,
+}
+
+impl FileDiff {
+    /// 按当前口径给摘要：`ignore_minor` 打开时，次要差异行按「相同」计，
+    /// 摘要里不再出现「次要 N」。关掉时与构造时写下的摘要一字不差。
+    pub fn summary_with(&self, ignore_minor: bool) -> String {
+        // 不是逐行对比出来的摘要（「仅左侧 · 12 行」「二进制或不可读」）没有行数口径：
+        // 原样照抄，别把它改写成计数句。
+        if self.left_total == 0 {
+            return self.summary.clone();
+        }
+        let added = self
+            .lines
+            .iter()
+            .filter(|l| l.kind == LineKind::Added)
+            .count();
+        let removed = self
+            .lines
+            .iter()
+            .filter(|l| l.kind == LineKind::Removed)
+            .count();
+        let real_minor = self
+            .lines
+            .iter()
+            .filter(|l| l.kind == LineKind::Minor)
+            .count();
+        let mut same = self
+            .lines
+            .len()
+            .saturating_sub(added + removed + real_minor);
+        let minor = if ignore_minor {
+            same += real_minor;
+            0
+        } else {
+            real_minor
+        };
+        let (left, right) = (self.left_total, self.right_total);
+        if minor > 0 {
+            format!(
+                "{}左 {left} 行 / 右 {right} 行 · 相同 {same}，删除 {removed}，新增 {added}，次要 {minor}",
+                self.prefix
+            )
+        } else if ignore_minor && real_minor > 0 {
+            format!(
+                "{}左 {left} 行 / 右 {right} 行 · 相同 {same}，删除 {removed}，新增 {added}（已忽略 {real_minor} 行次要差异）",
+                self.prefix
+            )
+        } else {
+            format!(
+                "{}左 {left} 行 / 右 {right} 行 · 相同 {same}，删除 {removed}，新增 {added}",
+                self.prefix
+            )
+        }
+    }
 }
 
 /// 分段视图的一行：真实的差异行，或一整段被折叠的相同行。
@@ -369,6 +428,7 @@ pub fn build_diff(
                         describe(right)
                     ))],
                     summary: "二进制或不可读".to_string(),
+                    ..Default::default()
                 };
             };
 
@@ -398,6 +458,7 @@ pub fn build_diff(
                     format!("仅右侧 · {count} 行")
                 },
                 lines,
+                ..Default::default()
             };
         }
     };
@@ -416,12 +477,12 @@ pub fn build_diff(
     let ending = FinalNewline::of(&left_file, &right_file);
     if ending.differs() {
         let word = |has: bool| if has { "有" } else { "无" };
-        diff.summary = format!(
-            "末尾换行不同 · 左{} / 右{} · {}",
+        diff.prefix = format!(
+            "末尾换行不同 · 左{} / 右{} · ",
             word(ending.left),
-            word(ending.right),
-            diff.summary
+            word(ending.right)
         );
+        diff.summary = diff.summary_with(false);
         diff.lines.push(note(format!(
             "末尾换行不同：左侧{}、右侧{} —— 每行内容一样，只差文件最后一个换行符",
             word(ending.left),
@@ -481,7 +542,13 @@ pub fn diff_from_lines(
         )
     };
 
-    FileDiff { summary, lines }
+    FileDiff {
+        summary,
+        lines,
+        left_total: left_lines.len(),
+        right_total: right_lines.len(),
+        prefix: String::new(),
+    }
 }
 
 /// 大文件：只读开头 1 MB 参与对比，避免把 1 GB 级文本整份铺成行数组。
@@ -506,7 +573,8 @@ pub fn diff_head(
     let left_lines = read_head(left).unwrap_or_default();
     let right_lines = read_head(right).unwrap_or_default();
     let mut diff = diff_from_lines(left_lines, right_lines, false, algorithm, opts);
-    diff.summary = format!("{ALIGN_LIMIT} 行以内 · {}", diff.summary);
+    diff.prefix = format!("{ALIGN_LIMIT} 行以内 · ");
+    diff.summary = diff.summary_with(false);
     diff.lines.push(note(format!(
         "文件较大，界面只对比开头 {ALIGN_LIMIT} 行；整份比较请用 fcmp 命令行或 --mapped"
     )));
@@ -964,6 +1032,7 @@ mod tests {
         let mut diff = FileDiff {
             lines: std::mem::take(&mut lines),
             summary: String::new(),
+            ..Default::default()
         };
         assert_eq!(apply_pins(&mut diff, &[(0, 1)]), 1);
 
@@ -986,6 +1055,7 @@ mod tests {
                 segments: None,
             }],
             summary: String::new(),
+            ..Default::default()
         };
         assert_eq!(apply_pins(&mut same, &[(0, 0)]), 0);
     }

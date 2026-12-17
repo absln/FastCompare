@@ -1,7 +1,10 @@
 //! 书签（O7）：一个文件里「记住这几行」，跨重启还认得。
 //!
-//! 记的是「哪一侧 + 该侧第几行 + 文件的相对路径」，不记差异行下标 ——
-//! 下标在重比之后会漂，行号是这个文件自己的属性，重开也还指着同一行。
+//! 记的是「哪一侧 + 该侧第几行 + 文件的相对路径 + 这一侧文件的完整路径」。
+//! 不记差异行下标 —— 下标在重比之后会漂，行号是这个文件自己的属性，重开也还指着同一行。
+//!
+//! 加上完整路径是为了 BUG-06：不同目录里的同名文件（`a/readme.txt` 与 `b/readme.txt`）
+//! 以前会共享书签，跳过去落到别人家的第 3 行上。
 
 use std::path::PathBuf;
 
@@ -17,6 +20,34 @@ pub struct Bookmark {
     pub line: usize,
     /// 文件在比较里的相对路径（单文件比较就是文件名）。
     pub rel: String,
+    /// 这一侧文件的完整路径；老版本写下的书签没有这一项，按空串读回，行为照旧。
+    #[serde(default)]
+    pub file: String,
+}
+
+/// 运行时的一条书签。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub side: Side,
+    pub line: usize,
+    pub rel: String,
+    pub file: String,
+}
+
+impl Mark {
+    pub fn new(side: Side, line: usize, rel: &str, file: &str) -> Self {
+        Mark {
+            side,
+            line,
+            rel: rel.to_string(),
+            file: file.to_string(),
+        }
+    }
+
+    /// 这条书签是不是属于「现在正看着的这份文件」：路径为空的老书签只按 `rel` 认。
+    pub fn in_file(&self, rel: &str, file: &str) -> bool {
+        self.rel == rel && (self.file.is_empty() || self.file == file)
+    }
 }
 
 fn path() -> Option<PathBuf> {
@@ -25,7 +56,7 @@ fn path() -> Option<PathBuf> {
 }
 
 /// 读回来。文件没有、坏了都当空表 —— 书签丢了不该影响开文件。
-pub fn load() -> Vec<(Side, usize, String)> {
+pub fn load() -> Vec<Mark> {
     let Some(path) = path() else {
         return Vec::new();
     };
@@ -42,13 +73,18 @@ pub fn load() -> Vec<(Side, usize, String)> {
             } else {
                 Side::Left
             };
-            (side, book.line, book.rel)
+            Mark {
+                side,
+                line: book.line,
+                rel: book.rel,
+                file: book.file,
+            }
         })
         .collect()
 }
 
 /// 写回去：先写临时文件再改名，半截文件不会被下次读成「书签全空」。
-pub fn save(list: &[(Side, usize, String)]) {
+pub fn save(list: &[Mark]) {
     let Some(path) = path() else {
         return;
     };
@@ -57,13 +93,14 @@ pub fn save(list: &[(Side, usize, String)]) {
     }
     let rows: Vec<Bookmark> = list
         .iter()
-        .map(|(side, line, rel)| Bookmark {
-            side: match side {
+        .map(|mark| Bookmark {
+            side: match mark.side {
                 Side::Left => "left".to_string(),
                 Side::Right => "right".to_string(),
             },
-            line: *line,
-            rel: rel.clone(),
+            line: mark.line,
+            rel: mark.rel.clone(),
+            file: mark.file.clone(),
         })
         .collect();
     let Ok(text) = serde_json::to_string_pretty(&rows) else {

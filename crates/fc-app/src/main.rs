@@ -180,11 +180,13 @@ impl Filter {
         Filter::Same,
     ];
 
-    fn matches(self, row: &TreeRow) -> bool {
+    fn matches(self, row: &TreeRow, ignore_minor: bool) -> bool {
         let verdict = row.verdict;
         match self {
             Filter::All => true,
-            Filter::Diff => matches!(verdict, Verdict::Different | Verdict::Minor),
+            Filter::Diff => {
+                verdict == Verdict::Different || (verdict == Verdict::Minor && !ignore_minor)
+            }
             Filter::Only => matches!(verdict, Verdict::LeftOnly | Verdict::RightOnly),
             Filter::LeftOnly => verdict == Verdict::LeftOnly,
             Filter::RightOnly => verdict == Verdict::RightOnly,
@@ -196,7 +198,8 @@ impl Filter {
                 (Some(left), Some(right)) => right > left,
                 _ => false,
             },
-            Filter::Same => verdict == Verdict::Same,
+            // 「忽略次要差异」时，次要行在目录里也算相同：切到「仅相同」能看到它们。
+            Filter::Same => verdict == Verdict::Same || (ignore_minor && verdict == Verdict::Minor),
         }
     }
 
@@ -212,6 +215,16 @@ impl Filter {
             Filter::Same => "仅相同",
         }
     }
+}
+
+/// 实时重比的行数上限（BUG-15）：超过这个行数，编辑中不再每键重算 ——
+/// 一次全量对齐比「对面那栏跟着动」值钱不了这么多，状态行会退化成「按 Enter 重比」。
+const LIVE_LIMIT: usize = 20_000;
+
+/// 实时重比要不要让路：按整份文件的行数算，不按「界面对齐出来的行数」算 ——
+/// 视图本身只对齐前 `ALIGN_LIMIT` 行，用显示行数判永远判不到。
+fn live_budget_exceeded(left: usize, right: usize) -> bool {
+    left.max(right) > LIVE_LIMIT
 }
 
 /// 文件视图的行过滤：全部 / 只看差异 / 只看相同，对应文件工具栏。
@@ -231,11 +244,14 @@ impl LineFilter {
         }
     }
 
-    fn matches(self, kind: LineKind) -> bool {
+    /// 「忽略次要差异」打开时，只差空白 / 大小写的行算作相同：
+    /// 仅差异里不再出现它，仅相同里能看到它 —— 与摘要、目录筛选同一个口径。
+    fn matches(self, kind: LineKind, ignore_minor: bool) -> bool {
+        let changed = kind.is_change() || (kind == LineKind::Minor && !ignore_minor);
         match self {
             LineFilter::All => true,
-            LineFilter::Diff => kind.is_change(),
-            LineFilter::Same => !kind.is_change(),
+            LineFilter::Diff => changed,
+            LineFilter::Same => !changed,
         }
     }
 }
@@ -826,6 +842,8 @@ struct Fcmp {
     /// 未保存的行改动（键是原始行号），和正在编辑的那一行。
     overrides: edit::Overrides,
     line_edit: Option<LineEdit>,
+    /// 实时重比的防抖轮次：每敲一键 +1，只有最后那一次定时器到点才真重算（BUG-15）。
+    live_epoch: usize,
     last_file_click: Option<(std::time::Instant, usize, Side)>,
     /// 目录表里上一次点中的行，用来认「双击」：单击只选中，双击才在新标签打开对比。
     last_row_click: Option<(std::time::Instant, usize, Side)>,
@@ -937,7 +955,7 @@ struct Fcmp {
     replace_focus: bool,
     /// 书签（O7）：(侧, 该侧第几行, 文件相对路径)。按行号记，文件改了也能对上；
     /// 跨重启存在 `%APPDATA%\fcmp\bookmarks.json`。
-    bookmarks: Vec<(Side, usize, String)>,
+    bookmarks: Vec<bookmarks::Mark>,
     /// 概览条拖动（r48）：在这条上按下后按住拖，指针离开这 13 px 也继续跟。
     band_drag: bool,
     /// 拖动开始时这份视图有多少视觉行（拖动期间不变，省得每个鼠标事件都重算）。
@@ -1135,6 +1153,7 @@ impl Fcmp {
             pending_note: None,
             overrides: edit::Overrides::default(),
             line_edit: None,
+            live_epoch: 0,
             last_file_click: None,
             last_row_click: None,
             filtering: false,
@@ -1933,7 +1952,8 @@ impl Fcmp {
                     build_rows(session, &self.expanded, &mut self.rows);
                 }
                 let filter = self.filter;
-                self.rows.retain(|row| filter.matches(row));
+                self.rows
+                    .retain(|row| filter.matches(row, self.ignore_minor));
                 // 过滤文本里除了通配，还可以写大小 / 时间（`size>1M`、`newer:7d`），
                 // 这些先被摘出来，剩下的一段才是 gitignore 风格的通配规则。
                 let (limits, name_text) = pattern::Limits::take(&self.filter_text);
@@ -3283,7 +3303,7 @@ impl Fcmp {
                     return;
                 }
                 this.busy = false;
-                let summary = view.summary();
+                let summary = view.summary_with(this.ignore_minor);
                 // 这次加载是「写完之后的重读」时，状态行要留住那句写回提示，
                 // 不能被「左 12 行 / 右 12 行，3 处差异」冲掉。
                 this.status = match this.pending_note.take() {
@@ -3378,7 +3398,7 @@ impl Fcmp {
                 if this.token != token {
                     return;
                 }
-                let summary = view.summary();
+                let summary = view.summary_with(this.ignore_minor);
                 this.status = match this.pending_note.take() {
                     Some(note) => note,
                     None => summary.into(),
@@ -3659,9 +3679,34 @@ impl Fcmp {
     /// 编辑框里每敲一个键，就把这一行的当前文本当成临时改动重算一遍差异：
     /// 对面那栏的配对、差异计数、概览条立刻跟着变（BC 的实时重比，不必等 Enter）。
     /// 临时改动只进副本，不写进 `overrides`，所以 Esc 取消后 Ctrl+S 不会把它带进文件。
+    ///
+    /// 防抖：连续敲键时只保留最后一次，停手 300 ms 再重算。否则每敲一个字符就把
+    /// 两份文件重对齐一遍，大文件里按键会明显发涩（BUG-15）。
     fn live_preview(&mut self, cx: &mut Context<Self>) {
-        /// 行数超过这个数就不再每键重算：全量重算的开销会盖过收益。
-        const LIMIT: usize = 20_000;
+        /// 停手多久才重算：太短仍会一顿一顿，太长「对面那栏跟着变」就看不出来了。
+        const DEBOUNCE_MS: u64 = 300;
+        if self.line_edit.is_none() {
+            return;
+        }
+        self.live_epoch = self.live_epoch.wrapping_add(1);
+        let epoch = self.live_epoch;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(DEBOUNCE_MS))
+                .await;
+            this.update(cx, |this, cx| {
+                // 又敲了键（或被别的动作打断）：这一轮作废，交给最后一轮。
+                if this.live_epoch != epoch || this.line_edit.is_none() {
+                    return;
+                }
+                this.live_preview_now(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn live_preview_now(&mut self, cx: &mut Context<Self>) {
         let Some(edit) = self.line_edit.clone() else {
             return;
         };
@@ -3672,7 +3717,7 @@ impl Fcmp {
             let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
                 return;
             };
-            if diff.lines.len() > LIMIT {
+            if live_budget_exceeded(diff.left_total, diff.right_total) {
                 self.status = "文件较大：编辑中不实时重算，按 Enter 立刻重比".into();
                 cx.notify();
                 return;
@@ -3713,7 +3758,8 @@ impl Fcmp {
             index: index.unwrap_or(edit.index),
             ..edit
         });
-        self.open_gaps.clear();
+        // 折叠状态刻意保留：重算后相同行段还是按「第几行开始」认，行号没大动就照样收着。
+        // 以前这里 `open_gaps.clear()`，每敲一个键就把用户展开的段全收回去（BUG-15）。
         cx.notify();
     }
 
@@ -3923,14 +3969,38 @@ impl Fcmp {
         self.recompare_current(cx);
     }
 
+    /// 打开时次要差异按相同处理：摘要、目录筛选、「仅差异」、概览条一起换口径，
+    /// 不只是换个颜色（BUG-03）。
     fn toggle_ignore_minor(&mut self, cx: &mut Context<Self>) {
         self.ignore_minor = !self.ignore_minor;
-        self.status = if self.ignore_minor {
-            "次要差异已按相同行显示".into()
-        } else {
-            "次要差异浅色显示".into()
-        };
         self.remember_rules();
+        self.rebuild_rows();
+        self.sync_tab();
+        let minor = match self.file.as_ref() {
+            Some(FileView::Lines { diff, .. }) => diff
+                .lines
+                .iter()
+                .filter(|line| line.kind == LineKind::Minor)
+                .count(),
+            _ => 0,
+        };
+        let summary = self
+            .file
+            .as_ref()
+            .map(|view| view.summary_with(self.ignore_minor));
+        self.status = if self.ignore_minor {
+            format!(
+                "已忽略次要差异：{minor} 行只差空白 / 大小写，按相同处理 · {}",
+                summary.unwrap_or_default()
+            )
+            .into()
+        } else {
+            format!(
+                "次要差异重新标出来：{minor} 行只差空白 / 大小写 · {}",
+                summary.unwrap_or_default()
+            )
+            .into()
+        };
         cx.notify();
     }
 
@@ -4246,7 +4316,7 @@ impl Fcmp {
             }
             _ => return,
         };
-        self.status = view.summary().into();
+        self.status = view.summary_with(self.ignore_minor).into();
         self.install_view(view);
         self.open_gaps.clear();
         self.x_shift = 0.0;
@@ -5164,7 +5234,7 @@ impl Fcmp {
             diff.lines
                 .iter()
                 .enumerate()
-                .filter(|(_, line)| self.line_filter.matches(line.kind))
+                .filter(|(_, line)| self.line_filter.matches(line.kind, self.ignore_minor))
                 .map(|(ix, _)| SectionRow::Line(ix))
                 .collect()
         } else if !self.sections_on {
@@ -6087,6 +6157,39 @@ impl Fcmp {
         out
     }
 
+    /// 数一行里能换掉几处（口径与 `replace_in_line` 完全一致）：
+    /// 「已替换 N 处」说的是出现次数，不是行数（BUG-07）。
+    fn count_in_line(line: &str, needle: &str) -> usize {
+        if needle.is_empty() {
+            return 0;
+        }
+        let hay = line.to_lowercase();
+        let ned = needle.to_lowercase();
+        if hay.len() != line.len() {
+            return line.matches(needle).count();
+        }
+        let mut count = 0usize;
+        let mut at = 0usize;
+        while at < line.len() {
+            let Some(pos) = hay[at..].find(&ned) else {
+                break;
+            };
+            let start = at + pos;
+            let end = start + ned.len();
+            if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
+                let mut next = start + 1;
+                while next < line.len() && !line.is_char_boundary(next) {
+                    next += 1;
+                }
+                at = next;
+                continue;
+            }
+            count += 1;
+            at = end;
+        }
+        count
+    }
+
     /// 只重算命中表，不跳。替换之后用：命中位置全变了，但别把人拽回第一个。
     fn find_refresh(&mut self) {
         self.find_hits.clear();
@@ -6124,6 +6227,8 @@ impl Fcmp {
             return;
         };
         let mut edits: Vec<(usize, String)> = Vec::new();
+        // 命中的「处」数：一行里有 3 个命中就算 3 处，状态行不再拿行数冒充。
+        let mut hits = 0usize;
         for file_ix in &targets {
             let Some(line) = diff.lines.get(*file_ix) else {
                 continue;
@@ -6143,6 +6248,7 @@ impl Fcmp {
                 .unwrap_or_else(|| line.text.clone());
             let next = Self::replace_in_line(&current, &self.find_text, &self.replace_text);
             if next != current {
+                hits += Self::count_in_line(&current, &self.find_text);
                 edits.push((no, next));
             }
         }
@@ -6174,7 +6280,7 @@ impl Fcmp {
             None => cx.notify(),
         }
         self.status = format!(
-            "已替换 {count} 处（未保存 {} 行）· Ctrl+S 写回",
+            "已替换 {hits} 处（{count} 行，未保存 {} 行）· Ctrl+S 写回",
             self.overrides.len()
         )
         .into();
@@ -6208,6 +6314,24 @@ impl Fcmp {
         Some((side, no, rel))
     }
 
+    /// 这一侧这份文件的完整路径：书签靠它分辨「同名但不同目录」的文件（BUG-06）。
+    fn mark_file(&self, side: Side, rel: &str) -> String {
+        if let Some(root) = self.base(side) {
+            return root.join(rel).to_string_lossy().into_owned();
+        }
+        // 一对文件直接比时没有目录会话，路径框里那一侧本身就是文件。
+        let raw = match side {
+            Side::Left => self.left_path.trim(),
+            Side::Right => self.right_path.trim(),
+        };
+        if raw.is_empty() {
+            return String::new();
+        }
+        let path = PathBuf::from(raw);
+        let path = if path.is_dir() { path.join(rel) } else { path };
+        path.to_string_lossy().into_owned()
+    }
+
     /// Ctrl+F2：给当前行挂书签 / 摘掉书签。书签跨重启保留。
     fn toggle_bookmark(&mut self, cx: &mut Context<Self>) {
         let Some((side, no, rel)) = self.pointer_line() else {
@@ -6215,17 +6339,18 @@ impl Fcmp {
             cx.notify();
             return;
         };
-        let hit = self
-            .bookmarks
-            .iter()
-            .position(|(s, n, r)| *s == side && *n == no && r == &rel);
+        let file = self.mark_file(side, &rel);
+        let hit = self.bookmarks.iter().position(|mark| {
+            mark.side == side && mark.line == no && mark.rel == rel && mark.file == file
+        });
         match hit {
             Some(pos) => {
                 self.bookmarks.remove(pos);
                 self.status = format!("已去掉第 {no} 行的书签").into();
             }
             None => {
-                self.bookmarks.push((side, no, rel));
+                self.bookmarks
+                    .push(bookmarks::Mark::new(side, no, &rel, &file));
                 self.status = format!("已加书签：第 {no} 行（F8 下一个 · Shift+F8 上一个）").into();
             }
         }
@@ -6238,42 +6363,44 @@ impl Fcmp {
         let Some(rel) = self.selected.clone() else {
             return;
         };
-        let mut lines: Vec<usize> = self
+        // 只认「这份文件、这一侧」的书签：同名文件分属不同目录时不串（BUG-06）。
+        let mut lines: Vec<(Side, usize)> = self
             .bookmarks
             .iter()
-            .filter(|(_, _, r)| r == &rel)
-            .map(|(_, n, _)| *n)
+            .filter(|mark| mark.in_file(&rel, &self.mark_file(mark.side, &rel)))
+            .map(|mark| (mark.side, mark.line))
             .collect();
         if lines.is_empty() {
             self.status = "这份文件没有书签：选中一行按 Ctrl+F2 加".into();
             cx.notify();
             return;
         }
-        lines.sort_unstable();
+        lines.sort_unstable_by_key(|(side, no)| (*no, matches!(side, Side::Right)));
         lines.dedup();
         let cur = self.pointer_line().map(|(_, no, _)| no);
         let target = match (forward, cur) {
             (true, Some(cur)) => lines
                 .iter()
                 .copied()
-                .find(|no| *no > cur)
+                .find(|(_, no)| *no > cur)
                 .unwrap_or(lines[0]),
             (false, Some(cur)) => lines
                 .iter()
                 .rev()
                 .copied()
-                .find(|no| *no < cur)
+                .find(|(_, no)| *no < cur)
                 .unwrap_or(*lines.last().expect("非空")),
             (_, None) => lines[0],
         };
+        let (target_side, target) = target;
         let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
             return;
         };
-        let Some(file_ix) = diff
-            .lines
-            .iter()
-            .position(|line| line.left_no == Some(target) || line.right_no == Some(target))
-        else {
+        // 定位按书签自己的那一侧找行：左侧书签不会落到右侧同号行上。
+        let Some(file_ix) = diff.lines.iter().position(|line| match target_side {
+            Side::Left => line.left_no == Some(target),
+            Side::Right => line.right_no == Some(target),
+        }) else {
             self.status = format!("书签第 {target} 行现在不在差异里，可能文件改过了").into();
             cx.notify();
             return;
@@ -6283,11 +6410,26 @@ impl Fcmp {
             cx.notify();
             return;
         };
-        let which = lines.iter().position(|no| *no == target).unwrap_or(0) + 1;
+        let which = lines
+            .iter()
+            .position(|(side, no)| *side == target_side && *no == target)
+            .unwrap_or(0)
+            + 1;
+        // 光标也换到书签那一侧，否则跳到了却在另一栏闪。
+        self.selected_side = Some(target_side);
         self.line_focus = pos;
         self.line_scroll
             .scroll_to_item(self.item_ix(pos), ScrollStrategy::Center);
-        self.status = format!("书签 {which}/{} · 第 {target} 行", lines.len()).into();
+        self.status = format!(
+            "书签 {which}/{} · {}第 {target} 行",
+            lines.len(),
+            if target_side == Side::Left {
+                "左"
+            } else {
+                "右"
+            }
+        )
+        .into();
         cx.notify();
     }
 
@@ -14715,9 +14857,10 @@ impl Fcmp {
             // 书签标记（O7）：挂在行号左边，宽度固定，有没有都占位，
             // 免得左右两栏因为一行有无书签就错开。
             let booked = self.selected.as_ref().is_some_and(|rel| {
+                let file = self.mark_file(side, rel);
                 self.bookmarks
                     .iter()
-                    .any(|(s, n, r)| *s == side && *n == no && r == rel)
+                    .any(|mark| mark.side == side && mark.line == no && mark.in_file(rel, &file))
             });
             cell = cell.child(
                 div()
@@ -16075,6 +16218,7 @@ mod tests {
         FileDiff {
             lines,
             summary: String::new(),
+            ..Default::default()
         }
     }
 
@@ -16422,16 +16566,22 @@ mod tests {
     #[test]
     fn bookmarks_round_trip() {
         let list = [
-            (Side::Left, 3, "a.txt".to_string()),
-            (Side::Right, 17, "sub\\b.txt".to_string()),
+            bookmarks::Mark::new(Side::Left, 3, "a.txt", r"C:\l\a.txt"),
+            bookmarks::Mark::new(Side::Right, 17, r"sub\b.txt", r"C:\r\sub\b.txt"),
         ];
         // 走一遍 serde 结构：写进去再读回来必须一模一样（load/save 用它落盘）。
         let rows: Vec<bookmarks::Bookmark> = list
             .iter()
-            .map(|(side, line, rel)| bookmarks::Bookmark {
-                side: if *side == Side::Left { "left" } else { "right" }.to_string(),
-                line: *line,
-                rel: rel.clone(),
+            .map(|mark| bookmarks::Bookmark {
+                side: if mark.side == Side::Left {
+                    "left"
+                } else {
+                    "right"
+                }
+                .to_string(),
+                line: mark.line,
+                rel: mark.rel.clone(),
+                file: mark.file.clone(),
             })
             .collect();
         let text = serde_json::to_string(&rows).expect("serialize");
@@ -16439,7 +16589,133 @@ mod tests {
         assert_eq!(back.len(), 2);
         assert_eq!(back[0].side, "left");
         assert_eq!(back[1].line, 17);
-        assert_eq!(back[1].rel, "sub\\b.txt");
+        assert_eq!(back[1].rel, r"sub\b.txt");
+        assert_eq!(back[1].file, r"C:\r\sub\b.txt");
+    }
+
+    #[test]
+    fn old_bookmarks_without_a_file_path_still_load() {
+        // 老版本 `bookmarks.json` 只有 side / line / rel：读回来 file 为空，
+        // 匹配退化成「只按 rel 认」，不会把用户原有书签全丢掉。
+        let text = r#"[{"side":"left","line":4,"rel":"a.txt"}]"#;
+        let back: Vec<bookmarks::Bookmark> = serde_json::from_str(text).expect("parse");
+        assert_eq!(back[0].file, "");
+        let mark = bookmarks::Mark {
+            side: Side::Left,
+            line: back[0].line,
+            rel: back[0].rel.clone(),
+            file: back[0].file.clone(),
+        };
+        assert!(mark.in_file("a.txt", r"C:\anywhere\a.txt"));
+    }
+
+    #[test]
+    fn a_bookmark_belongs_to_one_file_only() {
+        // BUG-06：`a\readme.txt` 与 `b\readme.txt` 同名，书签不能串。
+        let mark = bookmarks::Mark::new(Side::Left, 3, "readme.txt", r"C:\a\readme.txt");
+        assert!(mark.in_file("readme.txt", r"C:\a\readme.txt"));
+        assert!(!mark.in_file("readme.txt", r"C:\b\readme.txt"));
+        assert!(!mark.in_file("other.txt", r"C:\a\readme.txt"));
+    }
+
+    #[test]
+    fn replace_counts_occurrences_not_lines() {
+        // BUG-07：一行里三个命中就是三处；大小写不敏感、中文不切字节。
+        assert_eq!(Fcmp::count_in_line("Foo foo FOO", "foo"), 3);
+        assert_eq!(Fcmp::count_in_line("中文甲中", "中"), 2);
+        assert_eq!(Fcmp::count_in_line("abc", ""), 0);
+        assert_eq!(Fcmp::count_in_line("abc", "zzz"), 0);
+    }
+
+    #[test]
+    fn ignoring_minor_folds_it_into_the_same_count() {
+        // BUG-03：开关打开后摘要里不再有「次要 N」，行数并入「相同」。
+        let mut diff = model::FileDiff {
+            lines: vec![
+                row(Some(1), Some(1), LineKind::Same, "same"),
+                row(Some(2), Some(2), LineKind::Minor, "A"),
+                row(Some(3), Some(3), LineKind::Minor, "B"),
+                row(Some(4), None, LineKind::Removed, "gone"),
+            ],
+            summary: String::new(),
+            left_total: 4,
+            right_total: 3,
+            prefix: String::new(),
+        };
+        diff.summary = diff.summary_with(false);
+        assert!(diff.summary_with(false).contains("次要 2"), "{diff:?}");
+        let folded = diff.summary_with(true);
+        assert!(folded.contains("相同 3"), "{folded}");
+        assert!(folded.contains("已忽略 2 行次要差异"), "{folded}");
+        assert!(!folded.contains("次要 2"), "{folded}");
+        // 没有次要差异时，两种口径必须一字不差（别把普通摘要改花了）。
+        let clean = model::FileDiff {
+            lines: vec![row(Some(1), Some(1), LineKind::Same, "same")],
+            summary: "左 1 行 / 右 1 行 · 相同 1，删除 0，新增 0".to_string(),
+            left_total: 1,
+            right_total: 1,
+            prefix: String::new(),
+        };
+        assert_eq!(clean.summary_with(true), clean.summary_with(false));
+    }
+
+    #[test]
+    fn live_recompare_has_a_line_budget() {
+        // BUG-15：整份 20k 行以内实时重比，超过就退化成「按 Enter 重比」。
+        assert_eq!(LIVE_LIMIT, 20_000);
+        assert!(!live_budget_exceeded(2_000, 2_000));
+        assert!(!live_budget_exceeded(20_000, 1));
+        assert!(live_budget_exceeded(1, 20_001));
+    }
+
+    /// 实测：编辑中重算一次要多久（`cargo test --release -p fcmp-gpui -- --ignored live_recompute_cost`）。
+    /// 平时不跑：耗时数字跟机器有关，放进门禁只会变成随机红。
+    #[test]
+    #[ignore]
+    fn live_recompute_cost_at_10k_and_20k_lines() {
+        let dir = std::env::temp_dir().join("fcmp-live-cost");
+        let _ = std::fs::create_dir_all(&dir);
+        for lines in [10_000usize, 20_000] {
+            let left = dir.join(format!("l{lines}.txt"));
+            let right = dir.join(format!("r{lines}.txt"));
+            let body: Vec<String> = (0..lines)
+                .map(|ix| {
+                    if ix % 997 == 0 {
+                        format!("line {ix} changed")
+                    } else {
+                        format!("line {ix}")
+                    }
+                })
+                .collect();
+            std::fs::write(&left, body.join("\n")).expect("write left");
+            std::fs::write(&right, body.join("\n").replace("changed", "CHANGED"))
+                .expect("write right");
+            let start = std::time::Instant::now();
+            let diff = model::build_diff(
+                &left,
+                &right,
+                Align::Standard,
+                &fc_core::DiffOptions::default(),
+            );
+            let cost = start.elapsed();
+            eprintln!(
+                "{lines} 行：一次全量重算 {:.1} ms（{} 行结果）",
+                cost.as_secs_f64() * 1000.0,
+                diff.lines.len()
+            );
+            let _ = std::fs::remove_file(&left);
+            let _ = std::fs::remove_file(&right);
+        }
+    }
+
+    #[test]
+    fn line_filter_honours_ignore_minor() {
+        // 「仅差异」在忽略次要差异时不再收次要行；「仅相同」反而能看到它们。
+        assert!(LineFilter::Diff.matches(LineKind::Minor, false));
+        assert!(!LineFilter::Diff.matches(LineKind::Minor, true));
+        assert!(!LineFilter::Same.matches(LineKind::Minor, false));
+        assert!(LineFilter::Same.matches(LineKind::Minor, true));
+        assert!(LineFilter::Diff.matches(LineKind::Added, true));
     }
 
     /// 造一行：`Some/Some` 是相同行，只给一侧就是改动行。
@@ -16466,6 +16742,7 @@ mod tests {
                 row(None, Some(5), LineKind::Added, "e"),
             ],
             summary: String::new(),
+            ..Default::default()
         }
     }
 
@@ -16500,6 +16777,7 @@ mod tests {
                 row(None, Some(2), LineKind::Added, "new"),
             ],
             summary: String::new(),
+            ..Default::default()
         };
         // 纯新增：目标左侧没有行，插在左侧第 1 行之后（at == until == 1）。
         let (at, until, lines) = span_for(&diff, 1, 2, Side::Left);

@@ -303,6 +303,14 @@ impl FileView {
         }
     }
 
+    /// 摘要按「忽略次要差异」口径给：开启时次要行算相同，关掉时与原来一致。
+    pub fn summary_with(&self, ignore_minor: bool) -> String {
+        match self {
+            FileView::Lines { diff, .. } if ignore_minor => diff.summary_with(true),
+            _ => self.summary(),
+        }
+    }
+
     pub fn summary(&self) -> String {
         match self {
             FileView::Lines { diff, .. } => diff.summary.clone(),
