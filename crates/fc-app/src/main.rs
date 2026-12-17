@@ -689,6 +689,12 @@ struct SyncPending {
 ///
 /// 分隔符文本（CSV / TSV）按行搬——把对侧原文那一行整行写过来，其余行、编码、
 /// 换行风格都不动；xlsx 没法逐格保真改写，只给「整份换成对侧那一份」这一条路。
+/// 结构化写回要的一侧原文：(根路径, 归档内相对路径, 是否归档, 全文)。
+type StructSide = (PathBuf, String, bool, String);
+
+/// 结构化同步的计划：(要写的 (路径, 新原文), 写不了的处数, 新文本字节数)。
+type StructPlan = (Vec<(String, String)>, usize, u64);
+
 enum GridPlan {
     Rows {
         changes: std::collections::BTreeMap<usize, String>,
@@ -3444,7 +3450,20 @@ impl Fcmp {
         let table = self.table_settings();
         let grid = !self.grid_text;
         let task = cx.background_executor().spawn(async move {
-            match table {
+            let mut json_note = None;
+            // JSON 语义视图（FMT-02）：网格模式下按路径配对，`Ctrl+G` 仍可切回原文。
+            if grid && (fileview::path_is_json(&left) || fileview::path_is_json(&right)) {
+                let sides = (
+                    fileview::SideInput::Local(left.clone()),
+                    fileview::SideInput::Local(right.clone()),
+                );
+                match fileview::json_grid(&sides.0, &sides.1) {
+                    Ok(view) => return view,
+                    // JSON 语法坏了不是错误页面，退回文本比，并在摘要里说一句为什么。
+                    Err(err) => json_note = Some(format!("JSON 结构视图没开（{err}）")),
+                }
+            }
+            let mut view = match table {
                 // 表格对齐（O5）：CSV / TSV 先按主键配对，再逐行比。
                 // R3：默认走真网格（按列画格子），Ctrl+G 切回文本视图。
                 Some(mode) if grid => fileview::table_grid(&left, &right, &mode, &opts),
@@ -3456,7 +3475,11 @@ impl Fcmp {
                     &opts,
                     html_text,
                 ),
+            };
+            if let (Some(note), fileview::FileView::Lines { diff, .. }) = (json_note, &mut view) {
+                diff.summary = format!("{note} · {}", diff.summary);
             }
+            view
         });
         cx.spawn(async move |this, cx| {
             let view = task.await;
@@ -3538,23 +3561,39 @@ impl Fcmp {
         // 有未保存的行内改动时不进网格：改动只存在文本行上，网格里看不到会当成没改。
         let grid = !self.grid_text && self.overrides.is_empty();
         let task = cx.background_executor().spawn(async move {
+            let mut json_note = None;
+            // JSON 语义视图（FMT-02）：两侧都能读出字节（含归档成员）就按路径配对。
+            if grid
+                && overrides.is_empty()
+                && (fileview::side_is_json(&left) || fileview::side_is_json(&right))
+            {
+                match fileview::json_grid(&left, &right) {
+                    Ok(view) => return view,
+                    Err(err) => json_note = Some(format!("JSON 结构视图没开（{err}）")),
+                }
+            }
             // 表格对齐（O5）：两侧都在磁盘上、且都是 CSV / TSV 才走表格视图。
             // 有未保存的行内改动时退回文本视图（改动只存在于文本行上）。
             if let (Some(mode), fileview::SideInput::Local(l), fileview::SideInput::Local(r)) =
                 (table, &left, &right)
                 && overrides.is_empty()
             {
-                return if grid {
+                let view = if grid {
                     fileview::table_grid(l, r, &mode, &opts)
                 } else {
                     fileview::table_view(l, r, &mode, align, &opts)
                 };
+                return view;
             }
-            if overrides.is_empty() {
+            let mut view = if overrides.is_empty() {
                 fileview::build_sides(left, right, align, &opts, html_text)
             } else {
                 fileview::build_edited_sides(left, right, &overrides, align, &opts, html_text)
+            };
+            if let (Some(note), fileview::FileView::Lines { diff, .. }) = (json_note, &mut view) {
+                diff.summary = format!("{note} · {}", diff.summary);
             }
+            view
         });
 
         cx.spawn(async move |this, cx| {
@@ -3655,11 +3694,57 @@ impl Fcmp {
                         this.debug_row(&spec, cx);
                     }
                 }
+                // `FCMP_DEBUG_STRUCT=step:right|sync:right|adopt:left`：结构化视图里跑一遍
+                // （验收用；合成不出 Ctrl+Shift+R/L，只能靠这条）——`debug_after_load` 里实现。
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// 验收用：结构化视图里按 `what:side[:值]` 跑一遍。
+    /// `step:right` 只出确认条，`sync:right` 真写，`adopt:left` 单处采用，`edit:left:<原文>` 改一处。
+    fn debug_struct(&mut self, spec: &str, cx: &mut Context<Self>) {
+        let parts: Vec<&str> = spec.splitn(3, ':').collect();
+        let what = parts.first().copied().unwrap_or_default();
+        let side = match parts.get(1).copied().unwrap_or("right") {
+            "left" => Side::Left,
+            _ => Side::Right,
+        };
+        debug_event(&format!(
+            "struct-hook what={what} side={}",
+            side_label(side)
+        ));
+        match what {
+            "step" => self.struct_sync_step(side, cx),
+            "sync" => {
+                self.struct_sync_step(side, cx);
+                self.struct_sync_all(side, cx);
+            }
+            "adopt" => self.grid_adopt_cell(side, cx),
+            "edit" => {
+                let value = parts.get(2).copied().unwrap_or_default().to_string();
+                let (pos, col) = self.grid_cursor;
+                let col = match self.file.as_ref() {
+                    Some(FileView::Grid(data)) => Self::struct_value_col(data),
+                    _ => col,
+                };
+                match self.file.as_ref() {
+                    Some(FileView::Grid(data)) if data.grid.rows.get(pos).is_some() => {
+                        self.commit_cell_edit(pos, col, side, value, cx)
+                    }
+                    _ => {
+                        self.status = "结构化视图里才这样改".into();
+                        cx.notify();
+                    }
+                }
+            }
+            _ => {
+                self.status = format!("FCMP_DEBUG_STRUCT 认不出「{what}」").into();
+                cx.notify();
+            }
+        }
     }
 
     /// 截图 / 验收用：`ins:left:2` 在第 2 行下方插一行，`del:right:3` 删掉右第 3 行。
@@ -4788,6 +4873,15 @@ impl Fcmp {
                 self.status
             ));
         });
+        // `FCMP_DEBUG_STRUCT=step:right` / `sync:right` / `adopt:left` / `edit:left:<原文>`：
+        // 结构化视图（JSON 起）里跑一遍——带修饰键的组合键在本机合成不出来，只能靠这条。
+        static STRUCT_ONCE: std::sync::Once = std::sync::Once::new();
+        STRUCT_ONCE.call_once(|| {
+            let Ok(spec) = std::env::var("FCMP_DEBUG_STRUCT") else {
+                return;
+            };
+            self.debug_struct(&spec, cx);
+        });
         static CELL_ONCE: std::sync::Once = std::sync::Once::new();
         CELL_ONCE.call_once(|| {
             let spec =
@@ -4866,6 +4960,9 @@ impl Fcmp {
     }
 
     fn open_cell_edit(&mut self, pos: usize, col: usize, side: Side, cx: &mut Context<Self>) {
+        if self.structural_kind().is_some() {
+            return self.open_struct_edit(pos, col, side, cx);
+        }
         let Some(FileView::Grid(data)) = self.file.as_ref() else {
             return;
         };
@@ -4934,6 +5031,21 @@ impl Fcmp {
         value: String,
         cx: &mut Context<Self>,
     ) {
+        // 结构化视图：写的是「这一处的值原文」，写回走区间替换。
+        if self.structural_kind().is_some() {
+            let path = match self.file.as_ref() {
+                Some(FileView::Grid(data)) => {
+                    data.grid.rows.get(pos).and_then(Self::struct_path_of)
+                }
+                _ => None,
+            };
+            let Some(path) = path else {
+                self.status = "找不到这一行的路径，改不了".into();
+                return cx.notify();
+            };
+            let note = format!("{}侧改结构里的一处", side_label(side));
+            return self.struct_write(side, vec![(path, value)], note, cx);
+        }
         let target = (|| -> Option<(usize, usize)> {
             let Some(FileView::Grid(data)) = self.file.as_ref() else {
                 return None;
@@ -5098,8 +5210,288 @@ impl Fcmp {
         })
     }
 
+    /// 这份网格是不是结构化视图（JSON 起）：是的话「改一格 / 采用 / 整份同步」走区间替换，
+    /// 不能走 CSV 那套（那会把带引号的字符串当普通格子切开，写完文件就烂了）。
+    fn structural_kind(&self) -> Option<fc_core::structview::Kind> {
+        match self.file.as_ref() {
+            Some(FileView::Grid(data)) => data.structural,
+            _ => None,
+        }
+    }
+
+    /// 结构化网格里「值」是第几列（表头找「值」，找不到就退最后一列）。
+    fn struct_value_col(data: &fileview::GridData) -> usize {
+        data.grid
+            .header
+            .iter()
+            .position(|name| name.trim() == "值")
+            .unwrap_or_else(|| data.grid.columns.saturating_sub(1))
+    }
+
+    /// 一行的路径（第 2 列；两边都一样，对面独有也取得到）。
+    fn struct_path_of(row: &fc_core::table::GridRow) -> Option<String> {
+        let cells = if row.left.is_empty() {
+            &row.right
+        } else {
+            &row.left
+        };
+        let path = cells.get(1)?.clone();
+        (!path.is_empty()).then_some(path)
+    }
+
+    /// 一侧的原文 + 它所在的文件。结构化写回只认 UTF-8：乱码写回去就是毁文件。
+    fn struct_side_text(&self, side: Side) -> Result<StructSide, String> {
+        let (base, rel, archive) = self
+            .grid_target(side)
+            .ok_or_else(|| "找不到这一侧的文件".to_string())?;
+        let bytes = read_side_bytes(&base, &rel, archive)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| "这一侧不是 UTF-8 文本，结构化写回不支持".to_string())?;
+        Ok((base, rel, archive, text))
+    }
+
+    /// 结构化视图的写回：按路径替换那几段字节 → 走统一事务（备份 + 一步撤销）。
+    fn struct_write(
+        &mut self,
+        target: Side,
+        edits: Vec<(String, String)>,
+        note: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (pos, col) = self.grid_cursor;
+        let spans = match self.file.as_ref() {
+            Some(FileView::Grid(data)) => match &data.spans {
+                Some(spans) => {
+                    if target == Side::Left {
+                        spans.left.clone()
+                    } else {
+                        spans.right.clone()
+                    }
+                }
+                None => Vec::new(),
+            },
+            _ => return cx.notify(),
+        };
+        let (base, rel, archive, text) = match self.struct_side_text(target) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.status = format!("{note}失败：{msg}").into();
+                return cx.notify();
+            }
+        };
+        let new_text = match fc_core::structview::patch_json(&text, &spans, &edits) {
+            Ok(text) => text,
+            Err(msg) => {
+                self.status = format!("{note}失败：{msg}").into();
+                return cx.notify();
+            }
+        };
+        if new_text == text {
+            self.status = format!("{note}：本来就是这个值，没有写").into();
+            return cx.notify();
+        }
+        if archive {
+            let label = format!("{note} · {rel}");
+            self.status = format!("正在{note}…").into();
+            self.grid_restore = Some((pos, col));
+            let preselect = Some(rel.clone());
+            self.start_jobs(
+                vec![Job::WriteMember {
+                    target: base,
+                    rel,
+                    bytes: new_text.into_bytes(),
+                }],
+                label,
+                preselect,
+                cx,
+            );
+        } else {
+            self.commit_grid_bytes(&base, &rel, new_text.into_bytes(), note, (pos, col), cx);
+        }
+    }
+
+    /// 结构化网格里 `Ctrl+R/L`：把对面这一处原文（含引号、数字写法）搬过来。
+    fn struct_adopt_cell(&mut self, target: Side, cx: &mut Context<Self>) {
+        let (pos, _col) = self.grid_cursor;
+        let (path, row_match) = match self.file.as_ref() {
+            Some(FileView::Grid(data)) => match data.grid.rows.get(pos) {
+                Some(row) => (
+                    Self::struct_path_of(row),
+                    if target == Side::Left {
+                        row.left_row
+                    } else {
+                        row.right_row
+                    },
+                ),
+                None => (None, None),
+            },
+            _ => (None, None),
+        };
+        let Some(path) = path else {
+            self.status = "光标不在结构行上：先用方向键或 F7 走到有差异的行".into();
+            return cx.notify();
+        };
+        if row_match.is_none() {
+            self.status = "这一侧没有这一处（对面独有），改不了".into();
+            return cx.notify();
+        }
+        let source = match target {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        };
+        let (_, _, _, source_text) = match self.struct_side_text(source) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.status = format!("读不了{}侧：{msg}", side_label(source)).into();
+                return cx.notify();
+            }
+        };
+        let source_spans = match self.file.as_ref() {
+            Some(FileView::Grid(data)) => data.spans.as_ref().map(|spans| {
+                if source == Side::Left {
+                    spans.left.clone()
+                } else {
+                    spans.right.clone()
+                }
+            }),
+            _ => None,
+        };
+        let Some(span) = source_spans
+            .as_ref()
+            .and_then(|spans| spans.iter().find(|(key, _)| key == &path))
+            .map(|(_, span)| *span)
+        else {
+            self.status = "对面这一处没有对应的原文区间，改不了".into();
+            return cx.notify();
+        };
+        let Some(raw) = source_text.get(span.0..span.1) else {
+            self.status = "对面这一处的区间越界了，改不了".into();
+            return cx.notify();
+        };
+        let note = format!(
+            "{}侧这一处采用{}侧原文",
+            side_label(target),
+            side_label(source)
+        );
+        self.struct_write(target, vec![(path, raw.to_string())], note, cx);
+    }
+
+    /// 结构化网格整份同步要改哪几处（只算不写）。
+    fn struct_sync_edits(&self, from: Side) -> Result<StructPlan, String> {
+        let Some(FileView::Grid(data)) = self.file.as_ref() else {
+            return Err("网格里才能这样同步".to_string());
+        };
+        let Some(spans) = data.spans.as_ref() else {
+            return Err("这份视图没有原文区间，写不了".to_string());
+        };
+        let target = match from {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        };
+        let source_spans = if from == Side::Left {
+            &spans.left
+        } else {
+            &spans.right
+        };
+        let target_spans = if target == Side::Left {
+            &spans.left
+        } else {
+            &spans.right
+        };
+        let (_, _, _, source_text) = self.struct_side_text(from)?;
+        let value_col = Self::struct_value_col(data);
+        let plan = fc_core::structview::sync_edits(
+            &data.grid.rows,
+            value_col,
+            &source_text,
+            from == Side::Left,
+            source_spans,
+            &|path: &str| target_spans.iter().any(|(key, _)| key == path),
+        );
+        debug_event(&format!(
+            "struct-sync-plan from={:?} edits={} orphan={} bytes={}",
+            from,
+            plan.edits.len(),
+            plan.orphan,
+            plan.bytes
+        ));
+        Ok((plan.edits, plan.orphan, plan.bytes))
+    }
+
+    /// 结构化视图里双击 / `F2`：只有「值」那一列能改，别的列是从原文推出来的。
+    fn open_struct_edit(&mut self, pos: usize, col: usize, side: Side, cx: &mut Context<Self>) {
+        let (value_col, text, exists) = match self.file.as_ref() {
+            Some(FileView::Grid(data)) => {
+                let value_col = Self::struct_value_col(data);
+                let Some(row) = data.grid.rows.get(pos) else {
+                    return cx.notify();
+                };
+                if col != value_col {
+                    self.status =
+                        "这一列是从原文推出来的：只有「值」能改（改完 JSON 照旧合法）".into();
+                    return cx.notify();
+                }
+                let exists = match side {
+                    Side::Left => row.left_row.is_some(),
+                    Side::Right => row.right_row.is_some(),
+                };
+                let cell = if side == Side::Left {
+                    row.left.get(col).cloned()
+                } else {
+                    row.right.get(col).cloned()
+                };
+                (value_col, cell, exists)
+            }
+            _ => return cx.notify(),
+        };
+        if !exists {
+            self.status = "这一侧没有这一处（对面独有），改不了".into();
+            return cx.notify();
+        }
+        // 预填**原文**（带引号 / 数字写法），这样「改一格」看到的就是文件里那一段。
+        let path = match self.file.as_ref() {
+            Some(FileView::Grid(data)) => data.grid.rows.get(pos).and_then(Self::struct_path_of),
+            _ => None,
+        };
+        let raw = (|| -> Option<String> {
+            let path = path?;
+            let (_, _, _, text) = self.struct_side_text(side).ok()?;
+            let spans = match self.file.as_ref() {
+                Some(FileView::Grid(data)) => data.spans.as_ref()?,
+                _ => return None,
+            };
+            let table = if side == Side::Left {
+                &spans.left
+            } else {
+                &spans.right
+            };
+            let span = table
+                .iter()
+                .find(|(key, _)| key == &path)
+                .map(|(_, s)| *s)?;
+            text.get(span.0..span.1).map(str::to_string)
+        })();
+        let text = raw.or(text).unwrap_or_default();
+        self.grid_cursor = (pos, value_col);
+        self.grid_sel = Some(((pos, value_col), (pos, value_col)));
+        self.prompt = Some(Prompt {
+            kind: PromptKind::CellEdit {
+                pos,
+                col: value_col,
+                side,
+            },
+            text,
+        });
+        self.status = "改这一处（按 JSON 写法，字符串要带引号）：回车写入并重比 · Esc 取消".into();
+        cx.notify();
+    }
+
     /// 网格里 `Ctrl+Shift+R/L`：第一下只出确认条，第二下才写。
     fn grid_sync_step(&mut self, from: Side, cx: &mut Context<Self>) {
+        // 结构化视图（JSON）走区间替换这一条，别用 CSV 的行级搬法。
+        if self.structural_kind().is_some() {
+            return self.struct_sync_step(from, cx);
+        }
         if self
             .sync_pending
             .is_some_and(|pending| pending.from == from)
@@ -5175,8 +5567,83 @@ impl Fcmp {
         cx.notify();
     }
 
+    /// 结构化视图的两步确认：第一下只说清要改几处，第二下真写。
+    fn struct_sync_step(&mut self, from: Side, cx: &mut Context<Self>) {
+        if self
+            .sync_pending
+            .is_some_and(|pending| pending.from == from)
+        {
+            return self.struct_sync_all(from, cx);
+        }
+        let target = match from {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        };
+        let (edits, orphan, bytes) = match self.struct_sync_edits(from) {
+            Ok(plan) => plan,
+            Err(msg) => {
+                self.status = msg.into();
+                return cx.notify();
+            }
+        };
+        if edits.is_empty() {
+            self.status = format!("按结构对齐，{}侧没有要改的地方", side_label(target)).into();
+            return cx.notify();
+        }
+        let skipped = if orphan > 0 {
+            format!("；另有 {orphan} 处对面没有对应位置，写不了")
+        } else {
+            String::new()
+        };
+        self.sync_pending = Some(SyncPending {
+            from,
+            hunks: edits.len(),
+            files: 1,
+            bytes,
+        });
+        self.status = format!(
+            "再点一次确认：把{}侧按{}侧原文改写 {} 处（1 个文件 · 约 {}{skipped}；只替换那几段字节，键顺序 / 缩进 / 换行都不动；Ctrl+Z 可整体撤销）",
+            side_label(target),
+            side_label(from),
+            edits.len(),
+            apply::human_bytes(bytes),
+        )
+        .into();
+        cx.notify();
+    }
+
+    /// 结构化的整份同步真动手。
+    fn struct_sync_all(&mut self, from: Side, cx: &mut Context<Self>) {
+        self.sync_pending = None;
+        let (edits, _, _) = match self.struct_sync_edits(from) {
+            Ok(plan) => plan,
+            Err(msg) => {
+                self.status = msg.into();
+                return cx.notify();
+            }
+        };
+        if edits.is_empty() {
+            self.status = "这些位置已经一样，没有要写的".into();
+            return cx.notify();
+        }
+        let target = match from {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        };
+        let note = format!(
+            "使两侧相同（结构）：{} → {}（{} 处）",
+            side_label(from),
+            side_label(target),
+            edits.len()
+        );
+        self.struct_write(target, edits, note, cx);
+    }
+
     /// 网格整份同步真动手：折算一次落盘、记一步撤销（UX-08 的统一事务）。
     fn grid_sync_all(&mut self, from: Side, cx: &mut Context<Self>) {
+        if self.structural_kind().is_some() {
+            return self.struct_sync_all(from, cx);
+        }
         self.sync_pending = None;
         let target = match from {
             Side::Left => Side::Right,
@@ -5338,6 +5805,10 @@ impl Fcmp {
 
     /// 网格里 `Ctrl+R/L`：把对面这一格写进目标侧这一格（CSV / TSV，一步撤销）。
     fn grid_adopt_cell(&mut self, target: Side, cx: &mut Context<Self>) {
+        // 结构化视图（JSON）：按路径搬对面那一处的原文，不走 CSV 的「按格子切」。
+        if self.structural_kind().is_some() {
+            return self.struct_adopt_cell(target, cx);
+        }
         let Some(FileView::Grid(data)) = self.file.as_ref() else {
             return;
         };

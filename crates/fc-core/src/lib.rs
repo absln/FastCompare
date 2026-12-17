@@ -29,6 +29,7 @@ pub mod office;
 pub mod ops;
 pub mod preview;
 pub mod streamdiff;
+pub mod structview;
 pub mod table;
 pub mod tarsource;
 pub mod textfile;

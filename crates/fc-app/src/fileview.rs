@@ -123,6 +123,33 @@ fn lines_view(kind: &'static str, diff: FileDiff) -> FileView {
 pub struct GridData {
     pub grid: fc_core::table::Grid,
     pub summary: String,
+    /// 这份网格是哪种「结构化视图」（`FMT-02` 起）：JSON / HTML / Word。
+    /// `None` 表示真表格（CSV / TSV / xlsx），改一格的写回路径不一样。
+    pub structural: Option<fc_core::structview::Kind>,
+    /// 结构化视图两侧每个「路径」的值在原文里的字节区间（写回 `UX-09` 用）。
+    pub spans: Option<StructSpans>,
+}
+
+/// 两侧的路径 → 原文区间表。写回时按路径找区间，只替换那一段字节。
+#[derive(Debug, Clone, Default)]
+pub struct StructSpans {
+    pub left: Vec<(String, (usize, usize))>,
+    pub right: Vec<(String, (usize, usize))>,
+}
+
+impl StructSpans {
+    /// 追一侧：`left` 为真时写左表。
+    pub fn set(&mut self, left: bool, rows: &[fc_core::structview::FlatRow]) {
+        let pairs: Vec<(String, (usize, usize))> = rows
+            .iter()
+            .map(|row| (row.path.clone(), row.span))
+            .collect();
+        if left {
+            self.left = pairs;
+        } else {
+            self.right = pairs;
+        }
+    }
 }
 
 /// 表格对齐设置（O5）：主键列（0 起）、数值容差、看第几张工作表（0 起），
@@ -297,7 +324,83 @@ pub fn table_grid(
     FileView::Grid(GridData {
         grid: fc_core::table::grid(&left_table, &right_table, &table_diff),
         summary,
+        structural: None,
+        spans: None,
     })
+}
+
+/// 这条路是不是 JSON（按扩展名）。结构化视图只认这几种后缀，别的文件不猜。
+pub fn side_is_json(input: &SideInput) -> bool {
+    match input {
+        SideInput::Local(path) => path_is_json(path),
+        SideInput::Member { rel, .. } => path_is_json(Path::new(rel)),
+    }
+}
+
+pub fn path_is_json(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "json" | "jsonc" | "json5"
+            )
+        })
+}
+
+/// 结构化摘要：键顺序不同的行、解析告警都写进来，让人知道「怎么对的」。
+fn struct_summary(
+    kind: fc_core::structview::Kind,
+    diff: &fc_core::table::TableDiff,
+    notes: &[String],
+) -> String {
+    let mut out = format!(
+        "{} · 相同 {} / 不同 {} / 仅左 {} / 仅右 {}",
+        kind.label(),
+        diff.same,
+        diff.different,
+        diff.left_only,
+        diff.right_only
+    );
+    if diff.moved > 0 {
+        out.push_str(&format!("（{} 个键顺序不同）", diff.moved));
+    }
+    for note in notes {
+        out.push_str(" · ");
+        out.push_str(note);
+    }
+    out.push_str("（Ctrl+G 看原文）");
+    out
+}
+
+/// JSON 语义视图（`FMT-02`）：把两边的文档摊成「名称 / 路径 / 类型 / 值」四列，按路径配对。
+///
+/// 键顺序不同不算差异（只记在摘要里），值的类型变了单独标出来；同一处的值不同就是
+/// 网格里那两格不同——着色、跳转、复制全复用真网格，不再另造渲染。
+/// 解析失败时返回原因，调用方退回文本视图并把这句提示挂在摘要上。
+pub fn json_grid(left: &SideInput, right: &SideInput) -> Result<FileView, String> {
+    let left_bytes = left.bytes();
+    let right_bytes = right.bytes();
+    if left_bytes.is_none() && right_bytes.is_none() {
+        return Err("两侧都读不到这个文件".to_string());
+    }
+    let sides = fc_core::structview::json_sides(left_bytes.as_deref(), right_bytes.as_deref())?;
+    let diff = fc_core::table::compare(&sides.left, &sides.right, &sides.opts);
+    let summary = struct_summary(sides.kind, &diff, &sides.notes);
+    // 写回要按路径找原文区间：再摊一次拿 span（摊平很便宜，读字节才是大头）。
+    let mut spans = StructSpans::default();
+    if let Ok(side) = fc_core::structview::json_rows(left_bytes.as_deref().unwrap_or_default()) {
+        spans.set(true, &side.rows);
+    }
+    if let Ok(side) = fc_core::structview::json_rows(right_bytes.as_deref().unwrap_or_default()) {
+        spans.set(false, &side.rows);
+    }
+    Ok(FileView::Grid(GridData {
+        grid: fc_core::table::grid(&sides.left, &sides.right, &diff),
+        summary,
+        structural: Some(sides.kind),
+        spans: Some(spans),
+    }))
 }
 
 /// 多工作表时每张表各有几行差异（`(表名, 行数)`），给网格上的工作表标签标数字。
