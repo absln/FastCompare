@@ -1,0 +1,11 @@
+{
+  "machine": "Windows 11 / SSD / 本机开发机（用户桌面 Windows，release 构建）",
+  "measured_at": "2026-12-17",
+  "how": "cargo run --release --offline -p fc-core --example perf_baseline -- --json（每条三遍取中位数）",
+  "cases": [
+    { "name": "text_diff_10k", "ms": 1.2, "detail": "10000 行，每 997 行改一处" },
+    { "name": "text_diff_20k", "ms": 3.1, "detail": "20000 行，每 997 行改一处" },
+    { "name": "dir_scan_quick_3k", "ms": 13.3, "detail": "3000 文件 / 60 目录，30 处不同（快速档）" },
+    { "name": "dir_scan_crc_cached_3k", "ms": 149.0, "detail": "同一对目录第二遍，缓存命中 3000 项" }
+  ]
+}

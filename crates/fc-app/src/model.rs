@@ -259,17 +259,17 @@ impl FileDiff {
         let (left, right) = (self.left_total, self.right_total);
         if minor > 0 {
             format!(
-                "{}左 {left} 行 / 右 {right} 行 · 相同 {same}，删除 {removed}，新增 {added}，次要 {minor}",
+                "{}左 {left} 行 / 右 {right} 行 · 相同 {same}，左删 {removed}，右增 {added}，次要 {minor}",
                 self.prefix
             )
         } else if ignore_minor && real_minor > 0 {
             format!(
-                "{}左 {left} 行 / 右 {right} 行 · 相同 {same}，删除 {removed}，新增 {added}（已忽略 {real_minor} 行次要差异）",
+                "{}左 {left} 行 / 右 {right} 行 · 相同 {same}，左删 {removed}，右增 {added}（已忽略 {real_minor} 行次要差异）",
                 self.prefix
             )
         } else {
             format!(
-                "{}左 {left} 行 / 右 {right} 行 · 相同 {same}，删除 {removed}，新增 {added}",
+                "{}左 {left} 行 / 右 {right} 行 · 相同 {same}，左删 {removed}，右增 {added}",
                 self.prefix
             )
         }
@@ -523,7 +523,7 @@ pub fn diff_from_lines(
 
     let summary = if minor > 0 {
         format!(
-            "左 {} 行 / 右 {} 行 · 相同 {}，删除 {}，新增 {}，次要 {}",
+            "左 {} 行 / 右 {} 行 · 相同 {}，左删 {}，右增 {}，次要 {}",
             left_lines.len(),
             right_lines.len(),
             lines.len() - added - removed - minor,
@@ -533,7 +533,7 @@ pub fn diff_from_lines(
         )
     } else {
         format!(
-            "左 {} 行 / 右 {} 行 · 相同 {}，删除 {}，新增 {}",
+            "左 {} 行 / 右 {} 行 · 相同 {}，左删 {}，右增 {}",
             left_lines.len(),
             right_lines.len(),
             lines.len() - added - removed,
@@ -796,7 +796,7 @@ mod tests {
         assert_eq!(added.len(), 1);
         assert_eq!(removed[0].text, "two");
         assert_eq!(added[0].text, "TWO");
-        assert!(diff.summary.contains("新增 1"), "{}", diff.summary);
+        assert!(diff.summary.contains("右增 1"), "{}", diff.summary);
 
         let _ = std::fs::remove_file(left);
         let _ = std::fs::remove_file(right);

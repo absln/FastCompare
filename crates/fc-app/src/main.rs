@@ -1103,7 +1103,7 @@ impl Fcmp {
             align: Align::Standard,
             ignore_ws: false,
             ignore_case: false,
-            ignore_minor: false,
+            ignore_minor: std::env::var("FCMP_DEBUG_IGNORE_MINOR").is_ok(),
             html_text: false,
             table_mode: false,
             table_key: 0,
@@ -3462,6 +3462,11 @@ impl Fcmp {
                     if let Some(want) = want {
                         set_image_mode(this, want, cx);
                     }
+                }
+                // `FCMP_DEBUG_DIFF_LIST=1`：读完直接把差异列表浮层摆开（截图 / 验收用）。
+                // 合成的按键进不了 GPUI 窗口，`Ctrl+Shift+L` 只能用这条代替。
+                if std::env::var("FCMP_DEBUG_DIFF_LIST").is_ok() {
+                    this.diff_list_open = true;
                 }
                 // `FCMP_DEBUG_LINE_MENU=1`：直接摆出文件行的右键菜单（截图用）。
                 if std::env::var("FCMP_DEBUG_LINE_MENU").is_ok()
@@ -7490,7 +7495,7 @@ impl Fcmp {
             (
                 "鼠标",
                 &[
-                    ("这一段写到右 / 左", "差异行行尾的 → / ←"),
+                    ("这一段写到右 / 左", "差异段首行行首的 → / ←"),
                     ("打开文件比较 / 展开目录", "双击目录里的行"),
                     (
                         "排除 / 复制路径 / 在本侧改名…",
@@ -10724,12 +10729,15 @@ impl Fcmp {
     /// 第二行：唯一的工具栏。按当前比较对象换按钮组（目录 / 文件），
     /// 按钮是图标 + 悬停提示，动作文字不再占宽度。
     fn main_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // 窗口一窄，按钮组比一行还宽。早先这里是固定 42 px + 不换行，超出的按钮被
+        // 直接裁掉（「使两侧相同」整颗看不见）；现在让按钮组自己换行，行高随之长高。
         let mut bar = div()
             .flex()
             .items_center()
             .gap_1()
             .px_2()
-            .h(px(42.0))
+            .py_1()
+            .min_h(px(42.0))
             .flex_shrink_0()
             .border_b_1()
             .border_color(rgb(BORDER))
@@ -10738,7 +10746,7 @@ impl Fcmp {
             View::Dir => bar.child(self.dir_toolbar(cx)),
             View::File => bar.child(self.file_toolbar(window, cx)),
         };
-        bar.child(div().flex_1().min_w_0()).into_any_element()
+        bar.into_any_element()
     }
 
     /// 窗口底部状态栏：结果摘要和操作提示都放这，不跟工具栏抢宽度。
@@ -10809,7 +10817,13 @@ impl Fcmp {
             None => in_left,
         };
 
-        let mut bar = div().flex().items_center().gap_1().flex_shrink_0();
+        let mut bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .flex_1()
+            .min_w_0();
         // 显示范围（全部 / 仅差异 / 仅相同 …）：值型下拉，保留文字。
         bar = bar.child(
             div()
@@ -11058,10 +11072,11 @@ impl Fcmp {
             .unwrap_or("文件");
         let mut bar = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
-            .min_w_0()
-            .flex_shrink_0();
+            .flex_1()
+            .min_w_0();
         bar = bar
             .child(
                 div()
@@ -14688,9 +14703,10 @@ impl Fcmp {
 
         let left_ix = left.map(|(ix, _)| ix);
         let right_ix = right.map(|(ix, _)| ix);
-        // 段内应用槽（R1-1）：每段差异的第一行右侧挂两个小按钮，就在「这一段」旁边，
-        // 不用先右键找菜单。段首可能落在左栏（删掉的行）也可能落在右栏（新增的行），
-        // 两边都要认，否则「左右并排同一行」的对齐里会一段都挂不上。
+        // 段内应用槽（R1-1）：每段差异的第一行、各自栏位的**行首**挂一枚箭头，指哪边就
+        // 把这一段写到哪边（左栏 `→` 送右、右栏 `←` 送左）。早先两枚都挤在行尾，
+        // 眼睛得先跑到最右边才找得到；放在行首，读这行文字时顺手就点。
+        // 段首可能落在左栏（删掉的行）也可能落在右栏（新增的行），两边都要认。
         let chip_ix = if matches!(self.file, Some(FileView::Note(_))) {
             None
         } else if let Some(FileView::Lines { diff, .. }) = self.file.as_ref() {
@@ -14701,13 +14717,16 @@ impl Fcmp {
         } else {
             None
         };
-        let hunk_chip = chip_ix.map(|_| {
-            // 两个小按钮只是「看得见的提示」：真正的点击判定在行自己的鼠标处理里
-            // 按行尾 60 像素的区间分流（子元素的 hitbox 在列表里压不稳，别赌它）。
-            let chip = |label: &'static str| {
-                div()
-                    .w(px(26.0))
+        // 行首这一格宽 26：没有段内箭头的行留空白占位，两栏的行号与正文才不会错开。
+        // 它只是「看得见的按钮」，真正的点击判定在行的鼠标处理里按固定区间分流
+        // （子元素的 hitbox 在列表里压不稳，别赌它）。
+        const CHIP_W: f32 = 26.0;
+        let hunk_chip = |side: Side| -> AnyElement {
+            match chip_ix {
+                Some(_) => div()
+                    .w(px(CHIP_W))
                     .h(px(18.0))
+                    .flex_shrink_0()
                     .flex()
                     .justify_center()
                     .items_center()
@@ -14718,23 +14737,19 @@ impl Fcmp {
                     .text_xs()
                     .text_color(rgb(FG))
                     .cursor_pointer()
-                    .child(SharedString::from(label))
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .flex_shrink_0()
-                .child(chip("→"))
-                .child(chip("←"))
-                .into_any_element()
-        });
+                    .child(SharedString::from(match side {
+                        Side::Left => "→",
+                        Side::Right => "←",
+                    }))
+                    .into_any_element(),
+                None => div().w(px(CHIP_W)).flex_shrink_0().into_any_element(),
+            }
+        };
         let cell = |side: Side,
                     entry: Option<(usize, &model::DiffLine)>,
                     bg: Option<u32>,
                     fg: u32,
-                    changed_bg: u32,
-                    extra: Option<AnyElement>|
+                    changed_bg: u32|
          -> AnyElement {
             let diff_ix = entry.map(|(ix, _)| ix);
             let no = match entry {
@@ -14750,15 +14765,16 @@ impl Fcmp {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
+                    .gap_2()
+                    .pl_1()
+                    .pr_2()
                     .py_0p5();
                 if let Some(bg) = bg {
                     blank = blank.bg(rgb(bg));
                 }
-                // 这一侧没有行（对面多出来的行）也要挂上段内按钮，不然那一段没处点。
-                if let Some(extra) = extra {
-                    blank = blank.child(div().flex_1()).child(extra).pr(px(4.0));
-                }
-                return blank.into_any_element();
+                // 这一侧没有行（对面多出来的行）：行首那格照样留白，两栏才不错位。
+                blank = blank.child(div().w(px(CHIP_W)).flex_shrink_0());
+                return blank.child(div().flex_1()).into_any_element();
             };
             let line = entry.expect("上面已经确认这一侧有行").1;
             // 表头行：底色压深一档、字色提亮，数据行保持原样。
@@ -14854,6 +14870,8 @@ impl Fcmp {
                         .border_b_1()
                         .border_color(rgb(BORDER))
                 });
+            // 行首箭头（段内应用）→ 书签点 → 行号 → 正文，顺序固定，两栏都一样。
+            cell = cell.child(hunk_chip(side));
             // 书签标记（O7）：挂在行号左边，宽度固定，有没有都占位，
             // 免得左右两栏因为一行有无书签就错开。
             let booked = self.selected.as_ref().is_some_and(|rel| {
@@ -14901,9 +14919,6 @@ impl Fcmp {
             if let Some(bg) = bg {
                 cell = cell.bg(rgb(bg));
             }
-            if let Some(extra) = extra {
-                cell = cell.child(extra);
-            }
             cell.into_any_element()
         };
 
@@ -14915,16 +14930,9 @@ impl Fcmp {
             .flex()
             .w(px(half_w * 2.0 + 1.0))
             .items_center()
-            .child(cell(Side::Left, left, left_bg, left_fg, left_changed, None))
+            .child(cell(Side::Left, left, left_bg, left_fg, left_changed))
             .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(BORDER)))
-            .child(cell(
-                Side::Right,
-                right,
-                right_bg,
-                right_fg,
-                right_changed,
-                hunk_chip,
-            ));
+            .child(cell(Side::Right, right, right_bg, right_fg, right_changed));
         // 当前定位到的那一行：最左挂一条强调色竖线，跳转到哪儿一眼就看见。
         if pos == self.line_focus {
             row = row.child(
@@ -14960,17 +14968,22 @@ impl Fcmp {
             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 let x = f32::from(event.position.x);
                 let half = f32::from(window.viewport_size().width) / 2.0;
-                // 行尾那两个 → / ← 小按钮：落在行尾这段区间里就直接写回这一段，
-                // 不再当成「选中这一行」处理。左半是「→ 写到右」，右半是「← 写到左」。
+                // 行首那枚 → / ←（段内应用）：左栏行首是「→ 写到右」，右栏行首是
+                // 「← 写到左」。位置跟上面 `hunk_chip` 的排版对齐：左内边距 4 px +
+                // 箭头格 26 px。只有段首那一行落在这里才算，点别处照旧选中这一行。
                 if let Some(ix) = chip_ix {
-                    let vw = f32::from(window.viewport_size().width);
-                    if x > vw - 58.0 {
-                        let target = if x > vw - 27.0 {
-                            Side::Left
-                        } else {
-                            Side::Right
-                        };
-                        this.write_hunk(ix, target, cx);
+                    // 右栏从分界线后开始；half_w 跟排版里那个式子一致（含 320 下限），
+                    // 窄窗口下不会算歪。
+                    let half_w = ((f32::from(window.viewport_size().width) - 1.0) / 2.0).max(320.0);
+                    let in_left_chip = left_ix.is_some() && (2.0..=4.0 + 26.0).contains(&x);
+                    let in_right_chip =
+                        right_ix.is_some() && (half_w + 1.0..=half_w + 31.0).contains(&x);
+                    if in_left_chip {
+                        this.write_hunk(ix, Side::Right, cx);
+                        return;
+                    }
+                    if in_right_chip {
+                        this.write_hunk(ix, Side::Left, cx);
                         return;
                     }
                 }
