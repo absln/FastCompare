@@ -209,6 +209,127 @@ fn table_lines(table: &str) -> Vec<String> {
     out
 }
 
+/// 结构化块（`FMT-04`）：段落一块、表格单元格各一块，供语义视图按路径配对。
+pub fn docx_blocks(path: &Path) -> std::io::Result<Vec<crate::structview::Block>> {
+    let mut archive = open_zip(path)?;
+    let xml = read_entry(&mut archive, "word/document.xml")?;
+    Ok(document_blocks(&xml))
+}
+
+/// 正文按文档序遍历：遇到表格整块吐单元格，否则一段一块。
+fn document_blocks(xml: &str) -> Vec<crate::structview::Block> {
+    use crate::structview::Block;
+    let mut out: Vec<Block> = Vec::new();
+    let mut cursor = 0usize;
+    let mut p_no = 0usize;
+    let mut tbl_no = 0usize;
+    loop {
+        let table = find_open(xml, cursor, "<w:tbl");
+        let paragraph = find_open(xml, cursor, "<w:p");
+        let Some(at) = table.into_iter().chain(paragraph).min() else {
+            break;
+        };
+        let is_table = table == Some(at);
+        let Some(close) = xml[at..].find('>') else {
+            break;
+        };
+        let body_start = at + close + 1;
+        let self_closing = xml[at..body_start].ends_with("/>");
+        if is_table {
+            let end = if self_closing {
+                body_start
+            } else {
+                block_end(xml, body_start, "<w:tbl", "</w:tbl>")
+            };
+            tbl_no += 1;
+            out.extend(table_blocks(&xml[body_start..end], tbl_no));
+            cursor = if self_closing {
+                body_start
+            } else {
+                (end + 8).min(xml.len())
+            };
+        } else {
+            let end = if self_closing {
+                body_start
+            } else {
+                xml[body_start..]
+                    .find("</w:p>")
+                    .map(|offset| body_start + offset)
+                    .unwrap_or(xml.len())
+            };
+            p_no += 1;
+            let text = if self_closing {
+                String::new()
+            } else {
+                let mut text = String::new();
+                for run in runs(&xml[body_start..end]) {
+                    text.push_str(&run);
+                }
+                text.replace('\n', " ⏎ ")
+            };
+            out.push(Block {
+                label: format!("段落 {p_no}"),
+                path: format!("p[{p_no}]"),
+                kind: "段落",
+                depth: 0,
+                text,
+            });
+            cursor = if self_closing {
+                body_start
+            } else {
+                (end + 6).min(xml.len())
+            };
+        }
+    }
+    out
+}
+
+/// 表格：每行每列各一块，路径 `tbl[1].r[2].c[3]`，这样加行删列只影响那几格。
+fn table_blocks(table: &str, tbl_no: usize) -> Vec<crate::structview::Block> {
+    use crate::structview::Block;
+    let mut out = Vec::new();
+    let mut row_no = 0usize;
+    let mut cursor = 0usize;
+    while let Some(row) = find_open(table, cursor, "<w:tr") {
+        let Some(tag_end) = table[row..].find('>') else {
+            break;
+        };
+        let body_start = row + tag_end + 1;
+        let row_end = block_end(table, body_start, "<w:tr", "</w:tr>");
+        let row_xml = &table[body_start..row_end];
+        row_no += 1;
+        let mut cell_no = 0usize;
+        let mut cell_cursor = 0usize;
+        while let Some(cell) = find_open(row_xml, cell_cursor, "<w:tc") {
+            let Some(cell_tag_end) = row_xml[cell..].find('>') else {
+                break;
+            };
+            let cell_body = cell + cell_tag_end + 1;
+            let cell_end = block_end(row_xml, cell_body, "<w:tc", "</w:tc>");
+            cell_no += 1;
+            let text = paragraphs(&row_xml[cell_body..cell_end])
+                .into_iter()
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push(Block {
+                label: format!("表 {tbl_no} 行 {row_no} 列 {cell_no}"),
+                path: format!("tbl[{tbl_no}].r[{row_no}].c[{cell_no}]"),
+                kind: "单元格",
+                depth: 2,
+                text,
+            });
+            cell_cursor = (cell_end + 7).min(row_xml.len());
+        }
+        cursor = if row_end >= table.len() {
+            table.len()
+        } else {
+            (row_end + 7).min(table.len())
+        };
+    }
+    out
+}
+
 fn paragraphs(xml: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cursor = 0usize;

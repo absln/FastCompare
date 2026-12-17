@@ -289,6 +289,380 @@ pub fn json_sides(left: Option<&[u8]>, right: Option<&[u8]>) -> Result<StructSid
     })
 }
 
+// ---------------------------------------------------------------- Word
+
+/// 一块内容：Word 的段落或表格单元格（由 `office::docx_blocks` 产出）。
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub label: String,
+    pub path: String,
+    pub kind: &'static str,
+    pub depth: usize,
+    pub text: String,
+}
+
+pub fn block_rows(blocks: Vec<Block>) -> Rows {
+    Rows {
+        rows: blocks
+            .into_iter()
+            .map(|block| FlatRow {
+                depth: block.depth,
+                label: block.label,
+                path: block.path,
+                kind: block.kind.to_string(),
+                value: block.text,
+                // 块在 zip 里的 XML 上，没有「原文区间」可写：区间给空，写回一律拒。
+                span: (0, 0),
+            })
+            .collect(),
+        notes: Vec::new(),
+    }
+}
+
+/// Word 语义视图（`FMT-04`）：段落一块、表格一格，按 `p[N]` / `tbl[T].r[R].c[C]` 配对。
+///
+/// 段落序号是把正文里所有段落（含表格单元格里的）一起数的，所以在前面插一段后面的序号
+/// 会整体后移——这时按位置看就行，或者 `Ctrl+G` 回到原文。表格按坐标配，加行删列只动那几格。
+pub fn word_sides(
+    left: Option<&std::path::Path>,
+    right: Option<&std::path::Path>,
+) -> Result<StructSides, String> {
+    let one = |path: Option<&std::path::Path>, side: &str| -> Result<Rows, String> {
+        let Some(path) = path else {
+            return Ok(Rows::default());
+        };
+        crate::office::docx_blocks(path)
+            .map(block_rows)
+            .map_err(|err| format!("{side}读取失败（{err}）"))
+    };
+    let left_side = one(left, "左侧 ")?;
+    let right_side = one(right, "右侧 ")?;
+    let mut notes = left_side.notes.clone();
+    notes.extend(right_side.notes.iter().cloned());
+    notes.push("Word 只读，改内容用 Ctrl+G 看原文".to_string());
+    Ok(StructSides {
+        kind: Kind::Word,
+        left: left_side.table(Kind::Word),
+        right: right_side.table(Kind::Word),
+        opts: options(),
+        notes,
+    })
+}
+
+// ---------------------------------------------------------------- HTML
+
+/// 单侧的摊平结果（HTML / Word 共用这个形状）。
+#[derive(Debug, Default)]
+pub struct Rows {
+    pub rows: Vec<FlatRow>,
+    pub notes: Vec<String>,
+}
+
+impl Rows {
+    pub fn table(&self, kind: Kind) -> Table {
+        table_of(kind, &self.rows)
+    }
+
+    pub fn spans(&self) -> Vec<(String, (usize, usize))> {
+        self.rows
+            .iter()
+            .map(|row| (row.path.clone(), row.span))
+            .collect()
+    }
+}
+
+/// 两侧 HTML 的语义视图（`FMT-05`）：按元素路径配对，属性单独成行，直接文本单独成行。
+pub fn html_sides(left: Option<&[u8]>, right: Option<&[u8]>) -> Result<StructSides, String> {
+    let one = |bytes: Option<&[u8]>, side: &str| -> Result<Rows, String> {
+        let Some(bytes) = bytes else {
+            return Ok(Rows::default());
+        };
+        html_rows(bytes).map_err(|err| format!("{side}：{err}"))
+    };
+    let left_side = one(left, "左侧")?;
+    let right_side = one(right, "右侧")?;
+    let mut notes = left_side.notes.clone();
+    notes.extend(right_side.notes.iter().cloned());
+    Ok(StructSides {
+        kind: Kind::Html,
+        left: left_side.table(Kind::Html),
+        right: right_side.table(Kind::Html),
+        opts: options(),
+        notes,
+    })
+}
+
+/// 只认结构的 HTML 扫描：标签、属性、文本、注释。不是浏览器级解析器，
+/// 但足够把「哪个元素的哪个属性 / 哪段文字变了」指出来。
+///
+/// 每处产出：元素行（`<div #main>`）、属性行（`@class`）、文本行（`#text`）。
+/// 路径形如 `html>body>div[1]>p[2]`，属性再加 `@class`，文本再加 `/text()`。
+pub fn html_rows(bytes: &[u8]) -> Result<Rows, String> {
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ];
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = Rows::default();
+    if text.contains('\u{fffd}') {
+        out.notes
+            .push("文件不是 UTF-8，解码时有替换字符".to_string());
+    }
+    // 归一化成小写再扫描会破坏原文的字节区间，所以这里直接在原文上扫、比较时再折小写。
+    let mut pos = 0usize;
+    let src: &str = &text;
+    // 每层正在打开的元素：`(名字, 路径, 同名序号)`。
+    let mut stack: Vec<(String, String, usize)> = Vec::new();
+    // 同一个父路径下同名元素出现过几次：兄弟同名元素靠它区分出 `div[1]` / `div[2]`。
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    while pos < src.len() {
+        if let Some(offset) = src[pos..].find('<') {
+            // 标签前面的文字就是上一层元素的直接文本。
+            if offset > 0 {
+                let raw = &src[pos..pos + offset];
+                push_html_text(&mut out, &stack, raw, pos, pos + offset);
+                pos += offset;
+            }
+        } else {
+            let raw = &src[pos..];
+            push_html_text(&mut out, &stack, raw, pos, src.len());
+            break;
+        }
+        let rest = &src[pos..];
+        if rest.starts_with("<!--") {
+            pos = rest.find("-->").map(|at| pos + at + 3).unwrap_or(src.len());
+            continue;
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            pos = rest.find('>').map(|at| pos + at + 1).unwrap_or(src.len());
+            continue;
+        }
+        if rest.starts_with("</") {
+            let name = rest[2..rest.find('>').unwrap_or(rest.len())]
+                .trim()
+                .to_ascii_lowercase();
+            // 关到最近一个同名元素（容错：野生的闭合标签直接忽略）。
+            if let Some(at) = stack.iter().rposition(|(open, _, _)| *open == name) {
+                stack.truncate(at);
+            }
+            pos = rest.find('>').map(|at| pos + at + 1).unwrap_or(src.len());
+            continue;
+        }
+        // 开标签：读到 `>`，属性里的引号里也可能有 `>`，要跳过引号。
+        let Some(tag_end) = scan_tag_end(rest) else {
+            break;
+        };
+        let inner = &rest[1..tag_end];
+        let self_closing = inner.trim_end().ends_with('/');
+        let inner_clean = inner.trim_end().trim_end_matches('/').trim_end();
+        let name_end = inner_clean
+            .find(|ch: char| ch.is_whitespace())
+            .unwrap_or(inner_clean.len());
+        let name = inner_clean[..name_end].to_ascii_lowercase();
+        if name.is_empty() {
+            pos += tag_end + 1;
+            continue;
+        }
+        let attrs = scan_attrs(&inner_clean[name_end..], pos + 1 + name_end);
+        let parent = stack
+            .iter()
+            .map(|(_, path, _)| path.as_str())
+            .collect::<Vec<_>>()
+            .join(">");
+        let counter = seen.entry(format!("{parent}/{name}")).or_insert(0);
+        *counter += 1;
+        let nth = *counter;
+        let path = if parent.is_empty() {
+            format!("{name}[{nth}]")
+        } else {
+            format!("{parent}>{name}[{nth}]")
+        };
+        let marks = attrs
+            .iter()
+            .filter_map(|attr| match attr.name.as_str() {
+                // 只标 id：class 变了由 `@class` 那一行报，别在元素行上重复一次。
+                "id" => Some(format!(" #{}", attr.value)),
+                _ => None,
+            })
+            .collect::<String>();
+        out.rows.push(FlatRow {
+            depth: stack.len(),
+            label: format!("<{name}{marks}>"),
+            path: path.clone(),
+            kind: "元素".to_string(),
+            // 属性各有各的行，这里不重复列。
+            value: String::new(),
+            span: (pos, pos + tag_end + 1),
+        });
+        for attr in &attrs {
+            out.rows.push(FlatRow {
+                depth: stack.len() + 1,
+                label: format!("@{}", attr.name),
+                path: format!("{path}@{}", attr.name),
+                kind: "属性".to_string(),
+                value: attr.value.clone(),
+                span: attr.span,
+            });
+        }
+        let is_void = VOID.contains(&name.as_str()) || self_closing;
+        pos += tag_end + 1;
+        if name == "script" || name == "style" {
+            // 脚本 / 样式的内容不当文本比：字节太多、差异太碎，连标签一起跳过。
+            let close = format!("</{name}");
+            let end = src[pos..]
+                .to_ascii_lowercase()
+                .find(&close)
+                .map(|at| pos + at)
+                .unwrap_or(src.len());
+            pos = end;
+            continue;
+        }
+        if !is_void {
+            stack.push((name, path, nth));
+        }
+    }
+    if out.rows.len() >= MAX_JSON_ROWS {
+        out.notes
+            .push(format!("结构太大，只摊开了前 {MAX_JSON_ROWS} 行"));
+    }
+    Ok(out)
+}
+
+struct HtmlAttr {
+    name: String,
+    value: String,
+    span: (usize, usize),
+}
+
+/// 读到标签的 `>`（跳过属性值里的引号）。
+fn scan_tag_end(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (ix, byte) in bytes.iter().enumerate().skip(1) {
+        match (quote, byte) {
+            (None, b'"') | (None, b'\'') => quote = Some(*byte),
+            (Some(open), byte) if byte == &open => quote = None,
+            (None, b'>') => return Some(ix),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 扫属性：`name="value"` / `name='value'` / `name=value` / 裸 `name`。
+fn scan_attrs(chunk: &str, base: usize) -> Vec<HtmlAttr> {
+    let mut out = Vec::new();
+    let mut ix = 0usize;
+    let bytes = chunk.as_bytes();
+    while ix < chunk.len() {
+        while ix < chunk.len() && (bytes[ix] as char).is_whitespace() {
+            ix += 1;
+        }
+        let start = ix;
+        while ix < chunk.len() && !(bytes[ix] as char).is_whitespace() && bytes[ix] != b'=' {
+            ix += 1;
+        }
+        if start == ix {
+            break;
+        }
+        let name = chunk[start..ix].to_ascii_lowercase();
+        while ix < chunk.len() && (bytes[ix] as char).is_whitespace() {
+            ix += 1;
+        }
+        let mut value = String::new();
+        let mut span = (base + start, base + ix);
+        if ix < chunk.len() && bytes[ix] == b'=' {
+            ix += 1;
+            while ix < chunk.len() && (bytes[ix] as char).is_whitespace() {
+                ix += 1;
+            }
+            if ix < chunk.len() && (bytes[ix] == b'"' || bytes[ix] == b'\'') {
+                let quote = bytes[ix];
+                let open = ix;
+                ix += 1;
+                let value_start = ix;
+                while ix < chunk.len() && bytes[ix] != quote {
+                    ix += 1;
+                }
+                value = chunk[value_start..ix].to_string();
+                span = (base + value_start, base + ix);
+                if ix < chunk.len() {
+                    ix += 1;
+                }
+                let _ = open;
+            } else {
+                let value_start = ix;
+                while ix < chunk.len() && !(bytes[ix] as char).is_whitespace() {
+                    ix += 1;
+                }
+                value = chunk[value_start..ix].to_string();
+                span = (base + value_start, base + ix);
+            }
+        }
+        if !name.is_empty() {
+            out.push(HtmlAttr { name, value, span });
+        }
+    }
+    out
+}
+
+/// 一层元素的直接文本：合并空白（HTML 里连续空格不表意），空的不出.
+fn push_html_text(
+    out: &mut Rows,
+    stack: &[(String, String, usize)],
+    raw: &str,
+    start: usize,
+    end: usize,
+) {
+    let tidy = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if tidy.is_empty() {
+        return;
+    }
+    // 栈里存的是每层自己的完整路径，最里面那个才是这段文字的父元素。
+    let path = match stack.last() {
+        Some((_, parent, _)) => format!("{parent}/text()"),
+        None => "/text()".to_string(),
+    };
+    out.rows.push(FlatRow {
+        depth: stack.len(),
+        label: "#text".to_string(),
+        path,
+        kind: "文本".to_string(),
+        value: tidy,
+        span: (start, end),
+    });
+}
+
+/// 按格式挑写回口径：JSON 写完要仍是合法 JSON；HTML 只拦会把标签写坏的值；
+/// Word 的块在 zip 的 XML 里，结构视图只读。
+pub fn patch_values(
+    kind: Kind,
+    text: &str,
+    spans: &[(String, (usize, usize))],
+    edits: &[(String, String)],
+) -> Result<String, String> {
+    match kind {
+        Kind::Json => patch_json(text, spans, edits),
+        Kind::Html => {
+            for (path, value) in edits {
+                if value.contains('<') || value.contains('>') {
+                    return Err(format!(
+                        "HTML 的{path}里不能出现 < 或 >（会被当成标签），这次没写"
+                    ));
+                }
+            }
+            let out = splice_values(text, spans, edits)?;
+            // 写完再扫一遍：容错扫描本来就不会失败，这里只是确认没把结构扫崩。
+            let rows = html_rows(out.as_bytes())?;
+            if rows.rows.is_empty() && !out.trim().is_empty() {
+                return Err("写完之后扫不出任何元素，这次没写".to_string());
+            }
+            Ok(out)
+        }
+        Kind::Word => Err("Word 结构视图只读：改内容用 Ctrl+G 看原文".to_string()),
+    }
+}
+
 /// 单个 JSON 文档摊平成行。语法错就返回人能读懂的位置说明。
 pub fn json_rows(bytes: &[u8]) -> Result<JsonSide, String> {
     let text = String::from_utf8_lossy(bytes);
@@ -592,6 +966,131 @@ fn json_step(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_html_page_becomes_elements_attributes_and_text() {
+        let page =
+            r#"<div id="main" class="row big">你好<span title="a>b">次</span><!-- 注释 --></div>"#;
+        let rows = html_rows(page.as_bytes()).unwrap();
+        let seen: Vec<(&str, &str)> = rows
+            .rows
+            .iter()
+            .map(|row| (row.kind.as_str(), row.path.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("元素", "div[1]"),
+                ("属性", "div[1]@id"),
+                ("属性", "div[1]@class"),
+                ("文本", "div[1]/text()"),
+                ("元素", "div[1]>span[1]"),
+                ("属性", "div[1]>span[1]@title"),
+                ("文本", "div[1]>span[1]/text()"),
+            ]
+        );
+        assert_eq!(rows.rows[0].label, "<div #main>");
+        // 属性值里的 `>` 不能把标签提前截断。
+        assert_eq!(rows.rows[5].value, "a>b");
+        // 文本按空白折叠。
+        assert_eq!(rows.rows[3].value, "你好");
+    }
+
+    #[test]
+    fn sibling_elements_get_their_own_numbers() {
+        let rows = html_rows(b"<ul><li>a</li><li>b</li></ul>").unwrap();
+        let items: Vec<&str> = rows
+            .rows
+            .iter()
+            .filter(|row| row.kind == "元素")
+            .map(|row| row.path.as_str())
+            .collect();
+        assert_eq!(items, vec!["ul[1]", "ul[1]>li[1]", "ul[1]>li[2]"]);
+    }
+
+    #[test]
+    fn script_and_style_bodies_are_not_compared() {
+        let page = b"<html><style>p{color:red}</style><script>let a=1<2;</script><p>x</p></html>";
+        let rows = html_rows(page).unwrap();
+        assert!(
+            rows.rows.iter().all(|row| !row.value.contains("color:red")),
+            "{:?}",
+            rows.rows.iter().map(|row| &row.value).collect::<Vec<_>>()
+        );
+        assert!(rows.rows.iter().any(|row| row.path == "html[1]>p[1]"));
+    }
+
+    #[test]
+    fn an_html_attribute_change_is_one_row_of_difference() {
+        let left = b"<p class=\"a\">hi</p>";
+        let right = b"<p class=\"b\">hi</p>";
+        let sides = html_sides(Some(left), Some(right)).unwrap();
+        let diff = crate::table::compare(&sides.left, &sides.right, &sides.opts);
+        assert_eq!(diff.different, 1);
+        assert_eq!(diff.same, 2);
+        assert_eq!(sides.opts.key, Some(1));
+    }
+
+    #[test]
+    fn word_blocks_pair_by_coordinate_so_a_cell_change_is_local() {
+        let left = block_rows(vec![
+            Block {
+                label: "段落 1".to_string(),
+                path: "p[1]".to_string(),
+                kind: "段落",
+                depth: 0,
+                text: "标题".to_string(),
+            },
+            Block {
+                label: "表 1 行 1 列 1".to_string(),
+                path: "tbl[1].r[1].c[1]".to_string(),
+                kind: "单元格",
+                depth: 2,
+                text: "1".to_string(),
+            },
+        ])
+        .table(Kind::Word);
+        let right = block_rows(vec![
+            Block {
+                label: "段落 1".to_string(),
+                path: "p[1]".to_string(),
+                kind: "段落",
+                depth: 0,
+                text: "标题".to_string(),
+            },
+            Block {
+                label: "表 1 行 1 列 1".to_string(),
+                path: "tbl[1].r[1].c[1]".to_string(),
+                kind: "单元格",
+                depth: 2,
+                text: "2".to_string(),
+            },
+        ])
+        .table(Kind::Word);
+        let diff = crate::table::compare(&left, &right, &options());
+        assert_eq!((diff.same, diff.different), (1, 1));
+        // 块没有原文区间，写回一律拒。
+        assert!(
+            block_rows(vec![Block {
+                label: "段落 1".to_string(),
+                path: "p[1]".to_string(),
+                kind: "段落",
+                depth: 0,
+                text: "x".to_string(),
+            }])
+            .rows[0]
+                .span
+                == (0, 0)
+        );
+    }
+
+    #[test]
+    fn each_kind_has_its_own_headers() {
+        assert_eq!(Kind::Json.header(), ["名称", "路径", "类型", "值"]);
+        assert_ne!(Kind::Html.label(), Kind::Json.label());
+        assert_ne!(Kind::Word.label(), Kind::Html.label());
+        assert_eq!(options().key, Some(1));
+    }
 
     #[test]
     fn a_json_object_becomes_one_row_per_place() {

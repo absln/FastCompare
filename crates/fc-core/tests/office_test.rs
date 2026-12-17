@@ -320,3 +320,55 @@ fn every_sheet_is_listed_and_readable() {
     assert_eq!(sheets[1].0, "汇总");
     assert_eq!(sheets[1].1.rows[0][0], "2", "第二张表读的是自己的单元格");
 }
+
+/// `FMT-04`：段落一块、表格一格，路径 `p[N]` / `tbl[T].r[R].c[C]`。
+#[test]
+fn docx_blocks_split_paragraphs_and_cells() {
+    let dir = std::env::temp_dir().join("fcmp-office-blocks");
+    std::fs::create_dir_all(&dir).unwrap();
+    let book = dir.join("blocks.docx");
+    let body = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        "<w:p><w:r><w:t>标题</w:t></w:r></w:p>",
+        "<w:tbl>",
+        "<w:tr><w:tc><w:p><w:r><w:t>甲</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc></w:tr>",
+        "<w:tr><w:tc><w:p><w:r><w:t>乙</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>2</w:t></w:r></w:p></w:tc></w:tr>",
+        "</w:tbl>",
+        "<w:p><w:r><w:t>结尾</w:t></w:r></w:p>",
+        "</w:body></w:document>"
+    );
+    write_zip(
+        &book,
+        &[
+            ("[Content_Types].xml", "<Types/>"),
+            ("word/document.xml", body),
+        ],
+    );
+
+    let blocks = fc_core::office::docx_blocks(&book).unwrap();
+    let rows: Vec<(&str, &str, &str)> = blocks
+        .iter()
+        .map(|block| (block.path.as_str(), block.kind, block.text.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("p[1]", "段落", "标题"),
+            ("tbl[1].r[1].c[1]", "单元格", "甲"),
+            ("tbl[1].r[1].c[2]", "单元格", "1"),
+            ("tbl[1].r[2].c[1]", "单元格", "乙"),
+            ("tbl[1].r[2].c[2]", "单元格", "2"),
+            ("p[2]", "段落", "结尾"),
+        ]
+    );
+    assert_eq!(blocks[1].label, "表 1 行 1 列 1");
+
+    // 结构视图只读：块没有原文区间。
+    let sides = fc_core::structview::word_sides(Some(&book), Some(&book)).unwrap();
+    assert_eq!(sides.kind, fc_core::structview::Kind::Word);
+    let diff = fc_core::table::compare(&sides.left, &sides.right, &sides.opts);
+    assert_eq!(diff.different, 0);
+    assert!(
+        fc_core::structview::patch_values(fc_core::structview::Kind::Word, "", &[], &[]).is_err()
+    );
+}

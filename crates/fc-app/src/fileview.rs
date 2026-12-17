@@ -329,23 +329,29 @@ pub fn table_grid(
     })
 }
 
-/// 这条路是不是 JSON（按扩展名）。结构化视图只认这几种后缀，别的文件不猜。
-pub fn side_is_json(input: &SideInput) -> bool {
-    match input {
-        SideInput::Local(path) => path_is_json(path),
-        SideInput::Member { rel, .. } => path_is_json(Path::new(rel)),
+/// 按扩展名判结构化视图该用哪套摊平（JSON / HTML / Word）。
+pub fn kind_of_path(path: &Path) -> Option<fc_core::structview::Kind> {
+    let ext = path.extension().and_then(|ext| ext.to_str())?;
+    match ext.to_ascii_lowercase().as_str() {
+        "json" | "jsonc" | "json5" => Some(fc_core::structview::Kind::Json),
+        "html" | "htm" | "xhtml" => Some(fc_core::structview::Kind::Html),
+        "docx" => Some(fc_core::structview::Kind::Word),
+        _ => None,
     }
 }
 
-pub fn path_is_json(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "json" | "jsonc" | "json5"
-            )
-        })
+pub fn side_struct_kind(input: &SideInput) -> Option<fc_core::structview::Kind> {
+    match input {
+        SideInput::Local(path) => kind_of_path(path),
+        SideInput::Member { rel, .. } => kind_of_path(Path::new(rel)),
+    }
+}
+
+fn side_path(input: &SideInput) -> Option<&Path> {
+    match input {
+        SideInput::Local(path) => Some(path),
+        SideInput::Member { .. } => None,
+    }
 }
 
 /// 结构化摘要：键顺序不同的行、解析告警都写进来，让人知道「怎么对的」。
@@ -373,27 +379,61 @@ fn struct_summary(
     out
 }
 
-/// JSON 语义视图（`FMT-02`）：把两边的文档摊成「名称 / 路径 / 类型 / 值」四列，按路径配对。
+/// 结构化视图（`FMT-02` JSON / `FMT-05` HTML / `FMT-04` Word）：把两边的文档摊成
+/// 「名称 / 路径 / 类型 / 值」四列，按路径配对。
 ///
 /// 键顺序不同不算差异（只记在摘要里），值的类型变了单独标出来；同一处的值不同就是
 /// 网格里那两格不同——着色、跳转、复制全复用真网格，不再另造渲染。
 /// 解析失败时返回原因，调用方退回文本视图并把这句提示挂在摘要上。
-pub fn json_grid(left: &SideInput, right: &SideInput) -> Result<FileView, String> {
+pub fn struct_grid(
+    kind: fc_core::structview::Kind,
+    left: &SideInput,
+    right: &SideInput,
+) -> Result<FileView, String> {
+    use fc_core::structview::Kind;
     let left_bytes = left.bytes();
     let right_bytes = right.bytes();
     if left_bytes.is_none() && right_bytes.is_none() {
         return Err("两侧都读不到这个文件".to_string());
     }
-    let sides = fc_core::structview::json_sides(left_bytes.as_deref(), right_bytes.as_deref())?;
+    let sides = match kind {
+        Kind::Json => {
+            fc_core::structview::json_sides(left_bytes.as_deref(), right_bytes.as_deref())?
+        }
+        Kind::Html => {
+            fc_core::structview::html_sides(left_bytes.as_deref(), right_bytes.as_deref())?
+        }
+        Kind::Word => {
+            let (Some(left_path), Some(right_path)) = (side_path(left), side_path(right)) else {
+                return Err("归档里的 Word 暂不支持结构视图".to_string());
+            };
+            fc_core::structview::word_sides(Some(left_path), Some(right_path))?
+        }
+    };
     let diff = fc_core::table::compare(&sides.left, &sides.right, &sides.opts);
     let summary = struct_summary(sides.kind, &diff, &sides.notes);
     // 写回要按路径找原文区间：再摊一次拿 span（摊平很便宜，读字节才是大头）。
+    // Word 的块在 zip 里，没有可写区间，这里直接不给。
     let mut spans = StructSpans::default();
-    if let Ok(side) = fc_core::structview::json_rows(left_bytes.as_deref().unwrap_or_default()) {
-        spans.set(true, &side.rows);
-    }
-    if let Ok(side) = fc_core::structview::json_rows(right_bytes.as_deref().unwrap_or_default()) {
-        spans.set(false, &side.rows);
+    if matches!(kind, Kind::Json | Kind::Html) {
+        let flat = |bytes: Option<&Vec<u8>>| -> Option<fc_core::structview::Rows> {
+            let bytes = bytes?;
+            match kind {
+                Kind::Html => fc_core::structview::html_rows(bytes).ok(),
+                _ => fc_core::structview::json_rows(bytes).ok().map(|side| {
+                    fc_core::structview::Rows {
+                        rows: side.rows,
+                        notes: side.notes,
+                    }
+                }),
+            }
+        };
+        if let Some(rows) = flat(left_bytes.as_ref()) {
+            spans.set(true, &rows.rows);
+        }
+        if let Some(rows) = flat(right_bytes.as_ref()) {
+            spans.set(false, &rows.rows);
+        }
     }
     Ok(FileView::Grid(GridData {
         grid: fc_core::table::grid(&sides.left, &sides.right, &diff),

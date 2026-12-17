@@ -3451,16 +3451,18 @@ impl Fcmp {
         let grid = !self.grid_text;
         let task = cx.background_executor().spawn(async move {
             let mut json_note = None;
-            // JSON 语义视图（FMT-02）：网格模式下按路径配对，`Ctrl+G` 仍可切回原文。
-            if grid && (fileview::path_is_json(&left) || fileview::path_is_json(&right)) {
+            // 结构化视图（FMT-02 JSON / FMT-04 Word / FMT-05 HTML）：网格模式下按路径配对，
+            // `Ctrl+G` 仍可切回原文。
+            let struct_kind = fileview::kind_of_path(&left).or(fileview::kind_of_path(&right));
+            if let Some(kind) = struct_kind.filter(|_| grid) {
                 let sides = (
                     fileview::SideInput::Local(left.clone()),
                     fileview::SideInput::Local(right.clone()),
                 );
-                match fileview::json_grid(&sides.0, &sides.1) {
+                match fileview::struct_grid(kind, &sides.0, &sides.1) {
                     Ok(view) => return view,
-                    // JSON 语法坏了不是错误页面，退回文本比，并在摘要里说一句为什么。
-                    Err(err) => json_note = Some(format!("JSON 结构视图没开（{err}）")),
+                    // 语法坏了不是错误页面，退回文本比，并在摘要里说一句为什么。
+                    Err(err) => json_note = Some(format!("{} 结构视图没开（{err}）", kind.label())),
                 }
             }
             let mut view = match table {
@@ -3562,14 +3564,15 @@ impl Fcmp {
         let grid = !self.grid_text && self.overrides.is_empty();
         let task = cx.background_executor().spawn(async move {
             let mut json_note = None;
-            // JSON 语义视图（FMT-02）：两侧都能读出字节（含归档成员）就按路径配对。
-            if grid
-                && overrides.is_empty()
-                && (fileview::side_is_json(&left) || fileview::side_is_json(&right))
+            // 结构化视图（FMT-02 JSON / FMT-04 Word / FMT-05 HTML）：两侧都能读出内容
+            // （含归档成员，Word 除外）就按路径配对。
+            if let Some(kind) = fileview::side_struct_kind(&left)
+                .or(fileview::side_struct_kind(&right))
+                .filter(|_| grid && overrides.is_empty())
             {
-                match fileview::json_grid(&left, &right) {
+                match fileview::struct_grid(kind, &left, &right) {
                     Ok(view) => return view,
-                    Err(err) => json_note = Some(format!("JSON 结构视图没开（{err}）")),
+                    Err(err) => json_note = Some(format!("{} 结构视图没开（{err}）", kind.label())),
                 }
             }
             // 表格对齐（O5）：两侧都在磁盘上、且都是 CSV / TSV 才走表格视图。
@@ -3713,8 +3716,9 @@ impl Fcmp {
             _ => Side::Right,
         };
         debug_event(&format!(
-            "struct-hook what={what} side={}",
-            side_label(side)
+            "struct-hook what={what} side={} view={:?}",
+            side_label(side),
+            self.structural_kind()
         ));
         match what {
             "step" => self.struct_sync_step(side, cx),
@@ -5033,6 +5037,25 @@ impl Fcmp {
     ) {
         // 结构化视图：写的是「这一处的值原文」，写回走区间替换。
         if self.structural_kind().is_some() {
+            if self.structural_kind() == Some(fc_core::structview::Kind::Word) {
+                self.status = "Word 结构视图只读：改内容用 Ctrl+G 看原文".into();
+                return cx.notify();
+            }
+            // 元素行 / 容器行的区间是整段标签或整棵子树：写下去会把结构写坏，一律拒。
+            let guard = match self.file.as_ref() {
+                Some(FileView::Grid(data)) => {
+                    let kind_text = Self::row_kind_of(data, pos);
+                    matches!(kind_text.as_str(), "元素")
+                        || kind_text.starts_with("对象")
+                        || kind_text.starts_with("数组")
+                }
+                _ => false,
+            };
+            if guard {
+                self.status =
+                    "这一行只标层级（元素 / 容器），改值请挑它的属性、文本或具体那一项".into();
+                return cx.notify();
+            }
             let path = match self.file.as_ref() {
                 Some(FileView::Grid(data)) => {
                     data.grid.rows.get(pos).and_then(Self::struct_path_of)
@@ -5279,7 +5302,10 @@ impl Fcmp {
                 return cx.notify();
             }
         };
-        let new_text = match fc_core::structview::patch_json(&text, &spans, &edits) {
+        let kind = self
+            .structural_kind()
+            .unwrap_or(fc_core::structview::Kind::Json);
+        let new_text = match fc_core::structview::patch_values(kind, &text, &spans, &edits) {
             Ok(text) => text,
             Err(msg) => {
                 self.status = format!("{note}失败：{msg}").into();
@@ -5335,6 +5361,10 @@ impl Fcmp {
             self.status = "这一侧没有这一处（对面独有），改不了".into();
             return cx.notify();
         }
+        if self.structural_kind() == Some(fc_core::structview::Kind::Word) {
+            self.status = "Word 结构视图只读：改内容用 Ctrl+G 看原文".into();
+            return cx.notify();
+        }
         let source = match target {
             Side::Left => Side::Right,
             Side::Right => Side::Left,
@@ -5378,6 +5408,11 @@ impl Fcmp {
 
     /// 结构化网格整份同步要改哪几处（只算不写）。
     fn struct_sync_edits(&self, from: Side) -> Result<StructPlan, String> {
+        if self.structural_kind() == Some(fc_core::structview::Kind::Word) {
+            return Err(
+                "Word 结构视图只读：块在 zip 的 XML 里，改内容用 Ctrl+G 看原文".to_string(),
+            );
+        }
         let Some(FileView::Grid(data)) = self.file.as_ref() else {
             return Err("网格里才能这样同步".to_string());
         };
@@ -5418,6 +5453,16 @@ impl Fcmp {
         Ok((plan.edits, plan.orphan, plan.bytes))
     }
 
+    /// 结构行「类型」列的文字（元素 / 属性 / 文本 / 对象 · 3 项 …）。
+    fn row_kind_of(data: &crate::fileview::GridData, pos: usize) -> String {
+        data.grid
+            .rows
+            .get(pos)
+            .and_then(|row| row.left.get(2).or_else(|| row.right.get(2)))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// 结构化视图里双击 / `F2`：只有「值」那一列能改，别的列是从原文推出来的。
     fn open_struct_edit(&mut self, pos: usize, col: usize, side: Side, cx: &mut Context<Self>) {
         let (value_col, text, exists) = match self.file.as_ref() {
@@ -5427,8 +5472,21 @@ impl Fcmp {
                     return cx.notify();
                 };
                 if col != value_col {
+                    self.status = "这一列是从原文推出来的：只有「值」能改".into();
+                    return cx.notify();
+                }
+                if data.structural == Some(fc_core::structview::Kind::Word) {
+                    self.status = "Word 结构视图只读：改内容用 Ctrl+G 看原文".into();
+                    return cx.notify();
+                }
+                // 元素行 / 容器行没有「值」：改它会连整段标签或整棵子树一起换掉，不干。
+                let kind_text = Self::row_kind_of(data, pos);
+                if matches!(kind_text.as_str(), "元素")
+                    || kind_text.starts_with("对象")
+                    || kind_text.starts_with("数组")
+                {
                     self.status =
-                        "这一列是从原文推出来的：只有「值」能改（改完 JSON 照旧合法）".into();
+                        "这一行只标层级（元素 / 容器），改值请挑它的属性、文本或具体那一项".into();
                     return cx.notify();
                 }
                 let exists = match side {
