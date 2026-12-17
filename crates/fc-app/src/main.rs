@@ -684,6 +684,125 @@ struct SyncPending {
     files: usize,
     bytes: u64,
 }
+
+/// 网格里「使两侧相同」要做什么（只算不写，UX-08）。
+///
+/// 分隔符文本（CSV / TSV）按行搬——把对侧原文那一行整行写过来，其余行、编码、
+/// 换行风格都不动；xlsx 没法逐格保真改写，只给「整份换成对侧那一份」这一条路。
+enum GridPlan {
+    Rows {
+        changes: std::collections::BTreeMap<usize, String>,
+        orphan: usize,
+        bytes: u64,
+    },
+    Whole {
+        bytes: u64,
+    },
+}
+
+/// 网格整份搬行：哪些原文行要改成什么。
+///
+/// `target_is_left` 指目标是左侧。只碰「网格判定有差异、且两侧都有这一行」的行；
+/// 表头有差异时连表头那行一起搬。返回 `(原文行号 1 起 → 新行文本, 对面独有写不了的行数)`，
+/// 行号口径与 `edit::patched_bytes` 一致。
+fn grid_row_edits(
+    grid: &fc_core::table::Grid,
+    target_is_left: bool,
+    target_text: &str,
+    target_lines: &[String],
+    source_text: &str,
+    source_lines: &[String],
+) -> (std::collections::BTreeMap<usize, String>, usize) {
+    let mut changes = std::collections::BTreeMap::new();
+    let mut orphan = 0usize;
+    if !grid.header_diff.is_empty() {
+        push_row_change(
+            &mut changes,
+            &mut orphan,
+            target_text,
+            target_lines,
+            source_text,
+            source_lines,
+            0,
+            0,
+        );
+    }
+    for row in &grid.rows {
+        if !row.differs() {
+            continue;
+        }
+        let (trow, srow) = if target_is_left {
+            (row.left_row, row.right_row)
+        } else {
+            (row.right_row, row.left_row)
+        };
+        match (trow, srow) {
+            (Some(trow), Some(srow)) => push_row_change(
+                &mut changes,
+                &mut orphan,
+                target_text,
+                target_lines,
+                source_text,
+                source_lines,
+                trow,
+                srow,
+            ),
+            _ => orphan += 1,
+        }
+    }
+    (changes, orphan)
+}
+
+/// 把源表第 `srow` 行的原文搬成目标表第 `trow` 行要写的新文本；两侧行对不上时记一笔
+/// 「写不了」（对面独有 / 原文行号找不到）。
+#[allow(clippy::too_many_arguments)]
+fn push_row_change(
+    changes: &mut std::collections::BTreeMap<usize, String>,
+    orphan: &mut usize,
+    target_text: &str,
+    target_lines: &[String],
+    source_text: &str,
+    source_lines: &[String],
+    trow: usize,
+    srow: usize,
+) {
+    let (Some(traw), Some(sraw)) = (
+        fc_core::table::raw_line_of_row(target_text, trow),
+        fc_core::table::raw_line_of_row(source_text, srow),
+    ) else {
+        *orphan += 1;
+        return;
+    };
+    let Some(new) = source_lines.get(sraw) else {
+        *orphan += 1;
+        return;
+    };
+    if target_lines.get(traw) == Some(new) {
+        return;
+    }
+    changes.insert(traw + 1, new.clone());
+}
+
+/// 文件名是不是 Excel 工作簿（网格里只做整份替换的判据）。
+fn is_excel_name(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "xlsx" | "xlsm"))
+}
+
+/// 读一侧的字节：归档成员从归档里取，别的一律当普通文件读。
+fn read_side_bytes(base: &std::path::Path, rel: &str, archive: bool) -> Result<Vec<u8>, String> {
+    if archive {
+        return archive_ops::read_any_entry(base, rel);
+    }
+    let path = if rel.is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(rel)
+    };
+    std::fs::read(&path).map_err(|err| format!("读不了 {}：{err}", path.display()))
+}
+
 /// 文件视图里右键点某一行后的菜单：位置、它是第几个差异行、点的是哪一栏。
 #[derive(Clone)]
 struct LineMenu {
@@ -4613,6 +4732,62 @@ impl Fcmp {
             };
             self.apply_selection(target, cx);
         });
+        // `FCMP_DEBUG_GRID_POS=1:2`：把网格光标放到第 2 行第 3 列（0 起），截图 /
+        // 单格采用验收用——别的钩子都按光标所在的那一格动手。
+        if let Ok(spec) = std::env::var("FCMP_DEBUG_GRID_POS")
+            && let Some((r, c)) = spec.split_once(':')
+        {
+            let r = r.trim().parse::<usize>().unwrap_or(0);
+            let c = c.trim().parse::<usize>().unwrap_or(0);
+            self.grid_cursor = (r, c);
+            self.grid_sel = Some(((r, c), (r, c)));
+            debug_event(&format!("grid-pos cursor=({r}, {c})"));
+        }
+        // `FCMP_DEBUG_GRID_STEP=right|left`：只出确认条、不写（截图确认文案用）。
+        if let Ok(spec) = std::env::var("FCMP_DEBUG_GRID_STEP") {
+            let from = if spec.trim() == "right" {
+                Side::Right
+            } else {
+                Side::Left
+            };
+            self.grid_sync_step(from, cx);
+            debug_event(&format!("grid-step from={from:?} note={}", self.status));
+        }
+        // `FCMP_DEBUG_GRID_SYNC=right|left`：网格里直接跑一遍「使两侧相同」（先出确认条
+        // 再真写），脚本化验收 CSV 行级同步与 xlsx 整份替换用（只跑一次）。
+        static GRID_SYNC_ONCE: std::sync::Once = std::sync::Once::new();
+        GRID_SYNC_ONCE.call_once(|| {
+            let Ok(spec) = std::env::var("FCMP_DEBUG_GRID_SYNC") else {
+                return;
+            };
+            let from = if spec.trim() == "right" {
+                Side::Right
+            } else {
+                Side::Left
+            };
+            self.grid_sync_step(from, cx);
+            let planned = self.status.clone();
+            debug_event(&format!("grid-sync-step from={from:?} note={planned}"));
+            self.grid_sync_all(from, cx);
+            debug_event(&format!("grid-sync-done note={}", self.status));
+        });
+        // `FCMP_DEBUG_GRID_ADOPT=right|left`：网格里把对面那一格写进目标侧（单格采用）。
+        static GRID_ADOPT_ONCE: std::sync::Once = std::sync::Once::new();
+        GRID_ADOPT_ONCE.call_once(|| {
+            let Ok(spec) = std::env::var("FCMP_DEBUG_GRID_ADOPT") else {
+                return;
+            };
+            let target = if spec.trim() == "left" {
+                Side::Left
+            } else {
+                Side::Right
+            };
+            self.grid_adopt_cell(target, cx);
+            debug_event(&format!(
+                "grid-adopt target={target:?} note={}",
+                self.status
+            ));
+        });
         static CELL_ONCE: std::sync::Once = std::sync::Once::new();
         CELL_ONCE.call_once(|| {
             let spec =
@@ -4861,6 +5036,402 @@ impl Fcmp {
             }
             Err(err) => {
                 self.status = format!("{note}失败：{err}").into();
+                cx.notify();
+            }
+        }
+    }
+
+    /// 网格整份同步要做什么（只算不写）：分隔符文本按行搬，xlsx 只能整份替换。
+    fn grid_plan(&self, from: Side) -> Result<GridPlan, String> {
+        let target = match from {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        };
+        let Some(FileView::Grid(data)) = self.file.as_ref() else {
+            return Err("网格里才能这样同步".into());
+        };
+        let Some((tbase, trel, tarchive)) = self.grid_target(target) else {
+            return Err("找不到要写回的文件".into());
+        };
+        let Some((sbase, srel, sarchive)) = self.grid_target(from) else {
+            return Err("找不到对照的那一侧文件".into());
+        };
+        let tname = if trel.is_empty() {
+            tbase.clone()
+        } else {
+            PathBuf::from(&trel)
+        };
+        let sname = if srel.is_empty() {
+            sbase.clone()
+        } else {
+            PathBuf::from(&srel)
+        };
+        // xlsx / xlsm：逐格保真改写归 UX-09，这里只给「整份换成对面那一份」。
+        if is_excel_name(&tname) || is_excel_name(&sname) {
+            let bytes = read_side_bytes(&sbase, &srel, sarchive)?;
+            return Ok(GridPlan::Whole {
+                bytes: bytes.len() as u64,
+            });
+        }
+        if !fc_core::table::is_table_text(&tname) {
+            return Err(format!("{}：网格里只能同步 CSV / TSV", tname.display()));
+        }
+        let tbytes = read_side_bytes(&tbase, &trel, tarchive)?;
+        let sbytes = read_side_bytes(&sbase, &srel, sarchive)?;
+        let tlines = edit::lines_of(&tbytes)?;
+        let slines = edit::lines_of(&sbytes)?;
+        let ttext = tlines.join("\n");
+        let stext = slines.join("\n");
+        let (changes, orphan) = grid_row_edits(
+            &data.grid,
+            target == Side::Left,
+            &ttext,
+            &tlines,
+            &stext,
+            &slines,
+        );
+        let bytes = changes.values().map(|line| line.len() as u64 + 1).sum();
+        Ok(GridPlan::Rows {
+            changes,
+            orphan,
+            bytes,
+        })
+    }
+
+    /// 网格里 `Ctrl+Shift+R/L`：第一下只出确认条，第二下才写。
+    fn grid_sync_step(&mut self, from: Side, cx: &mut Context<Self>) {
+        if self
+            .sync_pending
+            .is_some_and(|pending| pending.from == from)
+        {
+            return self.grid_sync_all(from, cx);
+        }
+        let plan = match self.grid_plan(from) {
+            Ok(plan) => plan,
+            Err(msg) => {
+                self.status = msg.into();
+                return cx.notify();
+            }
+        };
+        let target = match from {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        };
+        let unsaved = self.overrides.len();
+        let heads_up = if unsaved > 0 {
+            format!("；未保存的 {unsaved} 处行内改动会先丢掉（以磁盘内容为准）")
+        } else {
+            String::new()
+        };
+        match plan {
+            GridPlan::Rows {
+                changes,
+                orphan,
+                bytes,
+            } => {
+                if changes.is_empty() {
+                    self.status =
+                        format!("按当前表格规则，{}侧没有要改的行", side_label(target)).into();
+                    return cx.notify();
+                }
+                let rows = changes.len();
+                let skipped = if orphan > 0 {
+                    format!("；另有 {orphan} 行对面没有对应行，写不了")
+                } else {
+                    String::new()
+                };
+                self.sync_pending = Some(SyncPending {
+                    from,
+                    hunks: rows,
+                    files: 1,
+                    bytes,
+                });
+                self.status = format!(
+                    "再点一次确认：把{}侧按{}侧原文改写 {rows} 行（1 个文件 · 约 {}{skipped}；列数 / 分隔符不同时{}侧会跟{}侧一致；Ctrl+Z 可整体撤销{heads_up}）",
+                    side_label(target),
+                    side_label(from),
+                    apply::human_bytes(bytes),
+                    side_label(target),
+                    side_label(from),
+                )
+                .into();
+            }
+            GridPlan::Whole { bytes } => {
+                self.sync_pending = Some(SyncPending {
+                    from,
+                    hunks: 1,
+                    files: 1,
+                    bytes,
+                });
+                self.status = format!(
+                    "再点一次确认：{}侧整份换成{}侧那份文件（1 个文件 · 约 {}；xlsx 不做逐格合并，逐格写回归 UX-09；Ctrl+Z 可整体撤销{heads_up}）",
+                    side_label(target),
+                    side_label(from),
+                    apply::human_bytes(bytes),
+                )
+                .into();
+            }
+        }
+        cx.notify();
+    }
+
+    /// 网格整份同步真动手：折算一次落盘、记一步撤销（UX-08 的统一事务）。
+    fn grid_sync_all(&mut self, from: Side, cx: &mut Context<Self>) {
+        self.sync_pending = None;
+        let target = match from {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        };
+        let plan = match self.grid_plan(from) {
+            Ok(plan) => plan,
+            Err(msg) => {
+                self.status = msg.into();
+                return cx.notify();
+            }
+        };
+        let Some((tbase, trel, tarchive)) = self.grid_target(target) else {
+            self.status = "找不到要写回的文件".into();
+            return cx.notify();
+        };
+        let Some((sbase, srel, sarchive)) = self.grid_target(from) else {
+            self.status = "找不到对照的那一侧文件".into();
+            return cx.notify();
+        };
+        let pos_col = self.grid_cursor;
+        match plan {
+            GridPlan::Rows { changes, .. } => {
+                let tbytes = match read_side_bytes(&tbase, &trel, tarchive) {
+                    Ok(bytes) => bytes,
+                    Err(msg) => {
+                        self.status = format!("同步失败：{msg}").into();
+                        return cx.notify();
+                    }
+                };
+                let (new_bytes, rows) = match edit::patched_bytes(&tbytes, &changes) {
+                    Ok(pair) => pair,
+                    Err(msg) => {
+                        self.status = format!("同步失败：{msg}").into();
+                        return cx.notify();
+                    }
+                };
+                if rows == 0 {
+                    self.status =
+                        format!("{}侧这些行已经一样，没有要写的", side_label(target)).into();
+                    return cx.notify();
+                }
+                let note = format!(
+                    "使两侧相同（表格）：{} → {}（{rows} 行）",
+                    side_label(from),
+                    side_label(target)
+                );
+                if tarchive {
+                    let label = format!("{note} · {trel}");
+                    self.status = format!("正在{note}…").into();
+                    self.grid_restore = Some(pos_col);
+                    let preselect = Some(trel.clone());
+                    self.start_jobs(
+                        vec![Job::WriteMember {
+                            target: tbase,
+                            rel: trel,
+                            bytes: new_bytes,
+                        }],
+                        label,
+                        preselect,
+                        cx,
+                    );
+                } else {
+                    self.commit_grid_bytes(&tbase, &trel, new_bytes, note, pos_col, cx);
+                }
+            }
+            GridPlan::Whole { .. } => {
+                let sbytes = match read_side_bytes(&sbase, &srel, sarchive) {
+                    Ok(bytes) => bytes,
+                    Err(msg) => {
+                        self.status = format!("同步失败：{msg}").into();
+                        return cx.notify();
+                    }
+                };
+                let note = format!(
+                    "使两侧相同（整份）：{} → {}",
+                    side_label(from),
+                    side_label(target)
+                );
+                if tarchive {
+                    let label = format!("{note} · {trel}");
+                    self.status = format!("正在{note}…").into();
+                    self.grid_restore = Some(pos_col);
+                    let rel = trel.clone();
+                    self.start_jobs(
+                        vec![Job::WriteMember {
+                            target: tbase,
+                            rel: trel,
+                            bytes: sbytes,
+                        }],
+                        label,
+                        Some(rel),
+                        cx,
+                    );
+                } else {
+                    self.commit_grid_bytes(&tbase, &trel, sbytes, note, pos_col, cx);
+                }
+            }
+        }
+    }
+
+    /// 表格写回落盘 + 收尾（留住提示、重读、回到刚才那一格）。
+    fn commit_grid_bytes(
+        &mut self,
+        base: &std::path::Path,
+        rel: &str,
+        bytes: Vec<u8>,
+        note: String,
+        pos_col: (usize, usize),
+        cx: &mut Context<Self>,
+    ) {
+        let path = if rel.is_empty() {
+            base.to_path_buf()
+        } else {
+            base.join(rel)
+        };
+        match apply::commit(&mut self.ops, &path, bytes, note.clone()) {
+            Ok(true) => {
+                let done = format!("{note} · {}（Ctrl+Z 可撤销）", path.display());
+                self.after_grid_write(done, pos_col.0, pos_col.1, cx);
+            }
+            Ok(false) => {
+                self.status = format!("{note}：写出来的内容跟原来一样，没有写").into();
+                cx.notify();
+            }
+            Err(err) => {
+                self.status = format!("{note}失败：{err}").into();
+                cx.notify();
+            }
+        }
+    }
+
+    /// 写回成功后的收尾：提示留住、重读、回到刚才那一格。
+    fn after_grid_write(
+        &mut self,
+        note_line: String,
+        pos: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.status = note_line.clone().into();
+        self.sync_pending = None;
+        self.pending_note = Some(note_line.into());
+        self.jump_after_load = Some(true);
+        self.jump_after_load_line = Some(self.grid_row_no(pos));
+        self.grid_restore = Some((pos, col));
+        if self.pair {
+            let left = PathBuf::from(self.left_path.trim());
+            let right = PathBuf::from(self.right_path.trim());
+            self.open_files(left, right, cx);
+        } else if let Some(ix) = self.cursor_index() {
+            self.open_diff(ix, cx);
+        } else {
+            self.jump_after_load = None;
+            self.jump_after_load_line = None;
+            cx.notify();
+        }
+    }
+
+    /// 网格里 `Ctrl+R/L`：把对面这一格写进目标侧这一格（CSV / TSV，一步撤销）。
+    fn grid_adopt_cell(&mut self, target: Side, cx: &mut Context<Self>) {
+        let Some(FileView::Grid(data)) = self.file.as_ref() else {
+            return;
+        };
+        let (pos, col) = self.grid_cursor;
+        let Some(row) = data.grid.rows.get(pos) else {
+            self.status = "光标不在表体里：先用方向键或 F7 走到有差异的行".into();
+            return cx.notify();
+        };
+        let source_left = target == Side::Right;
+        let picked = (|| -> Option<(usize, usize, String)> {
+            let (left_col, right_col) = data.grid.map.get(col).copied()?;
+            let target_col = if source_left { right_col } else { left_col }?;
+            let table_row = if source_left {
+                row.right_row?
+            } else {
+                row.left_row?
+            };
+            let value = if source_left {
+                row.left.get(col)?.clone()
+            } else {
+                row.right.get(col)?.clone()
+            };
+            Some((table_row, target_col, value))
+        })();
+        let Some((table_row, table_col, value)) = picked else {
+            debug_event(&format!(
+                "grid-adopt-miss cursor={:?} cols={:?} row=({:?},{:?}) left={:?} right={:?}",
+                (pos, col),
+                data.grid.map.get(col),
+                row.left_row,
+                row.right_row,
+                row.left.len(),
+                row.right.len()
+            ));
+            self.status = "这一侧没有对应的行或列（对面独有），改不了".into();
+            return cx.notify();
+        };
+        let Some((base, rel, archive)) = self.grid_target(target) else {
+            self.status = "找不到这一侧的文件".into();
+            return cx.notify();
+        };
+        let name = if rel.is_empty() {
+            base.clone()
+        } else {
+            PathBuf::from(&rel)
+        };
+        if is_excel_name(&name) {
+            self.status =
+                "xlsx 逐格写回还没做（UX-09 管）：网格里 Ctrl+Shift+R/L 整份换成对面那一份".into();
+            return cx.notify();
+        }
+        if !fc_core::table::is_table_text(&name) {
+            self.status = format!("{}：网格里只能改 CSV / TSV", name.display()).into();
+            return cx.notify();
+        }
+        let note = format!(
+            "{}侧 {}采用{}侧这一格",
+            side_label(target),
+            table_col_letter(col),
+            side_label(if source_left { Side::Left } else { Side::Right })
+        );
+        let bytes = match read_side_bytes(&base, &rel, archive) {
+            Ok(bytes) => bytes,
+            Err(msg) => {
+                self.status = format!("{note}失败：{msg}").into();
+                return cx.notify();
+            }
+        };
+        match edit::cell_bytes(&bytes, table_row, table_col, &value) {
+            Ok((_, 0)) => {
+                self.status = format!("{note}：这一格本来就是这个值，没有写").into();
+                cx.notify();
+            }
+            Ok((new_bytes, _)) if archive => {
+                let label = format!("{note} · {rel}");
+                self.status = format!("正在{note}…").into();
+                self.grid_restore = Some((pos, col));
+                let preselect = Some(rel.clone());
+                self.start_jobs(
+                    vec![Job::WriteMember {
+                        target: base,
+                        rel: rel.clone(),
+                        bytes: new_bytes,
+                    }],
+                    label,
+                    preselect,
+                    cx,
+                );
+            }
+            Ok((new_bytes, _)) => {
+                self.commit_grid_bytes(&base, &rel, new_bytes, note, (pos, col), cx);
+            }
+            Err(msg) => {
+                self.status = format!("{note}失败：{msg}").into();
                 cx.notify();
             }
         }
@@ -10750,13 +11321,33 @@ impl Fcmp {
             return;
         }
 
-        // 网格里写回 / 手动对齐只作用在行上：说清楚，别静默。
+        // 网格里 Ctrl+R/L：把对面这一格写进目标侧这一格（UX-08 的逐格采用）；
+        // 带 Shift 就是「使两侧相同」——CSV/TSV 按行整份搬，xlsx 只能整份替换（两下确认）。
+        // Ctrl+M 手动对齐只认行，网格里给出切文本视图的指引。
         if matches!(self.file, Some(FileView::Grid(_)))
             && keystroke.modifiers.control
-            && matches!(keystroke.key.as_str(), "r" | "l" | "m")
+            && !keystroke.modifiers.alt
+            && self.prompt.is_none()
         {
-            self.status = "写回 / 手动对齐在文本视图里：Ctrl+G 切过去".into();
-            return cx.notify();
+            match keystroke.key.as_str() {
+                "r" => {
+                    if keystroke.modifiers.shift {
+                        return self.grid_sync_step(Side::Left, cx);
+                    }
+                    return self.grid_adopt_cell(Side::Right, cx);
+                }
+                "l" => {
+                    if keystroke.modifiers.shift {
+                        return self.grid_sync_step(Side::Right, cx);
+                    }
+                    return self.grid_adopt_cell(Side::Left, cx);
+                }
+                "m" => {
+                    self.status = "手动对齐只认行：Ctrl+G 切文本视图再 Ctrl+M".into();
+                    return cx.notify();
+                }
+                _ => {}
+            }
         }
 
         // Ctrl+Shift+L：差异列表（UX-04）。只在文本 / 表格视图里有意义。
@@ -17882,6 +18473,43 @@ mod tests {
     }
 
     /// 选区只该带走它盖住的段：边界那一行擦到哪段就算哪段，没擦到的一行都不许动。
+    #[test]
+    fn a_grid_sync_carries_only_the_rows_that_differ() {
+        let left_text = "名称,金额\nA,1\nB,2\nC,3\n";
+        let right_text = "名称,金额\nA,1\nB,20\nC,3\n";
+        let left = fc_core::table::parse_text(left_text, true);
+        let right = fc_core::table::parse_text(right_text, true);
+        let diff = fc_core::table::compare(&left, &right, &fc_core::table::TableOptions::default());
+        let grid = fc_core::table::grid(&left, &right, &diff);
+        let ll: Vec<String> = left_text.lines().map(str::to_string).collect();
+        let rl: Vec<String> = right_text.lines().map(str::to_string).collect();
+        // 写到右边：只改第 3 行（原文行号 2），换成左侧原文那一行。
+        let (changes, orphan) = grid_row_edits(&grid, false, right_text, &rl, left_text, &ll);
+        assert_eq!(orphan, 0);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes.get(&3).map(String::as_str), Some("B,2"));
+        // 写到左边：同一行换成右侧的写法。
+        let (back, _) = grid_row_edits(&grid, true, left_text, &ll, right_text, &rl);
+        assert_eq!(back.get(&3).map(String::as_str), Some("B,20"));
+    }
+
+    #[test]
+    fn a_grid_sync_skips_rows_the_other_side_does_not_have() {
+        // 左侧多一行 D、表头也改了名：表头照搬，D 这一行对面没有 → 记「写不了」。
+        let left_text = "名称,金额\nA,1\nD,4\n";
+        let right_text = "名称,Amount\nA,1\n";
+        let left = fc_core::table::parse_text(left_text, true);
+        let right = fc_core::table::parse_text(right_text, true);
+        let diff = fc_core::table::compare(&left, &right, &fc_core::table::TableOptions::default());
+        let grid = fc_core::table::grid(&left, &right, &diff);
+        let ll: Vec<String> = left_text.lines().map(str::to_string).collect();
+        let rl: Vec<String> = right_text.lines().map(str::to_string).collect();
+        let (changes, orphan) = grid_row_edits(&grid, false, right_text, &rl, left_text, &ll);
+        assert_eq!(changes.get(&1).map(String::as_str), Some("名称,金额"));
+        assert_eq!(orphan, 1);
+        assert!(!changes.contains_key(&2), "一样的那行不该碰");
+    }
+
     #[test]
     fn a_selection_only_carries_the_hunks_it_touches() {
         let hunks = vec![(1, 3), (7, 8), (12, 12)];

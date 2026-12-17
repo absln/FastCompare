@@ -108,6 +108,11 @@ pub fn spliced_bytes(
     Ok((join_bytes(bytes, &lines), new_lines.len().max(removed)))
 }
 
+/// 一份字节解成文本行（按原编码与换行风格），给「整行搬过去」这类改写取原文用。
+pub fn lines_of(bytes: &[u8]) -> Result<Vec<String>, String> {
+    lines_from_bytes(bytes, Path::new("member"))
+}
+
 /// 文本表格（CSV / TSV）改一格：第 `row` 条文表行（`parse_text` 口径，含表头）
 /// 第 `col` 格换成 `value`，返回整份新字节和改了几行。
 ///
