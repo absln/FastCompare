@@ -1503,6 +1503,8 @@ struct Fcmp {
     /// 过滤弹层的选区锚点（不动的那端）；`None` 表示没选区。
     /// 有选区时打字 / 退格 / 粘贴都会先吃掉选中的部分，和正常输入框一样。
     filter_anchor: Option<(usize, usize)>,
+    /// 过滤弹层里正按着左键划选：按下记锚点，划到哪光标跟到哪（和普通文本框一样）。
+    filter_drag: bool,
     /// 过滤弹层每一行文字在窗口里的位置：渲染时由 canvas 记下，
     /// 鼠标点进某一行就能把光标落到点中的那个字符上（而不是永远跳到行尾）。
     filter_row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
@@ -1830,6 +1832,7 @@ impl Fcmp {
             rule_menu: None,
             filter_cursor: (0, 0),
             filter_anchor: None,
+            filter_drag: false,
             filter_row_bounds: Rc::new(RefCell::new(Vec::new())),
             ops: Ops::persistent(),
             preview: None,
@@ -2956,6 +2959,40 @@ impl Fcmp {
 
     /// 过滤规则弹层：一行一条，直接改、改完立刻重扫。
     /// 右上角 `×`、点弹层外面、「完成」三个出口都能关（不再只能靠 Esc）。
+    /// 过滤规则第 `ix` 行里，横向坐标 `x` 落在第几个字符上。
+    /// 点选落光标、按住划选都走这一个算法，免得两处偏差互相打架。
+    fn filter_col_at(&self, window: &mut Window, ix: usize, x: Pixels) -> usize {
+        let text = rule_lines(&self.filter_text)
+            .get(ix)
+            .copied()
+            .unwrap_or("")
+            .to_string();
+        if text.is_empty() {
+            return 0;
+        }
+        let Some(bounds) = self.filter_row_bounds.borrow().get(ix).copied() else {
+            return text.chars().count();
+        };
+        let rel = if x < bounds.origin.x {
+            px(0.0)
+        } else {
+            x - bounds.origin.x
+        };
+        let runs = [gpui::TextRun {
+            len: text.len(),
+            font: gpui::font(".SystemUIFont"),
+            color: rgb(FG).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        let layout = window
+            .text_system()
+            .layout_line(&text, px(12.0), &runs, None);
+        let at = layout.closest_index_for_x(rel).min(text.len());
+        text[..at].chars().count()
+    }
+
     fn filter_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
         let lines: Vec<String> = rule_lines(&self.filter_text)
             .iter()
@@ -3086,55 +3123,51 @@ impl Fcmp {
                                 .get(ix)
                                 .map(|line| line.chars().count())
                                 .unwrap_or(0);
-                            // 点到第几个字符：拿这一行文字的渲染位置量横向偏移。
-                            let hit = this.filter_row_bounds.borrow().get(ix).copied();
-                            let col = match hit {
-                                Some(bounds) => {
-                                    let text = rule_lines(&this.filter_text)
-                                        .get(ix)
-                                        .copied()
-                                        .unwrap_or("")
-                                        .to_string();
-                                    if text.is_empty() {
-                                        0
-                                    } else {
-                                        let rel = event.position.x - bounds.origin.x;
-                                        let rel = if rel < px(0.0) { px(0.0) } else { rel };
-                                        let runs = [gpui::TextRun {
-                                            len: text.len(),
-                                            font: gpui::font(".SystemUIFont"),
-                                            color: rgb(FG).into(),
-                                            background_color: None,
-                                            underline: None,
-                                            strikethrough: None,
-                                        }];
-                                        let layout = window.text_system().layout_line(
-                                            &text,
-                                            px(12.0),
-                                            &runs,
-                                            None,
-                                        );
-                                        let at = layout.closest_index_for_x(rel).min(text.len());
-                                        text[..at].chars().count()
-                                    }
-                                }
-                                None => len,
-                            };
+                            let col = this.filter_col_at(window, ix, event.position.x);
                             if event.click_count >= 2 {
                                 // 双击：整行选中（复制粘贴靠它）。
                                 this.filter_anchor = Some((ix, 0));
                                 this.filter_cursor = (ix, len);
+                                this.filter_drag = false;
                             } else if event.modifiers.shift && this.filter_anchor.is_some() {
                                 this.filter_cursor = (ix, col);
+                                this.filter_drag = true;
                             } else if event.modifiers.shift {
                                 this.filter_anchor = Some(this.filter_cursor);
                                 this.filter_cursor = (ix, col);
+                                this.filter_drag = true;
                             } else {
-                                this.filter_anchor = None;
+                                // 单击落光标，同时把落点当选区起点：按住左右 / 上下划就能拉一段。
+                                this.filter_anchor = Some((ix, col));
                                 this.filter_cursor = (ix, col);
+                                this.filter_drag = true;
                             }
                             window.focus(&this.focus);
                             cx.notify();
+                        }),
+                    )
+                    // 按住划选：光标跟手走，锚点不动，选区就从按下那一点拉到当前点。
+                    .on_mouse_move(cx.listener(
+                        move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                            if !this.filter_drag {
+                                return;
+                            }
+                            let col = this.filter_col_at(window, ix, event.position.x);
+                            if this.filter_cursor == (ix, col) {
+                                return;
+                            }
+                            this.filter_cursor = (ix, col);
+                            cx.notify();
+                        },
+                    ))
+                    // 松手就结束这次划选，否则下一次移动鼠标还会接着拉。
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _event: &gpui::MouseUpEvent, _window, cx| {
+                            if this.filter_drag {
+                                this.filter_drag = false;
+                                cx.notify();
+                            }
                         }),
                     )
                     .child(
@@ -3223,6 +3256,16 @@ impl Fcmp {
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
                     this.close_filter_box(cx);
+                }),
+            )
+            // 鼠标在别处松开也算划选结束（行外松手不会走行的 on_mouse_up）。
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event: &gpui::MouseUpEvent, _window, cx| {
+                    if this.filter_drag {
+                        this.filter_drag = false;
+                        cx.notify();
+                    }
                 }),
             )
             .child(
@@ -3391,6 +3434,7 @@ impl Fcmp {
         }
         self.filter_cursor = (0, 0);
         self.filter_anchor = None;
+        self.filter_drag = false;
         self.rebuild_rows();
         self.persist();
         cx.notify();
@@ -22004,5 +22048,21 @@ mod tests {
         assert_eq!(rel_under("D:/a/b", "D:/a/b"), None);
         assert_eq!(rel_under("D:/a/b", "D:/a/bc/x.txt"), None);
         assert_eq!(rel_under("", "D:/a/b/x.txt"), None);
+    }
+
+    /// 过滤框的划选：按下记锚点、光标跟手走，跨行拖要把中间那行整行选上。
+    #[test]
+    fn rule_drag_selection_spans_lines() {
+        let text = "*.bak\n/build\nkeep.txt";
+        // 单击（锚点 == 光标）不算选区，所以不会画出蓝底。
+        assert_eq!(rule_sel_span(text, Some((1, 2)), (1, 2)), None);
+        // 从第 1 行第 2 列划到第 3 行第 3 列：中间那行整行选上。
+        let span = rule_sel_span(text, Some((0, 2)), (2, 4)).unwrap();
+        assert_eq!(&text[span.0..span.1], "bak\n/build\nkeep");
+        assert_eq!(rule_line_sel(text, Some((0, 2)), (2, 4), 0), Some((2, 5)));
+        assert_eq!(rule_line_sel(text, Some((0, 2)), (2, 4), 1), Some((0, 6)));
+        assert_eq!(rule_line_sel(text, Some((0, 2)), (2, 4), 2), Some((0, 4)));
+        // 反向划（从后往前）得到同一段。
+        assert_eq!(rule_sel_span(text, Some((2, 4)), (0, 2)), Some(span));
     }
 }
