@@ -38,14 +38,19 @@ pub enum Verdict {
     Minor,
 }
 
-impl Verdict {
-    fn of(status: Status) -> Self {
-        match status {
-            Status::Same => Verdict::Same,
-            Status::Different => Verdict::Different,
-            Status::LeftOnly => Verdict::LeftOnly,
-            Status::RightOnly => Verdict::RightOnly,
-        }
+/// 目录行的一行该算哪种结论。
+///
+/// 口径（产品要求）：**内容一样就是一样**。扫描时判出的「次要差异」在目录行里
+/// 只有一个来源——大小相同、逐字节校验也相同，只是修改时间对不上。时间差不是
+/// 内容差异，比较工具要回答的是「有没有不同」，所以这里不把它算成差异；
+/// 两侧的时间照旧在「修改时间」列里看得见。
+pub fn row_verdict(status: Status, minor: bool) -> Verdict {
+    let _ = minor;
+    match status {
+        Status::Same => Verdict::Same,
+        Status::Different => Verdict::Different,
+        Status::LeftOnly => Verdict::LeftOnly,
+        Status::RightOnly => Verdict::RightOnly,
     }
 }
 
@@ -89,11 +94,8 @@ fn walk(session: &mut DirSession, expanded: &HashSet<String>, rel: &str, out: &m
     };
     for node in page.entries {
         let open = node.is_dir && expanded.contains(&node.rel);
-        let verdict = if node.minor {
-            Verdict::Minor
-        } else {
-            Verdict::of(node.status)
-        };
+        // 内容一样就是一样：时间对不上不算差异（见 `row_verdict`）。
+        let verdict = row_verdict(node.status, node.minor);
         out.push(TreeRow {
             rel: node.rel.clone(),
             name: node.name,
@@ -153,11 +155,8 @@ fn flat_walk(session: &mut DirSession, dir: &str, out: &mut Vec<TreeRow>) {
                 name: node.rel.clone(),
                 depth: 0,
                 is_dir: false,
-                verdict: if node.minor {
-                    Verdict::Minor
-                } else {
-                    Verdict::of(node.status)
-                },
+                // 同 `walk`：内容一样就是一样，时间差不算差异。
+                verdict: row_verdict(node.status, node.minor),
                 left_size: node.left_size,
                 right_size: node.right_size,
                 left_mtime: node.left_mtime,

@@ -113,7 +113,6 @@ const COL_TYPE: f32 = 28.0;
 const COL_SIZE: f32 = 80.0;
 const COL_TIME: f32 = 128.0;
 const COL_EXT: f32 = 66.0;
-const COL_CRC: f32 = 88.0;
 const ROW_INDENT: f32 = 12.0;
 
 /// 路径框不再定死像素宽：左右两组各占一半（r36），长路径按字符数从头部截断。
@@ -155,7 +154,7 @@ enum View {
 }
 
 /// 目录表的筛选：只看差异、只看某一侧等，对应工具栏上的筛选条。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Filter {
     All,
     Diff,
@@ -165,6 +164,14 @@ enum Filter {
     LeftNewer,
     RightNewer,
     Same,
+}
+
+impl Default for Filter {
+    /// 新开的目录比较默认「仅差异」：这个工具是用来找不一样的，
+    /// 一上来就把上千行「一样」铺满屏幕，真正要看的差异反而要往下翻。
+    fn default() -> Self {
+        Filter::Diff
+    }
 }
 
 impl Filter {
@@ -281,6 +288,179 @@ struct LineEdit {
     text: String,
     /// 光标位置，按字符算（不是字节）。
     caret: usize,
+}
+
+/// 会话编辑表单：一条会话的**名字、两侧路径、过滤规则**一起改。
+/// 三个输入行 + 一块「一行一条」的过滤规则区，`field` 记住焦点在哪一段。
+#[derive(Clone, Debug)]
+struct SessionForm {
+    id: String,
+    name: String,
+    left: String,
+    right: String,
+    /// 过滤规则原文（一行一条）。
+    filter: String,
+    /// 焦点：0 名称 / 1 左侧 / 2 右侧 / 3 过滤规则。
+    field: usize,
+    /// 每段自己的光标（行, 字符列）：单行段只用第 0 行。
+    cursors: [(usize, usize); 4],
+}
+
+impl SessionForm {
+    fn text(&self) -> &str {
+        match self.field {
+            0 => &self.name,
+            1 => &self.left,
+            2 => &self.right,
+            _ => &self.filter,
+        }
+    }
+
+    /// 规则段才允许多行：路径和名字只有一行。
+    fn multiline(&self) -> bool {
+        self.field == 3
+    }
+
+    fn slot(&mut self) -> &mut String {
+        match self.field {
+            0 => &mut self.name,
+            1 => &mut self.left,
+            2 => &mut self.right,
+            _ => &mut self.filter,
+        }
+    }
+
+    fn insert(&mut self, typed: &str) {
+        let field = self.field.min(3);
+        let mut cursor = self.cursors[field];
+        rule_insert(self.slot(), &mut cursor, typed);
+        self.cursors[field] = cursor;
+    }
+
+    fn backspace(&mut self) {
+        let field = self.field.min(3);
+        let mut cursor = self.cursors[field];
+        rule_backspace(self.slot(), &mut cursor);
+        self.cursors[field] = cursor;
+    }
+
+    fn delete(&mut self) {
+        let field = self.field.min(3);
+        let mut cursor = self.cursors[field];
+        rule_delete(self.slot(), &mut cursor);
+        self.cursors[field] = cursor;
+    }
+
+    fn mv(&mut self, key: &str) {
+        let field = self.field.min(3);
+        let multi = self.multiline();
+        let mut cursor = self.cursors[field];
+        rule_move(self.text(), &mut cursor, key, multi);
+        self.cursors[field] = cursor;
+    }
+}
+
+/// 一条规则占一行：`split('\n')` 就是规则表，空行会被 `pattern::Patterns` 跳过。
+fn rule_lines(text: &str) -> Vec<&str> {
+    text.split('\n').collect()
+}
+
+/// 第 `line` 行的字节区间（不含行尾换行）；行号越界就落到末尾的空位。
+fn rule_line_span(text: &str, line: usize) -> (usize, usize) {
+    let mut start = 0;
+    for (i, seg) in text.split('\n').enumerate() {
+        if i == line {
+            return (start, start + seg.len());
+        }
+        start += seg.len() + 1;
+    }
+    (text.len(), text.len())
+}
+
+/// (行, 字符列) → 字节偏移：列按字符算，越界夹到行尾。
+fn rule_offset(text: &str, line: usize, col: usize) -> usize {
+    let (start, end) = rule_line_span(text, line);
+    text[start..end]
+        .char_indices()
+        .nth(col)
+        .map(|(at, _)| start + at)
+        .unwrap_or(end)
+}
+
+/// 字节偏移 → (行, 字符列)。
+fn rule_line_col(text: &str, offset: usize) -> (usize, usize) {
+    let at = offset.min(text.len());
+    let line = text[..at].matches('\n').count();
+    let start = text[..at].rfind('\n').map(|ix| ix + 1).unwrap_or(0);
+    (line, text[start..at].chars().count())
+}
+
+/// 在光标处插入（可以是多行文本），光标停在插入内容之后。
+fn rule_insert(text: &mut String, cursor: &mut (usize, usize), typed: &str) {
+    let at = rule_offset(text, cursor.0, cursor.1);
+    text.insert_str(at, typed);
+    *cursor = rule_line_col(text, at + typed.len());
+}
+
+/// 退格：行首再退就把上一行和这一行接起来（和任何编辑器一样）。
+fn rule_backspace(text: &mut String, cursor: &mut (usize, usize)) {
+    let at = rule_offset(text, cursor.0, cursor.1);
+    if at == 0 {
+        return;
+    }
+    let prev = text[..at]
+        .char_indices()
+        .last()
+        .map(|(ix, _)| ix)
+        .unwrap_or(0);
+    text.replace_range(prev..at, "");
+    *cursor = rule_line_col(text, prev);
+}
+
+/// 删除键：行尾再删就把下一行接上来。
+fn rule_delete(text: &mut String, cursor: &mut (usize, usize)) {
+    let at = rule_offset(text, cursor.0, cursor.1);
+    let Some(ch) = text[at..].chars().next() else {
+        return;
+    };
+    text.replace_range(at..at + ch.len_utf8(), "");
+    *cursor = rule_line_col(text, at);
+}
+
+/// 方向键：左右在行内走，跨越行首 / 行尾就到上一行末 / 下一行首；
+/// 上下换行、尽量保住列号，`allow_lines = false` 时（单行字段）什么都不做。
+fn rule_move(text: &str, cursor: &mut (usize, usize), key: &str, allow_lines: bool) {
+    let (line, col) = *cursor;
+    let lines = text.split('\n').count();
+    let line_len = |ix: usize| {
+        let (start, end) = rule_line_span(text, ix);
+        text[start..end].chars().count()
+    };
+    match key {
+        "left" => {
+            if col > 0 {
+                *cursor = (line, col - 1);
+            } else if allow_lines && line > 0 {
+                *cursor = (line - 1, line_len(line - 1));
+            }
+        }
+        "right" => {
+            if col < line_len(line) {
+                *cursor = (line, col + 1);
+            } else if allow_lines && line + 1 < lines {
+                *cursor = (line + 1, 0);
+            }
+        }
+        "up" if allow_lines && line > 0 => {
+            *cursor = (line - 1, col.min(line_len(line - 1)));
+        }
+        "down" if allow_lines && line + 1 < lines => {
+            *cursor = (line + 1, col.min(line_len(line + 1)));
+        }
+        "home" => *cursor = (line, 0),
+        "end" => *cursor = (line, line_len(line)),
+        _ => {}
+    }
 }
 
 /// 右键菜单：记下弹出位置、作用的那一行，以及**点在左半栏还是右半栏**。
@@ -852,6 +1032,9 @@ struct Tab {
     grid_cols: Vec<f32>,
     /// 这套列宽是哪份文件的（空格 = 还没量）。文件一换列宽就得重新按内容量。
     grid_cols_rel: String,
+    /// 上次离开这个标签时的扫描结果（内存里，不落盘）：切回来直接铺上，
+    /// 目录树 / 展开状态 / 结论都是原样，不再重扫一遍盘。F5 才重新比较。
+    cache: Option<DirSession>,
 }
 
 impl Tab {
@@ -933,9 +1116,9 @@ struct Fcmp {
     pins: Vec<(usize, usize)>,
     /// 点了第一行、等着点第二行的「手动对齐」暂存位。
     pin_pick: Option<(Side, usize)>,
-    /// 目录表格的附加列：扩展名、CRC（默认只显示 名称 / 大小 / 修改时间）。
+    /// 目录表格的附加列：扩展名（默认开，扫目录时一眼能看出文件类型；
+    /// CRC / 摘要列已经撤掉——判定已经按内容算过，把校验值摆一列只会挤窄名字）。
     show_ext: bool,
-    show_crc: bool,
     /// 目录列表的扁平视图：不展开树，把所有文件按相对路径铺成一列（BC 的 Flat View）。
     flat: bool,
     /// 后台扫描已经数到多少项（扫描 / 校验进度，状态行用它显示「还活着」）。
@@ -986,8 +1169,11 @@ struct Fcmp {
     last_row_click: Option<(std::time::Instant, usize, Side)>,
     /// 名称过滤框是否处于输入状态。
     filtering: bool,
-    /// 名称过滤框的内容（大小写不敏感的子串匹配）。
+    /// 过滤规则（通配），一行一条；`pattern::Patterns` 认空格 / 逗号 / 分号 / 换行当分隔符，
+    /// 所以老的「一行空格隔开」照样能读，新的写法是可以一行一条地改。
     filter_text: String,
+    /// 过滤弹层里的光标（行号, 该行内的字符列）：多行规则编辑靠它定位。
+    filter_cursor: (usize, usize),
     /// 过滤框的用法：`false` = 命中就排除（默认，gitignore 的读法），
     /// `true` = 只看命中（白名单：写了 `*.rs` 就只留 rs）。
     filter_include: bool,
@@ -1014,8 +1200,8 @@ struct Fcmp {
     show_sessions: bool,
     /// 会话面板里正在给当前比较起名字。
     naming: bool,
-    /// 正在改名的那条会话（主页 / 会话面板共用 `name_text` 当输入缓冲）。
-    renaming: Option<String>,
+    /// 会话编辑表单：名字、两侧路径、过滤规则一起改（`None` = 没开）。
+    session_form: Option<SessionForm>,
     name_text: String,
     /// 主页会话列表里被收起的组（组名：「已加星」「今天」「昨天」「2026-12-13」）。只在内存里，不落盘。
     home_closed: std::collections::HashSet<String>,
@@ -1282,8 +1468,7 @@ impl Fcmp {
             sheet_counts_key: String::new(),
             pins: Vec::new(),
             pin_pick: None,
-            show_ext: false,
-            show_crc: false,
+            show_ext: true,
             flat: false,
             scan_progress: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             cancel_scan: None,
@@ -1296,7 +1481,7 @@ impl Fcmp {
             token: 0,
             preselect: None,
             view: View::Dir,
-            filter: Filter::All,
+            filter: Filter::default(),
             filter_menu: None,
             lang_override: None,
             lang_menu: None,
@@ -1310,6 +1495,7 @@ impl Fcmp {
             last_row_click: None,
             filtering: false,
             filter_text: String::new(),
+            filter_cursor: (0, 0),
             filter_include: false,
             ops: Ops::persistent(),
             preview: None,
@@ -1323,7 +1509,7 @@ impl Fcmp {
             home: false,
             show_sessions: false,
             naming: false,
-            renaming: None,
+            session_form: None,
             name_text: String::new(),
             home_closed: std::collections::HashSet::new(),
             line_filter: LineFilter::All,
@@ -1491,6 +1677,8 @@ impl Fcmp {
                     rules: rec.rules.clone().unwrap_or_default(),
                     grid_cols: rec.grid_cols.clone(),
                     grid_cols_rel: rec.grid_cols_rel.clone(),
+                    // 重启回来是另一进程的事：没有内存里的扫描结果，切到这个标签要正常扫。
+                    cache: None,
                 })
                 .collect();
             app.active = app.saved.tab.min(app.tabs.len().saturating_sub(1));
@@ -1982,6 +2170,8 @@ impl Fcmp {
             rules: self.current_rules(),
             grid_cols: self.grid_cols.clone(),
             grid_cols_rel: self.grid_cols_rel.clone(),
+            // 扫描结果是「这一次比较的内存态」，只留给切回来时复用，不落盘。
+            cache: self.session.clone(),
         };
         if let Some(slot) = self.tabs.get_mut(self.active) {
             *slot = tab;
@@ -2042,6 +2232,19 @@ impl Fcmp {
         self.pending_expanded = tab.expanded.clone();
         if self.left_path.trim().is_empty() && self.right_path.trim().is_empty() {
             self.status = "填写左右路径后按回车或点「比较」".into();
+            self.persist();
+            cx.notify();
+        } else if let Some(cached) = tab.cache.clone() {
+            // 这个标签上次的结果还在内存里：直接铺回去，展开状态、选中行、结论都是原样。
+            // 切标签只是一个视图动作，不该顺带重扫一遍盘——要重扫是用户按 F5 的事，
+            // 或者由外部改动探测（每 2 秒的指纹比对）来触发。
+            self.session = Some(cached);
+            self.expanded = tab.expanded.iter().cloned().collect();
+            self.pending_expanded.clear();
+            self.busy = false;
+            self.rebuild_rows();
+            self.refresh_stamp();
+            self.status = "已切回这个标签：沿用上次的比较结果，F5 才重新比较".into();
             self.persist();
             cx.notify();
         } else {
@@ -2200,11 +2403,17 @@ impl Fcmp {
     // ====================================================================
     fn filter_box(&self, cx: &mut Context<Self>) -> AnyElement {
         let active = self.filtering;
-        let empty = self.filter_text.is_empty();
-        let shown = if empty {
-            "文件过滤（通配）…".to_string()
-        } else {
-            self.filter_text.clone()
+        let rules: Vec<&str> = rule_lines(&self.filter_text)
+            .into_iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .collect();
+        let empty = rules.is_empty();
+        // 一行一条的规则在按钮里放不下：显示第一条 + 还有几条，点开就能逐行改。
+        let shown = match (rules.first(), rules.len()) {
+            (None, _) => "文件过滤（通配）…".to_string(),
+            (Some(first), 1) => first.to_string(),
+            (Some(first), n) => format!("{first}  +{} 条", n - 1),
         };
         div()
             .id("filter-box")
@@ -2266,6 +2475,7 @@ impl Fcmp {
                             MouseButton::Left,
                             cx.listener(|this, _event, window, cx| {
                                 this.filter_text.clear();
+                                this.filter_cursor = (0, 0);
                                 this.filtering = true;
                                 this.rebuild_rows();
                                 this.persist();
@@ -2280,6 +2490,10 @@ impl Fcmp {
                 cx.listener(|this, _event, window, cx| {
                     this.filtering = true;
                     this.editing = None;
+                    // 光标落到最后一条规则的末尾：点开就能接着写。
+                    let line = rule_lines(&this.filter_text).len().saturating_sub(1);
+                    let end = rule_line_span(&this.filter_text, line).1;
+                    this.filter_cursor = rule_line_col(&this.filter_text, end);
                     window.focus(&this.focus);
                     cx.notify();
                 }),
@@ -2319,20 +2533,120 @@ impl Fcmp {
             .into_any_element()
     }
 
-    /// 名称过滤的弹出输入框（r36）：工具栏里那个「过滤名称」只是一枚按钮，
-    /// 点开这个浮层才真正输入，回车确认、Esc 关闭。
+    /// 过滤规则弹层：一行一条，直接改、改完立刻重扫。
+    /// 右上角 `×`、点弹层外面、「完成」三个出口都能关（不再只能靠 Esc）。
     fn filter_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
-        let empty = self.filter_text.is_empty();
         let include = self.filter_include;
-        let shown = if empty {
-            if include {
-                "只留匹配项（*.rs、**/src）".to_string()
+        let lines: Vec<String> = rule_lines(&self.filter_text)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        let active = self.filter_cursor.0.min(lines.len().saturating_sub(1));
+        let mut list = div().flex().flex_col().gap_1();
+        for (ix, line) in lines.iter().enumerate() {
+            let focused = ix == active;
+            let chars: Vec<char> = line.chars().collect();
+            let col = if focused {
+                self.filter_cursor.1.min(chars.len())
             } else {
-                "通配片段，写了就排除（*.bak、/build）".to_string()
+                chars.len()
+            };
+            let before: String = chars[..col].iter().collect();
+            let after: String = chars[col..].iter().collect();
+            let mut body = div()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(rgb(if line.trim().is_empty() { DIM } else { FG }));
+            if line.trim().is_empty() {
+                body = body.child(SharedString::from(
+                    "新规则：*.bak、/build、!keep.txt、size>1M…".to_string(),
+                ));
+            } else {
+                if !before.is_empty() {
+                    body = body.child(SharedString::from(before));
+                }
+                if focused {
+                    body = body.child(div().text_color(rgb(ACCENT)).child("▏"));
+                }
+                if !after.is_empty() {
+                    body = body.child(SharedString::from(after));
+                }
             }
-        } else {
-            self.filter_text.clone()
-        };
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("filter-rule-{ix}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if focused { ACCENT } else { BORDER }))
+                    .bg(rgb(if focused { FIELD_ACTIVE } else { FIELD }))
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            let at = chars.len();
+                            move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.filtering = true;
+                                this.filter_cursor = (ix, at);
+                                window.focus(&this.focus);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(SharedString::from(format!("{}", ix + 1))),
+                    )
+                    .child(div().flex_1().min_w_0().overflow_hidden().child(body))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("filter-rule-del-{ix}")))
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded_sm()
+                            .text_color(rgb(DIM))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                            .child("×")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _event, window, cx| {
+                                    cx.stop_propagation();
+                                    let mut kept: Vec<String> = rule_lines(&this.filter_text)
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(row, _)| *row != ix)
+                                        .map(|(_, line)| line.to_string())
+                                        .collect();
+                                    if kept.is_empty() {
+                                        kept.push(String::new());
+                                    }
+                                    this.filter_text = kept.join("\n");
+                                    let line = ix.min(kept.len() - 1);
+                                    this.filter_cursor = (line, 0);
+                                    this.filtering = true;
+                                    this.rebuild_rows();
+                                    this.persist();
+                                    window.focus(&this.focus);
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            );
+        }
+
         div()
             .absolute()
             .top_0()
@@ -2342,18 +2656,17 @@ impl Fcmp {
             .flex()
             .flex_col()
             .items_center()
-            .pt(px(110.0))
+            .pt(px(96.0))
+            // 点弹层外面 = 关闭（规则早就在改的时候生效了，关掉只是收起窗口）。
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _event, window, cx| {
-                    this.filtering = true;
-                    window.focus(&this.focus);
-                    cx.notify();
+                cx.listener(|this, _event, _window, cx| {
+                    this.close_filter_box(cx);
                 }),
             )
             .child(
                 div()
-                    .w(px(560.0))
+                    .w(px(620.0))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -2362,46 +2675,572 @@ impl Fcmp {
                     .border_1()
                     .border_color(rgb(ACCENT))
                     .bg(rgb(PANEL))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_sm().text_color(rgb(FG)).child("文件过滤（通配）"))
-                            // 两枚药丸：排除匹配（默认，gitignore 读法）/ 只看匹配（白名单）。
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(self.filter_mode_pill(false, "排除匹配", cx))
-                                    .child(self.filter_mode_pill(true, "只看匹配", cx)),
-                            ),
+                    // 点弹层自己不穿透到「关闭」。
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _event, _window, cx| {
+                            cx.stop_propagation();
+                        }),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(FIELD))
-                            .text_sm()
-                            .text_color(rgb(if empty { DIM } else { FG }))
-                            .child(SharedString::from(shown)),
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(FG))
+                                            .child("文件过滤（通配）· 一行一条"),
+                                    )
+                                    .child(div().text_xs().text_color(rgb(DIM)).child(
+                                        SharedString::from(format!("{} 条", lines.len())),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    // 两枚药丸：排除匹配（默认，gitignore 读法）/ 只看匹配（白名单）。
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(self.filter_mode_pill(false, "排除匹配", cx))
+                                            .child(self.filter_mode_pill(true, "只看匹配", cx)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("filter-close")
+                                            .px_1()
+                                            .rounded_sm()
+                                            .text_color(rgb(DIM))
+                                            .cursor_pointer()
+                                            .hover(|style| {
+                                                style.bg(rgb(0x2a2f38)).text_color(rgb(FG))
+                                            })
+                                            .child("×")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _event, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.close_filter_box(cx);
+                                                }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("filter-rules")
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .max_h(px(320.0))
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("filter-add-rule")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .text_xs()
+                                    .text_color(rgb(FG))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(0x2a2f38)))
+                                    .child("+ 新增一行")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, window, cx| {
+                                            cx.stop_propagation();
+                                            let line = rule_lines(&this.filter_text).len();
+                                            this.filter_text.push('\n');
+                                            this.filter_cursor = (line, 0);
+                                            this.filtering = true;
+                                            this.rebuild_rows();
+                                            window.focus(&this.focus);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("filter-done")
+                                    .flex_shrink_0()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(ACCENT))
+                                    .text_xs()
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .child("完成")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_filter_box(cx);
+                                        }),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(DIM))
                             .child(if include {
-                                "回车确认 · Esc 关闭 · 空格分隔多条 · 这档只留命中的行（目录按祖先自动补回）· ! 开头剔除 · 也认 size>1M / newer:7d"
+                                "↑↓ 换行 · ←→ 走光标 · Enter 换行 · Ctrl+Enter / Esc 关闭 · 这档只留命中的行（目录按祖先自动补回）· ! 开头剔除 · 也认 size>1M / newer:7d"
                             } else {
-                                "回车确认 · Esc 关闭 · 空格分隔多条 · 这档命中就排除 · ! 开头放回 · 支持 size>1M、newer:7d、older:30d · 右键「排除」自动加规则"
+                                "↑↓ 换行 · ←→ 走光标 · Enter 换行 · Ctrl+Enter / Esc 关闭 · 这档命中就排除 · ! 开头放回 · 支持 size>1M、newer:7d、older:30d · 右键「排除」自动加一行"
                             }),
                     ),
+            )
+            .into_any_element()
+    }
+
+    /// 收起过滤弹层：按当前规则重扫一次，把规则和用法一起存盘。
+    fn close_filter_box(&mut self, cx: &mut Context<Self>) {
+        if !self.filtering {
+            return;
+        }
+        self.filtering = false;
+        // 全是空行等于没规则，顺手清干净，工具栏那枚按钮才会回到占位文案。
+        if self
+            .filter_text
+            .split('\n')
+            .all(|line| line.trim().is_empty())
+        {
+            self.filter_text.clear();
+        }
+        self.filter_cursor = (0, 0);
+        self.rebuild_rows();
+        self.persist();
+        cx.notify();
+    }
+
+    /// 会话编辑弹层：名字 / 两侧路径 / 过滤规则（一行一条）一起改。
+    /// 会话是「一对路径 + 一套规则」的记录，三样都能改才算真的编辑会话。
+    fn session_form_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows = div().flex().flex_col().gap_2().p_4();
+        rows = rows
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().text_color(rgb(FG)).child("编辑会话"))
+                            .child(div().text_xs().text_color(rgb(DIM)).child(
+                                "名字、两侧路径、过滤规则都能改；改完回车应用，当前这对会按新设置重扫",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("session-form-close")
+                            .px_1()
+                            .rounded_sm()
+                            .text_color(rgb(DIM))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                            .child("×")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.session_form = None;
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            )
+            .child(self.session_field_row(
+                0,
+                "名称",
+                "留空 = 按两侧文件夹名自动取名",
+                cx,
+            ))
+            .child(self.session_field_row(1, "左侧", "左边要比的目录或文件", cx))
+            .child(self.session_field_row(2, "右侧", "右边要比的目录或文件", cx))
+            .child(self.session_filter_rows(cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("session-form-cancel")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                            .child("取消")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.session_form = None;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("session-form-apply")
+                            .flex_shrink_0()
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(ACCENT))
+                            .text_xs()
+                            .text_color(rgb(0xffffff))
+                            .cursor_pointer()
+                            .child("应用")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.commit_session_form(cx);
+                                }),
+                            ),
+                    ),
+            )
+            .child(div().text_xs().text_color(rgb(DIM)).child(
+                "Tab 换段 · ↑↓ 换段（规则里换行）· Enter 应用 · Esc 取消 · 规则一行一条，! 开头是放回，也认 size>1M / newer:7d",
+            ));
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(gpui::black().opacity(0.45))
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(72.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.session_form = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(680.0))
+                    .max_h(px(620.0))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(ACCENT))
+                    .bg(rgb(PANEL))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _event, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(rows),
+            )
+            .into_any_element()
+    }
+
+    /// 会话表单里的一条单行字段：点一下就把光标放进去（放行尾），输入走 `session_form_key`。
+    fn session_field_row(
+        &self,
+        field: usize,
+        label: &str,
+        hint: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(form) = self.session_form.as_ref() else {
+            return div().into_any_element();
+        };
+        let focused = form.field == field;
+        let (text, cursor) = match field {
+            0 => (&form.name, form.cursors[0]),
+            1 => (&form.left, form.cursors[1]),
+            _ => (&form.right, form.cursors[2]),
+        };
+        let chars: Vec<char> = text.chars().collect();
+        let col = if focused {
+            cursor.1.min(chars.len())
+        } else {
+            chars.len()
+        };
+        let before: String = chars[..col].iter().collect();
+        let after: String = chars[col..].iter().collect();
+        let mut body = div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .whitespace_nowrap()
+            .text_xs()
+            .text_color(rgb(if text.is_empty() { DIM } else { FG }));
+        if text.is_empty() {
+            body = body.child(SharedString::from(hint.to_string()));
+        } else {
+            if !before.is_empty() {
+                body = body.child(SharedString::from(before));
+            }
+            if focused {
+                body = body.child(div().text_color(rgb(ACCENT)).child("▏"));
+            }
+            if !after.is_empty() {
+                body = body.child(SharedString::from(after));
+            }
+        }
+        div()
+            .id(SharedString::from(format!("session-form-field-{field}")))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(if focused { ACCENT } else { BORDER }))
+            .bg(rgb(if focused { FIELD_ACTIVE } else { FIELD }))
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(form) = this.session_form.as_mut() {
+                        form.field = field;
+                        let text = match field {
+                            0 => form.name.clone(),
+                            1 => form.left.clone(),
+                            _ => form.right.clone(),
+                        };
+                        form.cursors[field.min(3)] = rule_line_col(&text, text.len());
+                    }
+                    window.focus(&this.focus);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(52.0))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(label.to_string())),
+            )
+            .child(div().flex_1().min_w_0().overflow_hidden().child(body))
+            .into_any_element()
+    }
+
+    /// 会话表单里的过滤规则区：一行一条，行尾 × 删掉这条，底下 + 加一条。
+    fn session_filter_rows(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(form) = self.session_form.as_ref() else {
+            return div().into_any_element();
+        };
+        let focused = form.field == 3;
+        let lines: Vec<String> = rule_lines(&form.filter)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        let active = form.cursors[3].0.min(lines.len().saturating_sub(1));
+        let mut list = div().flex().flex_col().gap_1();
+        for (ix, line) in lines.iter().enumerate() {
+            let hot = focused && ix == active;
+            let chars: Vec<char> = line.chars().collect();
+            let col = if hot {
+                form.cursors[3].1.min(chars.len())
+            } else {
+                chars.len()
+            };
+            let before: String = chars[..col].iter().collect();
+            let after: String = chars[col..].iter().collect();
+            let mut body = div()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(rgb(if line.trim().is_empty() { DIM } else { FG }));
+            if line.trim().is_empty() {
+                body = body.child(SharedString::from(
+                    "新规则：*.bak、/build、!keep.txt、size>1M…".to_string(),
+                ));
+            } else {
+                if !before.is_empty() {
+                    body = body.child(SharedString::from(before));
+                }
+                if hot {
+                    body = body.child(div().text_color(rgb(ACCENT)).child("▏"));
+                }
+                if !after.is_empty() {
+                    body = body.child(SharedString::from(after));
+                }
+            }
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("session-form-rule-{ix}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if hot { ACCENT } else { BORDER }))
+                    .bg(rgb(if hot { FIELD_ACTIVE } else { FIELD }))
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            let at = chars.len();
+                            move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(form) = this.session_form.as_mut() {
+                                    form.field = 3;
+                                    form.cursors[3] = (ix, at);
+                                }
+                                window.focus(&this.focus);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(SharedString::from(format!("{}", ix + 1))),
+                    )
+                    .child(div().flex_1().min_w_0().overflow_hidden().child(body))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("session-form-rule-del-{ix}")))
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded_sm()
+                            .text_color(rgb(DIM))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
+                            .child("×")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _event, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(form) = this.session_form.as_mut() {
+                                        let mut kept: Vec<String> = rule_lines(&form.filter)
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(row, _)| *row != ix)
+                                            .map(|(_, line)| line.to_string())
+                                            .collect();
+                                        if kept.is_empty() {
+                                            kept.push(String::new());
+                                        }
+                                        form.filter = kept.join("\n");
+                                        form.field = 3;
+                                        form.cursors[3] = (ix.min(kept.len() - 1), 0);
+                                    }
+                                    window.focus(&this.focus);
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(52.0))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child("过滤"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x8a93a0))
+                            .child(SharedString::from(if self.filter_include {
+                                "只看匹配 · 一行一条".to_string()
+                            } else {
+                                "排除匹配 · 一行一条".to_string()
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("session-form-add-rule")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .text_xs()
+                            .text_color(rgb(FG))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x2a2f38)))
+                            .child("+ 新增一行")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(form) = this.session_form.as_mut() {
+                                        let line = rule_lines(&form.filter).len();
+                                        form.filter.push('\n');
+                                        form.field = 3;
+                                        form.cursors[3] = (line, 0);
+                                    }
+                                    window.focus(&this.focus);
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("session-form-rules")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .max_h(px(170.0))
+                    .overflow_y_scroll()
+                    .child(list),
             )
             .into_any_element()
     }
@@ -3290,6 +4129,7 @@ impl Fcmp {
             rules: self.current_rules(),
             grid_cols: Vec::new(),
             grid_cols_rel: String::new(),
+            cache: None,
         });
         self.active = self.tabs.len() - 1;
         self.reset_compare();
@@ -9621,7 +10461,7 @@ impl Fcmp {
                         "工作簿：上一张 / 下一张工作表",
                         "Ctrl+PgUp / Ctrl+PgDn（或点顶上标签）",
                     ),
-                    ("重新扫描这一对", "F5"),
+                    ("重新扫描这一对", "F5（切标签不会重扫，沿用上次结果）"),
                     ("左右对调", "Ctrl+U"),
                     ("关掉弹层 / 取消确认", "Esc"),
                     ("键位速查", "F1"),
@@ -9642,6 +10482,10 @@ impl Fcmp {
                 "鼠标",
                 &[
                     ("这一段写到右 / 左", "差异段首行行首的 → / ←"),
+                    (
+                        "把多出来的那一行删掉",
+                        "只有一侧有内容时，空着那侧行首的 → / ←（等于删对面这行）",
+                    ),
                     ("打开文件比较 / 展开目录", "双击目录里的行"),
                     (
                         "排除 / 复制路径 / 在本侧改名…",
@@ -10472,6 +11316,7 @@ impl Fcmp {
                         rules: self.current_rules(),
                         grid_cols: Vec::new(),
                         grid_cols_rel: String::new(),
+                        cache: None,
                     });
                     self.active = self.tabs.len() - 1;
                     self.reset_compare();
@@ -10515,6 +11360,7 @@ impl Fcmp {
                     pins: Vec::new(),
                     rules: self.current_rules(),
                     grid_cols: Vec::new(),
+                    cache: None,
                     grid_cols_rel: String::new(),
                 });
                 self.active = self.tabs.len() - 1;
@@ -10558,16 +11404,6 @@ impl Fcmp {
             .touch_pair(&left, &right, store::now_secs(), self.current_rules());
     }
 
-    /// 当前这对路径在会话列表里的名字（自动保存过就一定有记录），用于「给当前比较命名」时回填。
-    fn current_session_name(&self) -> String {
-        let left = self.left_path.trim();
-        let right = self.right_path.trim();
-        self.saved
-            .find_pair(left, right)
-            .map(|item| item.name.clone())
-            .unwrap_or_default()
-    }
-
     fn save_current_session(&mut self, name: String, cx: &mut Context<Self>) {
         let left = self.left_path.trim().to_string();
         let right = self.right_path.trim().to_string();
@@ -10602,23 +11438,154 @@ impl Fcmp {
         cx.notify();
     }
 
-    /// 提交会话改名：回车和「改名」按钮都走这里，留空回到按路径自动取名。
-    fn commit_rename(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.renaming.take() else {
+    /// 打开某条会话的编辑表单：名字、两侧路径、过滤规则一起带出来。
+    fn open_session_form(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.saved.sessions.iter().find(|item| item.id == id) else {
             return;
         };
-        let name = self.name_text.clone();
+        let filter = session
+            .rules
+            .as_ref()
+            .map(|rules| rules.filter.clone())
+            .unwrap_or_else(|| self.filter_text.clone());
+        let mut form = SessionForm {
+            id: session.id.clone(),
+            name: session.name.clone(),
+            left: session.left.clone(),
+            right: session.right.clone(),
+            filter,
+            field: 0,
+            cursors: [(0, 0); 4],
+        };
+        form.cursors[0] = rule_line_col(&form.name, form.name.len());
+        form.cursors[1] = rule_line_col(&form.left, form.left.len());
+        form.cursors[2] = rule_line_col(&form.right, form.right.len());
+        form.cursors[3] = rule_line_col(&form.filter, form.filter.len());
+        self.session_form = Some(form);
+        self.naming = false;
         self.name_text.clear();
-        self.saved.rename_session(&id, &name);
-        self.persist();
-        let title = self
+        cx.notify();
+    }
+
+    /// 会话编辑表单的按键：Tab 换段、Enter 应用（规则段里 Enter 换行）、Esc 取消。
+    fn session_form_key(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) {
+        let Some(mut form) = self.session_form.clone() else {
+            return;
+        };
+        let control = keystroke.modifiers.control || keystroke.modifiers.alt;
+        match keystroke.key.as_str() {
+            "escape" => {
+                self.session_form = None;
+                cx.notify();
+            }
+            "tab" => {
+                let step = if keystroke.modifiers.shift { 3 } else { 1 };
+                form.field = (form.field + step) % 4;
+                self.session_form = Some(form);
+                cx.notify();
+            }
+            "enter" => {
+                if form.multiline() && !control {
+                    form.insert("\n");
+                    self.session_form = Some(form);
+                    cx.notify();
+                } else {
+                    self.session_form = Some(form);
+                    self.commit_session_form(cx);
+                }
+            }
+            "up" | "down" if !form.multiline() => {
+                // 单行段里上下键照旧换段，手不用离开方向键。
+                let step = if keystroke.key == "up" { 3 } else { 1 };
+                form.field = (form.field + step) % 4;
+                self.session_form = Some(form);
+                cx.notify();
+            }
+            "backspace" => {
+                form.backspace();
+                self.session_form = Some(form);
+                cx.notify();
+            }
+            "delete" => {
+                form.delete();
+                self.session_form = Some(form);
+                cx.notify();
+            }
+            "left" | "right" | "up" | "down" | "home" | "end" => {
+                form.mv(&keystroke.key);
+                self.session_form = Some(form);
+                cx.notify();
+            }
+            _ => {
+                if control {
+                    return;
+                }
+                if let Some(text) = typed_text(keystroke) {
+                    form.insert(&text);
+                    self.session_form = Some(form);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// 提交会话编辑：名字 / 两侧路径 / 过滤规则写回会话条目；
+    /// 如果改的就是当前打开的这一对，路径变了就重开比较，只改过滤就原地重扫。
+    fn commit_session_form(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.session_form.clone() else {
+            return;
+        };
+        let left = form.left.trim().to_string();
+        let right = form.right.trim().to_string();
+        if left.is_empty() || right.is_empty() {
+            self.status = "两侧路径都要填：左边和右边".into();
+            self.session_form = Some(form);
+            cx.notify();
+            return;
+        }
+        // 行尾多余的空行不算规则，顺手去掉；中间空行留着（空行本来就跳过）。
+        let filter = form.filter.trim_end().to_string();
+        let open_left = self.left_path.trim().to_string();
+        let open_right = self.right_path.trim().to_string();
+        let fallback = self.current_rules();
+        let Some(item) = self
             .saved
             .sessions
-            .iter()
-            .find(|item| item.id == id)
-            .map(|item| item.title())
-            .unwrap_or_default();
-        self.status = format!("会话改名为「{title}」").into();
+            .iter_mut()
+            .find(|session| session.id == form.id)
+        else {
+            self.session_form = None;
+            cx.notify();
+            return;
+        };
+        let was_open = item.left == open_left && item.right == open_right;
+        item.name = form.name.trim().to_string();
+        item.left = left.clone();
+        item.right = right.clone();
+        let mut rules = item.rules.clone().unwrap_or(fallback);
+        rules.filter = filter.clone();
+        item.rules = Some(rules);
+        let title = item.title();
+        self.session_form = None;
+        self.persist();
+        let mut note = format!("会话「{title}」已更新");
+        if was_open {
+            let moved = left != open_left || right != open_right;
+            self.left_path = left;
+            self.right_path = right;
+            self.filter_text = filter;
+            self.filter_cursor = (0, 0);
+            if moved {
+                self.sync_tab();
+                self.reset_compare();
+                self.start_scan(cx);
+                note.push_str("，已按新路径重开比较");
+            } else {
+                self.rebuild_rows();
+                note.push_str("，已按新规则重扫");
+            }
+        }
+        self.status = note.into();
         cx.notify();
     }
 
@@ -10655,6 +11622,7 @@ impl Fcmp {
             pins: Vec::new(),
             rules: rules.clone(),
             grid_cols: Vec::new(),
+            cache: None,
             grid_cols_rel: String::new(),
         });
         self.active = self.tabs.len() - 1;
@@ -11891,29 +12859,9 @@ impl Fcmp {
             return;
         }
 
-        // 会话改名：和「保存当前比较」共用 `name_text` 当输入框。
-        if self.renaming.is_some() {
-            match keystroke.key.as_str() {
-                "enter" => return self.commit_rename(cx),
-                "escape" => {
-                    self.renaming = None;
-                    self.name_text.clear();
-                    cx.notify();
-                    return;
-                }
-                "backspace" => {
-                    self.name_text.pop();
-                    cx.notify();
-                    return;
-                }
-                _ => {
-                    if let Some(text) = typed_text(keystroke) {
-                        self.name_text.push_str(&text);
-                        cx.notify();
-                    }
-                    return;
-                }
-            }
+        // 会话编辑表单：名字 / 两侧路径 / 过滤规则，Tab 换段、Enter 应用、Esc 取消。
+        if self.session_form.is_some() {
+            return self.session_form_key(keystroke, cx);
         }
 
         // 会话面板：起名字的时候按键归输入框，否则只接 Esc 关闭。
@@ -11968,29 +12916,60 @@ impl Fcmp {
 
         // 过滤框输入中：只认自己的键。Ctrl+A 留给文本（不变成目录全选），
         // Ctrl+Z / Ctrl+Y 也不许穿到磁盘撤销上去（BUG-18）。
+        // 规则是「一行一条」：Enter 换行、↑↓ 走行、←→ / Home / End 走光标，
+        // 每次改动立刻重扫目录，不用关窗口才生效。
         if self.filtering {
-            match keystroke.key.as_str() {
-                "escape" | "enter" => {
+            let changed = match keystroke.key.as_str() {
+                "escape" => {
                     self.filtering = false;
-                    // 关闭时把规则与用法一起记下来，下次启动照旧。
                     self.persist();
                     cx.notify();
+                    return;
+                }
+                "enter" if keystroke.modifiers.control => {
+                    self.filtering = false;
+                    self.persist();
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    rule_insert(&mut self.filter_text, &mut self.filter_cursor, "\n");
+                    true
                 }
                 "backspace" => {
-                    self.filter_text.pop();
-                    self.rebuild_rows();
+                    rule_backspace(&mut self.filter_text, &mut self.filter_cursor);
+                    true
+                }
+                "delete" => {
+                    rule_delete(&mut self.filter_text, &mut self.filter_cursor);
+                    true
+                }
+                "left" | "right" | "up" | "down" | "home" | "end" => {
+                    rule_move(
+                        &self.filter_text,
+                        &mut self.filter_cursor,
+                        &keystroke.key,
+                        true,
+                    );
                     cx.notify();
+                    false
                 }
                 _ => {
                     if keystroke.modifiers.control || keystroke.modifiers.alt {
                         return;
                     }
-                    if let Some(text) = typed_text(keystroke) {
-                        self.filter_text.push_str(&text);
-                        self.rebuild_rows();
-                        cx.notify();
+                    match typed_text(keystroke) {
+                        Some(text) => {
+                            rule_insert(&mut self.filter_text, &mut self.filter_cursor, &text);
+                            true
+                        }
+                        None => false,
                     }
                 }
+            };
+            if changed {
+                self.rebuild_rows();
+                cx.notify();
             }
             return;
         }
@@ -13279,25 +14258,13 @@ impl Fcmp {
                 cx,
             ))
             .child(sep())
-            // 附加列开关：默认只显示 名称 / 大小 / 修改时间。
+            // 附加列开关：扩展名默认开；校验值列已撤（判定已经按内容算过）。
             .child(seg_text(
                 "扩展名",
                 "col-ext",
                 self.show_ext,
                 |this, cx| {
                     this.show_ext = !this.show_ext;
-                    cx.notify();
-                },
-                cx,
-            ))
-            .child(seg_text(
-                "CRC",
-                "col-crc",
-                self.show_crc,
-                |this, cx| {
-                    // 校验值在扫描时顺手算好了（逐块比的同时喂 CRC32），
-                    // 这里只负责显示/隐藏这一列，不再触发重扫。
-                    this.show_crc = !this.show_crc;
                     cx.notify();
                 },
                 cx,
@@ -14246,13 +15213,9 @@ impl Fcmp {
                                     MouseButton::Left,
                                     cx.listener({
                                         let id = id.clone();
-                                        let name = session.name.clone();
                                         move |this, _event, _window, cx| {
                                             cx.stop_propagation();
-                                            this.renaming = Some(id.clone());
-                                            this.naming = false;
-                                            this.name_text = name.clone();
-                                            cx.notify();
+                                            this.open_session_form(&id, cx);
                                         }
                                     }),
                                 ),
@@ -14503,83 +15466,6 @@ impl Fcmp {
                     .bg(rgb(PANEL))
                     .overflow_hidden()
                     .child(session_head)
-                    .when(self.renaming.is_some(), |panel| {
-                        panel.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_2()
-                                .bg(rgb(0x181c22))
-                                .border_b_1()
-                                .border_color(rgb(BORDER))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(rgb(ACCENT))
-                                        .bg(rgb(FIELD_ACTIVE))
-                                        .text_xs()
-                                        .text_color(rgb(if self.name_text.is_empty() {
-                                            DIM
-                                        } else {
-                                            FG
-                                        }))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .child(SharedString::from(if self.name_text.is_empty() {
-                                            "输入会话名，回车确认；留空回到自动命名".to_string()
-                                        } else {
-                                            format!("{}▏", self.name_text)
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("home-rename-ok")
-                                        .flex_shrink_0()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .bg(rgb(ACCENT))
-                                        .text_xs()
-                                        .text_color(rgb(FG))
-                                        .cursor_pointer()
-                                        .child("改名")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _event, _window, cx| {
-                                                this.commit_rename(cx)
-                                            }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("home-rename-cancel")
-                                        .flex_shrink_0()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .text_xs()
-                                        .text_color(rgb(DIM))
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
-                                        .child("取消")
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _event, _window, cx| {
-                                                this.renaming = None;
-                                                this.name_text.clear();
-                                                cx.notify();
-                                            }),
-                                        ),
-                                ),
-                        )
-                    })
                     .child(if sessions.is_empty() {
                         div()
                             .px_3()
@@ -14960,13 +15846,9 @@ impl Fcmp {
                                 MouseButton::Left,
                                 cx.listener({
                                     let id = id.clone();
-                                    let name = session.name.clone();
                                     move |this, _event, _window, cx| {
                                         cx.stop_propagation();
-                                        this.renaming = Some(id.clone());
-                                        this.naming = false;
-                                        this.name_text = name.clone();
-                                        cx.notify();
+                                        this.open_session_form(&id, cx);
                                     }
                                 }),
                             ),
@@ -15006,10 +15888,10 @@ impl Fcmp {
                 .border_b_1()
                 .border_color(rgb(BORDER))
                 .child(div().flex_1().text_sm().text_color(rgb(FG)).child("会话"));
-            if !self.naming && self.renaming.is_none() {
+            if !self.naming {
                 head = head.child(
                     div()
-                        .id("session-save")
+                        .id("session-edit")
                         .px_2()
                         .py_0p5()
                         .rounded_md()
@@ -15017,14 +15899,24 @@ impl Fcmp {
                         .text_xs()
                         .text_color(rgb(FG))
                         .cursor_pointer()
-                        .child("给当前比较命名")
+                        .child("编辑会话")
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _event, _window, cx| {
-                                // 自动保存后这条只用来改名：先带出已有名字，方便直接改。
-                                this.naming = true;
-                                this.name_text = this.current_session_name();
-                                cx.notify();
+                                // 名字、两侧路径、过滤规则一起改；当前这对还没进列表就先补一条。
+                                this.touch_session();
+                                let left = this.left_path.trim().to_string();
+                                let right = this.right_path.trim().to_string();
+                                let id = this
+                                    .saved
+                                    .find_pair(&left, &right)
+                                    .map(|item| item.id.clone());
+                                if let Some(id) = id {
+                                    this.open_session_form(&id, cx);
+                                } else {
+                                    this.status = "先把两侧路径都填上，再编辑会话".into();
+                                    cx.notify();
+                                }
                             }),
                         ),
                 );
@@ -15051,9 +15943,8 @@ impl Fcmp {
             head
         };
 
-        // 名字那一行：`naming` 是「给当前这对路径起名」，`renaming` 是「改某一条的名字」，
-        // 两种都在这条输入框里输入，确认时走不同分支。
-        let renaming = self.renaming.is_some();
+        // 名字那一行：在会话面板里给当前这对路径起名（`naming`）。
+        // 改名字 / 改路径 / 改过滤都走「编辑会话」弹层，这里只保留保存的一条快捷路。
         let editing = div()
             .flex()
             .items_center()
@@ -15079,11 +15970,7 @@ impl Fcmp {
                         rgb(FG)
                     })
                     .child(SharedString::from(if self.name_text.is_empty() {
-                        if renaming {
-                            "输入新名字，回车确认；留空回到自动命名".to_string()
-                        } else {
-                            "给这次比较起个名字，回车确认".to_string()
-                        }
+                        "给这次比较起个名字，回车确认".to_string()
                     } else {
                         format!("{}▏", self.name_text)
                     })),
@@ -15099,16 +15986,12 @@ impl Fcmp {
                     .text_xs()
                     .text_color(rgb(FG))
                     .cursor_pointer()
-                    .child(if renaming { "改名" } else { "保存" })
+                    .child("保存")
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| {
-                            if this.renaming.is_some() {
-                                this.commit_rename(cx);
-                            } else {
-                                let name = this.name_text.clone();
-                                this.save_current_session(name, cx);
-                            }
+                            let name = this.name_text.clone();
+                            this.save_current_session(name, cx);
                         }),
                     ),
             );
@@ -15121,7 +16004,6 @@ impl Fcmp {
                 cx.listener(|this, _event, _window, cx| {
                     this.show_sessions = false;
                     this.naming = false;
-                    this.renaming = None;
                     cx.notify();
                 }),
             )
@@ -15138,7 +16020,7 @@ impl Fcmp {
                     .shadow_lg()
                     .overflow_hidden()
                     .child(head)
-                    .when(self.naming || renaming, |panel| panel.child(editing))
+                    .when(self.naming, |panel| panel.child(editing))
                     .child(if rows.is_empty() {
                         div()
                             .px_3()
@@ -15502,21 +16384,17 @@ impl Fcmp {
     /// 目录视图：左右两栏对齐的表格（名称 / 大小 / 修改时间 ×2）。
     fn dir_table(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let show_ext = self.show_ext;
-        let show_crc = self.show_crc;
         // 两个半栏的宽度都由窗口宽度直接算出来（不是靠 flex 分配，也不随内容伸缩）：
         // 中线严格落在窗口正中，左右第 n 列关于中线镜像。
         let half_w = ((f32::from(window.viewport_size().width) - 1.0) / 2.0).max(320.0);
         // 每一列的 x 偏移都算成一个常量，行和表头都用同一组数、并且绝对定位摆放：
         // 不再让 flex 去「协商」宽度，两半栏就是同一套坐标镜像过去的，绝不可能错开。
-        // 半栏里「非名字」部分的总宽度：状态列 + 类型图标列 + 大小 + 修改时间（+ 可选扩展名/CRC），
+        // 半栏里「非名字」部分的总宽度：状态列 + 类型图标列 + 大小 + 修改时间（+ 可选扩展名），
         // 每段之间 8px 间隔，两端各留 2px。名字列拿走剩下的宽度。
         let mut fixed =
             2.0 + COL_STATUS + 8.0 + COL_TYPE + 8.0 + 8.0 + COL_SIZE + 8.0 + COL_TIME + 8.0;
         if show_ext {
             fixed += 8.0 + COL_EXT;
-        }
-        if show_crc {
-            fixed += 8.0 + COL_CRC;
         }
         let name_w = (half_w - fixed).max(90.0);
         let x_status = 2.0;
@@ -15531,11 +16409,6 @@ impl Fcmp {
             None
         };
         let x_time = x_size + COL_SIZE + 8.0;
-        let x_crc = if show_crc {
-            Some(x_time + COL_TIME + 8.0)
-        } else {
-            None
-        };
         // 表头与数据行用同一套列宽：左半栏、右半栏各一份，互相对齐。
         let header_half = |title: &str| -> AnyElement {
             let mut half = div()
@@ -15568,14 +16441,6 @@ impl Fcmp {
             if let Some(x) = x_ext {
                 half = half.child(at(x, COL_EXT, "扩展名", true));
             }
-            if let Some(x) = x_crc {
-                let sig = if self.content == ContentMode::Sha {
-                    "SHA-8"
-                } else {
-                    "CRC"
-                };
-                half = half.child(at(x, COL_CRC, sig, true));
-            }
             half.into_any_element()
         };
 
@@ -15594,15 +16459,22 @@ impl Fcmp {
             .into_any_element();
 
         let body = if self.rows.is_empty() {
+            // 目录视图默认只看差异：一个差异都没有时，别让人误以为「两侧都是空的」。
+            let empty_note = match (&self.session, self.filter) {
+                (None, _) => "还没有比较结果".to_string(),
+                (Some(session), filter) if session.left_total + session.right_total > 0 => format!(
+                    "当前筛选（{}）下没有行：两侧共左 {} 项 / 右 {} 项，切到「全部」可以看到它们",
+                    filter.label(),
+                    session.left_total,
+                    session.right_total
+                ),
+                _ => "两侧都没有内容".to_string(),
+            };
             div()
                 .p_4()
                 .text_sm()
                 .text_color(rgb(DIM))
-                .child(if self.session.is_some() {
-                    "两侧都没有内容"
-                } else {
-                    "还没有比较结果"
-                })
+                .child(empty_note)
                 .into_any_element()
         } else {
             uniform_list(
@@ -15618,7 +16490,7 @@ impl Fcmp {
                         let marked =
                             this.multi.len() > 1 && this.multi.iter().any(|one| one == &row.rel);
                         items.push(tree_row(
-                            ix, &row, selected, marked, show_ext, show_crc, half_w, name_w, cx,
+                            ix, &row, selected, marked, show_ext, half_w, name_w, cx,
                         ));
                     }
                     items
@@ -16764,7 +17636,7 @@ fn dir_type_block(row: &TreeRow, slot: usize, icon: &'static str, mark_color: u3
 }
 
 /// 目录视图的一行：左栏一格 + 右栏一格，两侧列宽一致
-/// （展开图标 / 类型图标 / 名称 / 扩展名 / 大小 / 修改时间 / CRC）。
+/// （展开图标 / 类型图标 / 名称 / 扩展名 / 大小 / 修改时间）。
 #[allow(clippy::too_many_arguments)]
 fn tree_row(
     index: usize,
@@ -16772,7 +17644,6 @@ fn tree_row(
     selected: bool,
     marked: bool,
     show_ext: bool,
-    show_crc: bool,
     half_w: f32,
     name_w: f32,
     cx: &mut Context<Fcmp>,
@@ -16791,11 +17662,9 @@ fn tree_row(
         color
     };
     let indent = px(row.depth as f32 * ROW_INDENT);
-    let name = SharedString::from(if row.is_dir && !row.open && row.children > 0 {
-        format!("{} （{} 项）", row.name, row.children)
-    } else {
-        row.name.clone()
-    });
+    // 名字就是名字：不再往后面挂「（N 项）」。那个数字要扫完整个子树才有，
+    // 又挤掉名字的宽度，对「哪边不一样」这件事没有帮助。
+    let name = SharedString::from(row.name.clone());
     let ext = SharedString::from(if row.is_dir {
         String::new()
     } else {
@@ -16826,30 +17695,6 @@ fn tree_row(
             .map(fc_core::fsutil::fmt_mtime)
             .unwrap_or_default(),
     );
-    // 「摘要」列：CRC 档显示 CRC32，SHA 档显示 SHA-256 的前 8 位；没算出来的
-    // 行（快速 / 二进制档、只在一侧、目录）统一写一个「—」，不留空白。
-    let left_sig = SharedString::from(match (&row.left_sha, row.left_crc) {
-        (Some(sha), _) => sha.clone(),
-        (None, Some(crc)) => format!("{crc:08X}"),
-        (None, None) => {
-            if row.is_dir {
-                String::new()
-            } else {
-                "—".to_string()
-            }
-        }
-    });
-    let right_sig = SharedString::from(match (&row.right_sha, row.right_crc) {
-        (Some(sha), _) => sha.clone(),
-        (None, Some(crc)) => format!("{crc:08X}"),
-        (None, None) => {
-            if row.is_dir {
-                String::new()
-            } else {
-                "—".to_string()
-            }
-        }
-    });
 
     // 「图标 + 名称」这一格的宽度：表头里是「类型列 + 间隔 + 名字列」，行里是同宽一格，
     // 每一列都用固定偏移绝对定位（和表头同一组常量）：层级缩进、某一侧没有文件，
@@ -16866,17 +17711,11 @@ fn tree_row(
         None
     };
     let x_time = x_size + COL_SIZE + 8.0;
-    let x_crc = if show_crc {
-        Some(x_time + COL_TIME + 8.0)
-    } else {
-        None
-    };
     let cell = |present: bool,
                 status: &'static str,
                 block: AnyElement,
                 size: &SharedString,
-                mtime: &SharedString,
-                crc: &SharedString|
+                mtime: &SharedString|
      -> AnyElement {
         let mut half = div()
             .relative()
@@ -16943,9 +17782,6 @@ fn tree_row(
         half = half
             .child(num(x_size, COL_SIZE, size))
             .child(num(x_time, COL_TIME, mtime));
-        if let Some(x) = x_crc {
-            half = half.child(num(x, COL_CRC, crc));
-        }
         half.into_any_element()
     };
 
@@ -16970,7 +17806,6 @@ fn tree_row(
             dir_type_block(row, index * 2, icon, mark_color),
             &left_size,
             &left_time,
-            &left_sig,
         ))
         .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(BORDER)))
         .child(cell(
@@ -16983,7 +17818,6 @@ fn tree_row(
             dir_type_block(row, index * 2 + 1, icon, mark_color),
             &right_size,
             &right_time,
-            &right_sig,
         ))
         .on_mouse_down(
             MouseButton::Left,
@@ -17120,6 +17954,15 @@ impl Fcmp {
 
         let left_ix = left.map(|(ix, _)| ix);
         let right_ix = right.map(|(ix, _)| ix);
+        // 只有一侧有内容的行（这一侧多一行 / 那一侧多一行）：空着的那一栏行首挂一枚
+        // 指向有内容那侧的箭头，点它就把对面这一行**删掉**，两边立刻一样。
+        // 这和段首那枚「把这段写到对面」正好是一对反向操作：一个是把行补过去，
+        // 一个是不补、直接把多出来的行去掉。
+        let one_sided: Option<(usize, Side)> = match (left_ix, right_ix) {
+            (Some(ix), None) => Some((ix, Side::Left)),
+            (None, Some(ix)) => Some((ix, Side::Right)),
+            _ => None,
+        };
         // 段内应用槽（R1-1）：每段差异的第一行、各自栏位的**行首**挂一枚箭头，指哪边就
         // 把这一段写到哪边（左栏 `→` 送右、右栏 `←` 送左）。早先两枚都挤在行尾，
         // 眼睛得先跑到最右边才找得到；放在行首，读这行文字时顺手就点。
@@ -17162,6 +18005,29 @@ impl Fcmp {
                 None => div().w(px(CHIP_W)).flex_shrink_0().into_any_element(),
             }
         };
+        // 空白那一侧的行首箭头：指向有内容的一侧，点下去等于「把那边的这一行删掉」。
+        // 竖线箭头用另一种底色，和段首那枚「写过去」的箭头区分开，不会看混。
+        let del_chip_for = |held: Side| -> AnyElement {
+            div()
+                .w(px(CHIP_W))
+                .h(px(18.0))
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .items_center()
+                .rounded_sm()
+                .bg(rgb(0x4a3a3a))
+                .border_1()
+                .border_color(rgb(0x7a5a5a))
+                .text_xs()
+                .text_color(rgb(0xffb3b3))
+                .cursor_pointer()
+                .child(SharedString::from(match held {
+                    Side::Left => "←",
+                    Side::Right => "→",
+                }))
+                .into_any_element()
+        };
         let cell = |side: Side,
                     entry: Option<(usize, &model::DiffLine)>,
                     bg: Option<u32>,
@@ -17190,7 +18056,15 @@ impl Fcmp {
                     blank = blank.bg(rgb(bg));
                 }
                 // 这一侧没有行（对面多出来的行）：行首那格照样留白，两栏才不错位。
-                blank = blank.child(div().w(px(CHIP_W)).flex_shrink_0());
+                // 但如果这一整行只有对面有内容，就在这格画一枚箭头：点它把那行删掉。
+                let del_chip = match one_sided {
+                    Some((_, held)) if held != side => Some(del_chip_for(held)),
+                    _ => None,
+                };
+                blank = match del_chip {
+                    Some(chip) => blank.child(chip),
+                    None => blank.child(div().w(px(CHIP_W)).flex_shrink_0()),
+                };
                 return blank.child(div().flex_1()).into_any_element();
             };
             let line = entry.expect("上面已经确认这一侧有行").1;
@@ -17414,6 +18288,20 @@ impl Fcmp {
                     }
                     if in_right_chip {
                         this.write_hunk(ix, Side::Left, cx);
+                        return;
+                    }
+                }
+                // 空白那一侧的行首箭头（单侧缺行）：把有内容那侧的这行删掉，两边就一致。
+                // 判定区间和上面那枚段首箭头同一套坐标，两者不会同时落在同一格：
+                // 段首箭头只画在「有行」的那一侧，这枚只画在「空着」的那一侧。
+                if let Some((ix, held)) = one_sided {
+                    let half_w = ((f32::from(window.viewport_size().width) - 1.0) / 2.0).max(320.0);
+                    let in_left_chip = (2.0..=4.0 + 26.0).contains(&x);
+                    let in_right_chip = (half_w + 1.0..=half_w + 31.0).contains(&x);
+                    if (held == Side::Left && in_right_chip)
+                        || (held == Side::Right && in_left_chip)
+                    {
+                        this.edit_row(ix, held, false, None, cx);
                         return;
                     }
                 }
@@ -18549,6 +19437,9 @@ impl Render for Fcmp {
         if self.filtering {
             root = root.child(self.filter_overlay(cx));
         }
+        if self.session_form.is_some() {
+            root = root.child(self.session_form_overlay(cx));
+        }
         if self.table_open {
             root = root.child(self.table_overlay(cx));
         }
@@ -19394,5 +20285,51 @@ mod tests {
             bytes = next;
         }
         assert_eq!(bytes, b"a\nb\nc\nd\n");
+    }
+
+    /// 目录视图默认「仅差异」：一上来铺全部，差异就被「一样」淹了。
+    #[test]
+    fn directory_view_defaults_to_diff_only() {
+        assert_eq!(Filter::default(), Filter::Diff);
+        let same = row_of_verdict(Verdict::Same);
+        let different = row_of_verdict(Verdict::Different);
+        assert!(
+            !Filter::default().matches(&same, false),
+            "一样的行不该默认出现"
+        );
+        assert!(Filter::default().matches(&different, false));
+    }
+
+    /// 内容一样、只是修改时间对不上：目录行判「相同」，不该当差异摆出来。
+    #[test]
+    fn content_equal_rows_are_same_even_when_mtime_differs() {
+        assert_eq!(
+            model::row_verdict(fc_core::dirdiff::Status::Same, true),
+            Verdict::Same
+        );
+        assert_eq!(
+            model::row_verdict(fc_core::dirdiff::Status::Different, false),
+            Verdict::Different
+        );
+    }
+
+    fn row_of_verdict(verdict: Verdict) -> TreeRow {
+        TreeRow {
+            rel: "a.txt".into(),
+            name: "a.txt".into(),
+            depth: 0,
+            is_dir: false,
+            verdict,
+            left_size: Some(1),
+            right_size: Some(1),
+            left_mtime: Some(0),
+            right_mtime: Some(0),
+            left_crc: None,
+            right_crc: None,
+            left_sha: None,
+            right_sha: None,
+            open: false,
+            children: 0,
+        }
     }
 }

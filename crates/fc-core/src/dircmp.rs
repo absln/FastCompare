@@ -92,6 +92,11 @@ pub struct DirPage {
     pub deferred: usize,
 }
 
+/// 一份目录比较会话。
+///
+/// 它整体可克隆：界面把「切换标签前的那份结果」原样存进标签里，切回来直接铺上，
+/// 不用为了回到原状再扫一遍盘（用户按 F5 才是「重新比较」）。
+#[derive(Clone)]
 pub struct DirSession {
     pub left_label: String,
     pub right_label: String,
