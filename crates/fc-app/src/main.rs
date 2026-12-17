@@ -1044,6 +1044,8 @@ struct Fcmp {
     grid_find_at: usize,
     /// 表格用真网格还是文本视图：Ctrl+G 切。网格看得清列，文本能行内编辑与写回。
     grid_text: bool,
+    /// 结构视图（JSON / HTML / Word）的显示开关：Ctrl+D 只看差异、Ctrl+E 按层折叠（FMT-06）。
+    struct_filter: fc_core::structview::Filter,
     /// 路径框里「刚点进来、整条被选中」：此时输入或粘贴直接替换整条路径。
     path_all: bool,
     /// 点进路径框那一刻的原文：Esc 退出编辑时原样还回去，编辑不落地。
@@ -1263,6 +1265,7 @@ impl Fcmp {
             grid_hits: Vec::new(),
             grid_find_at: 0,
             grid_text: false,
+            struct_filter: fc_core::structview::Filter::default(),
             table_tolerance: 0.0,
             table_open: false,
             table_field: 0,
@@ -3449,6 +3452,7 @@ impl Fcmp {
         let html_text = self.html_text;
         let table = self.table_settings();
         let grid = !self.grid_text;
+        let struct_filter = self.struct_filter;
         let task = cx.background_executor().spawn(async move {
             let mut json_note = None;
             // 结构化视图（FMT-02 JSON / FMT-04 Word / FMT-05 HTML）：网格模式下按路径配对，
@@ -3459,7 +3463,7 @@ impl Fcmp {
                     fileview::SideInput::Local(left.clone()),
                     fileview::SideInput::Local(right.clone()),
                 );
-                match fileview::struct_grid(kind, &sides.0, &sides.1) {
+                match fileview::struct_grid(kind, &sides.0, &sides.1, struct_filter) {
                     Ok(view) => return view,
                     // 语法坏了不是错误页面，退回文本比，并在摘要里说一句为什么。
                     Err(err) => json_note = Some(format!("{} 结构视图没开（{err}）", kind.label())),
@@ -3562,6 +3566,7 @@ impl Fcmp {
         let table = self.table_settings();
         // 有未保存的行内改动时不进网格：改动只存在文本行上，网格里看不到会当成没改。
         let grid = !self.grid_text && self.overrides.is_empty();
+        let struct_filter = self.struct_filter;
         let task = cx.background_executor().spawn(async move {
             let mut json_note = None;
             // 结构化视图（FMT-02 JSON / FMT-04 Word / FMT-05 HTML）：两侧都能读出内容
@@ -3570,7 +3575,7 @@ impl Fcmp {
                 .or(fileview::side_struct_kind(&right))
                 .filter(|_| grid && overrides.is_empty())
             {
-                match fileview::struct_grid(kind, &left, &right) {
+                match fileview::struct_grid(kind, &left, &right, struct_filter) {
                     Ok(view) => return view,
                     Err(err) => json_note = Some(format!("{} 结构视图没开（{err}）", kind.label())),
                 }
@@ -3727,6 +3732,29 @@ impl Fcmp {
                 self.struct_sync_all(side, cx);
             }
             "adopt" => self.grid_adopt_cell(side, cx),
+            // `only` / `fold1` / `fold2` / `plain`：只看差异 / 折叠到第 1、2 层 / 全展开（FMT-06）。
+            "only" | "fold1" | "fold2" | "plain" => {
+                self.struct_filter = match what {
+                    "only" => fc_core::structview::Filter {
+                        only_diff: true,
+                        max_depth: None,
+                    },
+                    "fold1" => fc_core::structview::Filter {
+                        only_diff: false,
+                        max_depth: Some(1),
+                    },
+                    "fold2" => fc_core::structview::Filter {
+                        only_diff: false,
+                        max_depth: Some(2),
+                    },
+                    _ => fc_core::structview::Filter::default(),
+                };
+                debug_event(&format!(
+                    "struct-hook filter={}",
+                    self.struct_filter.label()
+                ));
+                self.reload_file_view(cx);
+            }
             "edit" => {
                 let value = parts.get(2).copied().unwrap_or_default().to_string();
                 let (pos, col) = self.grid_cursor;
@@ -4774,6 +4802,18 @@ impl Fcmp {
         {
             self.grid_cursor = (row, col);
             self.grid_sel = Some(((row, col), (row, col)));
+        }
+        // 结构化视图的当前筛法 + 留了几行：`FCMP_DEBUG_STRUCT=only|fold1|fold2|plain`
+        // 的验收就看这行日志（FMT-06）。
+        if let Some(FileView::Grid(data)) = self.file.as_ref()
+            && data.structural.is_some()
+        {
+            debug_event(&format!(
+                "struct-view filter={} rows={} summary={}",
+                self.struct_filter.label(),
+                data.grid.rows.len(),
+                data.summary
+            ));
         }
         if let Ok(spec) = std::env::var("FCMP_DEBUG_SHEET")
             && let Ok(ix) = spec.trim().parse::<usize>()
@@ -9353,6 +9393,8 @@ impl Fcmp {
                         "Alt+← / Alt+→；F2 编辑焦点侧这一行",
                     ),
                     ("表格：网格 / 文本视图互换", "Ctrl+G"),
+                    ("结构视图（JSON / HTML / Word）：只看差异", "Ctrl+D"),
+                    ("结构视图：按层折叠（1 → 2 → 3 → 全部）", "Ctrl+E"),
                     ("网格：整块横向滚动", "Ctrl+← / Ctrl+→"),
                     ("网格：改这一格（CSV / TSV）", "双击 / F2"),
                     (
@@ -11788,6 +11830,20 @@ impl Fcmp {
         // 文本视图里 Ctrl+G：表格在「网格 / 文本」两种视图间切（R3）。
         if keystroke.modifiers.control && !keystroke.modifiers.alt && keystroke.key == "g" {
             return self.toggle_grid(cx);
+        }
+
+        // 结构视图里 Ctrl+D 只看差异 / Ctrl+E 按层折叠（FMT-06）：大文件先看骨架。
+        if keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.shift
+            && matches!(keystroke.key.as_str(), "d" | "e")
+            && self.structural_kind().is_some()
+        {
+            return if keystroke.key == "d" {
+                self.toggle_struct_only_diff(cx)
+            } else {
+                self.cycle_struct_depth(cx)
+            };
         }
 
         // 工作簿多张表时 Ctrl+PgUp / Ctrl+PgDn 翻表：不打字也能走，鼠标标签之外的第二条路。
@@ -17986,6 +18042,35 @@ impl Fcmp {
             "表格：网格视图（列宽可拖、可框选复制）· Ctrl+G 回文本"
         }
         .into();
+        self.reload_file_view(cx);
+    }
+
+    /// 结构视图「只看差异」（Ctrl+D，`FMT-06`）：筛掉的只是行，差异数仍按全量算。
+    fn toggle_struct_only_diff(&mut self, cx: &mut Context<Self>) {
+        if self.structural_kind().is_none() {
+            self.status =
+                "只看差异只对 JSON / HTML / Word 结构视图有用（先双击打开这类文件）".into();
+            return cx.notify();
+        }
+        self.struct_filter.only_diff = !self.struct_filter.only_diff;
+        let label = self.struct_filter.label();
+        self.status = format!("结构视图：{label} · Ctrl+D 切回全部 · Ctrl+E 折叠层").into();
+        self.reload_file_view(cx);
+    }
+
+    /// 结构视图按层折叠（Ctrl+E）：全部 → 第 1 层 → 第 2 层 → 第 3 层 → 全部。
+    fn cycle_struct_depth(&mut self, cx: &mut Context<Self>) {
+        if self.structural_kind().is_none() {
+            self.status = "折叠只对 JSON / HTML / Word 结构视图有用（先双击打开这类文件）".into();
+            return cx.notify();
+        }
+        self.struct_filter.max_depth = match self.struct_filter.max_depth {
+            None => Some(1),
+            Some(depth) if depth < 3 => Some(depth + 1),
+            Some(_) => None,
+        };
+        let label = self.struct_filter.label();
+        self.status = format!("结构视图：{label} · Ctrl+E 继续循环 · Ctrl+D 只看差异").into();
         self.reload_file_view(cx);
     }
 

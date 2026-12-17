@@ -46,7 +46,11 @@
 | 单元格明细栏：光标所在格的 Excel 式地址、表头名、左右行号与值、公式与计算值、类型、算不算差异 | ✅ |
 | 手工列映射：表头改过名时在表格设置里写 `1:3,3:1`（CLI 同名参数 `--map`），随会话保存 | ✅ |
 | 网格里就地改一格（CSV / TSV）：双击或 `F2`、写完自动重比、`Ctrl+Z` 一步撤销；xlsx 只读并提示切文本视图 | ✅ |
-| JSON 语义视图：按路径（`.a.b[0]`）逐处对齐，键顺序不同不算差异，`F2` 改一处 / `Ctrl+R/L` 采用对面一处 / `Ctrl+Shift+R/L` 整份对齐都只替换那几段字节（`Ctrl+G` 看原文） | ✅ |`r`n| HTML 结构视图：元素 / 属性 / 文本分开比，属性改一处只红那一行；属性与文字可改（只替换那段字节） | ✅ |`r`n| Word 结构视图：段落一块、表格一格，按 `p[N]` / `tbl[T].r[R].c[C]` 配对，改一格只红那一格（只读，`Ctrl+G` 看原文） | ✅ |`r`n| 网格里「使两侧相同」与单格采用：`Ctrl+Shift+R/L` 两下确认后整份对齐（CSV / TSV 只改写有差异的行，xlsx / xlsm 走整份替换，归档成员走归档写作业），`Ctrl+R/L` 把对面这一格搬过来 | ✅ |
+| JSON 语义视图：按路径（`.a.b[0]`）逐处对齐，键顺序不同不算差异，`F2` 改一处 / `Ctrl+R/L` 采用对面一处 / `Ctrl+Shift+R/L` 整份对齐都只替换那几段字节（`Ctrl+G` 看原文） | ✅ |
+| HTML 结构视图：元素 / 属性 / 文本分开比，属性改一处只红那一行；属性与文字可改（只替换那段字节） | ✅ |
+| Word 结构视图：段落一块、表格一格，按 `p[N]` / `tbl[T].r[R].c[C]` 配对，改一格只红那一格（只读，`Ctrl+G` 看原文） | ✅ |
+| 结构视图筛行：Ctrl+D 只看差异（留差异行 + 它的祖宗）、Ctrl+E 按层折叠（全部 / 1 / 2 / 3 层循环），折叠掉的差异在祖先行标「下方 N 处不同」，差异计数与写回不受影响 | ✅ |
+| 网格里「使两侧相同」与单格采用：`Ctrl+Shift+R/L` 两下确认后整份对齐（CSV / TSV 只改写有差异的行，xlsx / xlsm 走整份替换，归档成员走归档写作业），`Ctrl+R/L` 把对面这一格搬过来 | ✅ |
 | 图片对比：并排查看、格式与像素尺寸、透明度叠加、蓝→黄→红差异热力图 | ✅ |
 | 资源管理器右键菜单（文件 / 目录 / 盘符）+ 单实例路径队列 | ✅ |
 | 双栏编辑 + 「保存当前」（写回原文件并保留编码与换行符）或「保存为第三份…」 | ✅ |
@@ -112,7 +116,8 @@ target\release\fcmp-gpui.exe path\to\old.txt path\to\new.txt
 fcmp <left> <right> [--mode auto|text|bin]
                     [--whitespace none|trailing|all]
                     [--ignore-case] [--ignore-blank]
-                    [--context N] [--json] [--stats-only] [--mapped]`r`n                    [--preview-adopt left|right]
+                    [--context N] [--json] [--stats-only] [--mapped]
+                    [--preview-adopt left|right]
 
 fcmp <left> <right> --dir [--json] [--stats-only]
 ```

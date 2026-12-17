@@ -389,6 +389,7 @@ pub fn struct_grid(
     kind: fc_core::structview::Kind,
     left: &SideInput,
     right: &SideInput,
+    filter: fc_core::structview::Filter,
 ) -> Result<FileView, String> {
     use fc_core::structview::Kind;
     let left_bytes = left.bytes();
@@ -435,8 +436,19 @@ pub fn struct_grid(
             spans.set(false, &rows.rows);
         }
     }
+    // 「只看差异 / 折叠」（`FMT-06`）：只筛要画的行，摘要里的差异数仍按全量算，
+    // 折叠掉多少处另外标一句——不然用户会以为筛完就没差异了。
+    let mut grid = fc_core::table::grid(&sides.left, &sides.right, &diff);
+    let hidden = fc_core::structview::apply_filter(&mut grid, filter);
+    let summary = if filter.is_plain() {
+        summary
+    } else if hidden > 0 {
+        format!("{summary} · {}（折叠掉 {hidden} 处）", filter.label())
+    } else {
+        format!("{summary} · {}", filter.label())
+    };
     Ok(FileView::Grid(GridData {
-        grid: fc_core::table::grid(&sides.left, &sides.right, &diff),
+        grid,
         summary,
         structural: Some(sides.kind),
         spans: Some(spans),

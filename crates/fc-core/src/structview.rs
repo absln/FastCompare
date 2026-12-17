@@ -102,6 +102,130 @@ pub fn options() -> TableOptions {
     }
 }
 
+// ---------------------------------------------------------------- 显示开关
+
+/// 结构视图的两个显示开关（`FMT-06`）：只看差异、按层折叠。
+///
+/// 只影响「看到哪些行」，不影响差异计数与写回：筛掉的行在摘要里照样算，
+/// 真按 `Ctrl+R/L` 写回时也仍按路径找区间。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Filter {
+    /// 只留「有差异的行 + 它们的祖先」。
+    pub only_diff: bool,
+    /// 折叠到这一层（`None` = 全展开；层号与 `FlatRow::depth` 一致，0 起）。
+    pub max_depth: Option<usize>,
+}
+
+impl Filter {
+    pub fn is_plain(&self) -> bool {
+        !self.only_diff && self.max_depth.is_none()
+    }
+
+    /// 状态行 / 工具条上的一句话。
+    pub fn label(&self) -> String {
+        match (self.only_diff, self.max_depth) {
+            (false, None) => "全部行".to_string(),
+            (true, None) => "只看差异".to_string(),
+            (false, Some(depth)) => format!("折叠到第 {depth} 层"),
+            (true, Some(depth)) => format!("只看差异 · 折叠到第 {depth} 层"),
+        }
+    }
+}
+
+/// 按开关筛掉行（就地改 `Grid`），返回「被折叠掉的有差异行」数量。
+///
+/// 行里没有表头（表头单独在 `Grid::header`）；被折叠掉的行里若有差异，最近的、还留着的祖先行会补一句
+/// 「下方 N 处不同」，免得看起来像「这一层完全一样」。
+pub fn apply_filter(grid: &mut crate::table::Grid, filter: Filter) -> usize {
+    if filter.is_plain() || grid.rows.is_empty() {
+        return 0;
+    }
+    let cell = |row: &crate::table::GridRow, col: usize| -> String {
+        row.left
+            .get(col)
+            .filter(|text| !text.is_empty())
+            .or_else(|| row.right.get(col))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let paths: Vec<String> = grid.rows.iter().map(|row| cell(row, 1)).collect();
+    let depths: Vec<usize> = grid
+        .rows
+        .iter()
+        .map(|row| {
+            let label = cell(row, 0);
+            label.len().saturating_sub(label.trim_start().len()) / 2
+        })
+        .collect();
+    let differs: Vec<bool> = grid.rows.iter().map(|row| row.differs()).collect();
+
+    let mut keep = vec![true; grid.rows.len()];
+    if let Some(max) = filter.max_depth {
+        for index in 0..keep.len() {
+            if depths[index] > max {
+                keep[index] = false;
+            }
+        }
+    }
+    if filter.only_diff {
+        // 差异行的所有祖宗 + 自己：路径按分隔符切前缀，`div[1]>p[2]@class` 会带出
+        // `div[1]`、`div[1]>p[2]`、还有它自己。
+        let mut wanted: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for index in 0..keep.len() {
+            if differs[index] {
+                wanted.insert(paths[index].as_str());
+                for (at, ch) in paths[index].char_indices() {
+                    if at > 0 && matches!(ch, '>' | '.' | '/' | '@' | '[') {
+                        wanted.insert(&paths[index][..at]);
+                    }
+                }
+            }
+        }
+        for index in 0..keep.len() {
+            // 路径为空的是文档根那一行（JSON 的「根」）：留着当骨架，不然层级会断头。
+            if !paths[index].is_empty() && !wanted.contains(paths[index].as_str()) {
+                keep[index] = false;
+            }
+        }
+    }
+
+    // 折叠掉的有差异行：给最近的、还留着的祖先行记一笔。
+    let mut notes: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut hidden = 0usize;
+    for index in 0..keep.len() {
+        if keep[index] || !differs[index] {
+            continue;
+        }
+        hidden += 1;
+        let mut cursor = index;
+        while cursor > 0 {
+            cursor -= 1;
+            let is_ancestor = depths[cursor] < depths[index] && keep[cursor];
+            if is_ancestor {
+                *notes.entry(cursor).or_insert(0) += 1;
+                break;
+            }
+        }
+    }
+
+    let mut kept_rows = Vec::with_capacity(grid.rows.len());
+    for (index, mut row) in std::mem::take(&mut grid.rows).into_iter().enumerate() {
+        if keep[index] {
+            if let Some(count) = notes.get(&index) {
+                let extra = format!("下方 {count} 处不同（Ctrl+E 展开）");
+                row.note = if row.note.is_empty() {
+                    extra
+                } else {
+                    format!("{} · {extra}", row.note)
+                };
+            }
+            kept_rows.push(row);
+        }
+    }
+    grid.rows = kept_rows;
+    hidden
+}
+
 // ---------------------------------------------------------------- JSON
 
 /// 结构化视图「整份同步」要改哪几处（只算不写）。
@@ -1215,5 +1339,98 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, r#"{"a":10,"b":20}"#);
+    }
+    #[test]
+    fn filter_keeps_ancestors_and_folds_deep_rows() {
+        let left = br#"{"user":{"name":"a","tags":["x"]},"n":1,"same":true}"#;
+        let right = br#"{"user":{"name":"b","tags":["x","y"]},"n":1,"same":true}"#;
+        let sides = json_sides(Some(left), Some(right)).unwrap();
+        let diff = crate::table::compare(&sides.left, &sides.right, &sides.opts);
+        let base = crate::table::grid(&sides.left, &sides.right, &diff);
+        assert!(base.rows.len() > 4, "样本要够深：{}", base.rows.len());
+
+        // 只看差异：留下来的每一行，要么自己有差异，要么是差异行的祖宗（或表头）。
+        let mut only = base.clone();
+        let hidden = apply_filter(
+            &mut only,
+            Filter {
+                only_diff: true,
+                max_depth: None,
+            },
+        );
+        assert_eq!(hidden, 0, "不折叠时不该藏差异");
+        assert!(only.rows.len() < base.rows.len());
+        let path_of = |row: &crate::table::GridRow| -> String {
+            row.left.get(1).cloned().unwrap_or_default()
+        };
+        let kept: Vec<String> = only.rows.iter().map(path_of).collect();
+        let diff_paths: Vec<String> = base
+            .rows
+            .iter()
+            .filter(|row| row.differs())
+            .map(path_of)
+            .collect();
+        for row in &base.rows {
+            let path = path_of(row);
+            let ancestor = diff_paths.iter().any(|other| {
+                other.len() > path.len()
+                    && other.starts_with(&path)
+                    && matches!(
+                        other.as_bytes()[path.len()],
+                        b'>' | b'.' | b'/' | b'@' | b'['
+                    )
+            });
+            if row.differs() {
+                assert!(kept.contains(&path), "差异行 {path} 被筛掉了");
+            } else {
+                assert_eq!(
+                    kept.contains(&path),
+                    ancestor,
+                    "没差异的行只在它是差异行祖宗时保留：{path}"
+                );
+            }
+        }
+
+        // 折叠到第 1 层：顶层（user / count / ok）留着，更深的都收起来。
+        let mut folded = base.clone();
+        let hidden = apply_filter(
+            &mut folded,
+            Filter {
+                only_diff: false,
+                max_depth: Some(1),
+            },
+        );
+        assert!(hidden > 0, "user 下面的差异应该被折叠");
+        assert!(folded.rows.len() < base.rows.len());
+        let top: Vec<&str> = folded
+            .rows
+            .iter()
+            .map(|row| row.left.first().map(String::as_str).unwrap_or_default())
+            .collect();
+        assert!(
+            !top.iter().any(|label| label.starts_with("    ")),
+            "{top:?}"
+        );
+        // 折叠掉的差异不会凭空消失：某一行的备注里要说清有几处。
+        assert!(
+            folded
+                .rows
+                .iter()
+                .any(|row| row.note.contains("下方") && row.note.contains("处不同")),
+            "{:?}",
+            folded.rows.iter().map(|row| &row.note).collect::<Vec<_>>()
+        );
+
+        // 两个开关一起开：只剩差异行的祖宗链，且不深于第 1 层。
+        let mut both = base.clone();
+        apply_filter(
+            &mut both,
+            Filter {
+                only_diff: true,
+                max_depth: Some(1),
+            },
+        );
+        assert!(both.rows.len() <= folded.rows.len().max(only.rows.len()));
+        assert!(both.rows.len() < base.rows.len());
     }
 }
