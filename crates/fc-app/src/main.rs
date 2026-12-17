@@ -1425,6 +1425,12 @@ impl Fcmp {
     }
 
     fn drop_into(&mut self, paths: Vec<std::path::PathBuf>, side: Side, cx: &mut Context<Self>) {
+        // 正在编辑、还没保存：这一投会把未保存的行冲掉，先挡住，别悄悄丢用户的东西。
+        if self.line_edit.is_some() {
+            self.status = "这一行还没保存：先 Ctrl+S 保存或 Esc 取消，再拖进来".into();
+            cx.notify();
+            return;
+        }
         let other_side = if side == Side::Left {
             self.right_path.clone()
         } else {
