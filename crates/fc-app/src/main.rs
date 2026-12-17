@@ -350,6 +350,71 @@ fn default_key(id: &str) -> &'static str {
         .unwrap_or("")
 }
 
+/// 目录比较规则：BC 那套「快速 / 内容 / 校验」口径，收成四档。
+/// 决定扫描时读不读内容、读到什么程度；选过的档位记住，下次开新目录照旧。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CompareRule {
+    /// 智能（默认）：先看大小 + 时间，只有它对不上才去读内容。
+    Smart,
+    /// 快速：只比大小 + 时间，一个字节都不读。
+    Fast,
+    /// 校验和：逐字节比，顺手算 CRC32 并缓存，重扫复用。
+    Checksum,
+    /// 强校验：SHA-256，最慢也最硬。
+    Strong,
+}
+
+impl CompareRule {
+    const ALL: [CompareRule; 4] = [
+        CompareRule::Smart,
+        CompareRule::Fast,
+        CompareRule::Checksum,
+        CompareRule::Strong,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            CompareRule::Smart => "smart",
+            CompareRule::Fast => "fast",
+            CompareRule::Checksum => "crc",
+            CompareRule::Strong => "sha",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            CompareRule::Smart => "智能",
+            CompareRule::Fast => "快速",
+            CompareRule::Checksum => "校验和",
+            CompareRule::Strong => "强校验",
+        }
+    }
+
+    /// 下拉里补一句人话，说清这一档会付出多少代价。
+    fn hint(self) -> &'static str {
+        match self {
+            CompareRule::Smart => "先比大小与时间，对不上才读内容 · 推荐",
+            CompareRule::Fast => "只比大小与时间，不读盘 · 最快，可能误判",
+            CompareRule::Checksum => "逐字节比并缓存 CRC32 · 重扫不再读盘",
+            CompareRule::Strong => "SHA-256 逐文件 · 最稳，最慢",
+        }
+    }
+
+    /// 落到引擎的内容档位。
+    fn content(self) -> ContentMode {
+        match self {
+            CompareRule::Smart => ContentMode::Binary,
+            CompareRule::Fast => ContentMode::Quick,
+            CompareRule::Checksum => ContentMode::Crc,
+            CompareRule::Strong => ContentMode::Sha,
+        }
+    }
+
+    fn of(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|rule| rule.key() == key)
+    }
+}
+
 /// 目录行上的操作，对应操作条上的按钮。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -1333,6 +1398,10 @@ struct Fcmp {
     keys: std::collections::BTreeMap<String, String>,
     /// 正在等用户按键的那个动作 id（首页点过它之后进入这个状态）。
     key_pick: Option<String>,
+    /// 目录比较规则（智能 / 快速 / 校验和 / 强校验），跟着上次的选择走。
+    rule: CompareRule,
+    /// 「比较规则」下拉的展开位置（窗口坐标）；`None` 表示没开。
+    rule_menu: Option<(f32, f32)>,
     /// 过滤弹层里的光标（行号, 该行内的字符列）：多行规则编辑靠它定位。
     filter_cursor: (usize, usize),
     /// 过滤弹层的选区锚点（不动的那端）；`None` 表示没选区。
@@ -1584,9 +1653,8 @@ impl Fcmp {
             selected_side: None,
             file: None,
             pair: false,
-            // 扫描自己按漏斗走，界面上不再给「快速/二进制/CRC/SHA」按钮：
-            // 先比名称 / 大小 / 修改时间（一个字节都不读），大小相同才逐块比，
-            // 逐块比的同时顺手把 CRC32 算出来（不额外读盘）。环境变量只留给验收。
+            // 比较规则：默认「智能」——先比名称 / 大小 / 修改时间，对不上才逐块读内容。
+            // 存盘里那档优先；环境变量只留给验收（强制某一档）。
             content: if std::env::var("FCMP_DIR_SHA").is_ok() {
                 ContentMode::Sha
             } else if std::env::var("FCMP_DIR_CRC").is_ok() {
@@ -1664,6 +1732,8 @@ impl Fcmp {
             filter_text: String::new(),
             keys: std::collections::BTreeMap::new(),
             key_pick: None,
+            rule: CompareRule::Smart,
+            rule_menu: None,
             filter_cursor: (0, 0),
             filter_anchor: None,
             filter_row_bounds: Rc::new(RefCell::new(Vec::new())),
@@ -1756,6 +1826,16 @@ impl Fcmp {
         }
         // 首页改过的快捷键也照上次用。
         app.keys = app.saved.keys.clone();
+        // 目录比较规则也跟着上次那一档；验收用的环境变量优先，不被存盘盖掉。
+        if let Some(rule) = CompareRule::of(&app.saved.compare_rule) {
+            app.rule = rule;
+        }
+        if std::env::var("FCMP_DIR_SHA").is_err()
+            && std::env::var("FCMP_DIR_CRC").is_err()
+            && std::env::var("FCMP_DIR_QUICK").is_err()
+        {
+            app.content = app.rule.content();
+        }
         // 主题跟着上次的选择走（`light` 才开明色，其余都是暗色）。
         theme::set_light(app.saved.theme == "light");
         // 截图 / 验收用：`FCMP_DEBUG_THEME=light|dark` 直接定住主题。
@@ -2490,6 +2570,8 @@ impl Fcmp {
             line_filter: self.line_filter.key().to_string(),
             // 首页改过的快捷键也一起存。
             keys: self.keys.clone(),
+            // 目录比较规则：下次开一对新目录照这一档走。
+            compare_rule: self.rule.key().to_string(),
         });
     }
 
@@ -13290,6 +13372,13 @@ impl Fcmp {
             }
             return;
         }
+        if self.rule_menu.is_some() {
+            if keystroke.key == "escape" {
+                self.rule_menu = None;
+                cx.notify();
+            }
+            return;
+        }
         if self.lang_menu.is_some() {
             if keystroke.key == "escape" {
                 self.lang_menu = None;
@@ -14834,8 +14923,38 @@ impl Fcmp {
         bar = bar
             .child(self.filter_box(cx))
             .child(sep())
-            // 「快速 / 二进制 / CRC / SHA」四个按钮撤掉了：扫描按漏斗顺序自己走，
-            // 不用人来选档位（r36）。
+            // 比较规则：智能（默认）/ 快速 / 校验和 / 强校验。选了就记住，下次开新目录照旧。
+            .child(
+                div()
+                    .id("dir-rule")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .px_2()
+                    .h(px(26.0))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if self.rule_menu.is_some() {
+                        ACCENT
+                    } else {
+                        BORDER
+                    }))
+                    .bg(rgb(FIELD))
+                    .text_xs()
+                    .text_color(rgb(FG))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child(SharedString::from(format!("规则：{} ▾", self.rule.label())))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                            this.rule_menu =
+                                Some((f32::from(event.position.x), f32::from(event.position.y)));
+                            cx.notify();
+                        }),
+                    ),
+            )
             // 扫描 / 校验在后台跑；按钮会一闪一闪地告诉你「还在跑」，
             // 点它就停掉后续的目录与内容比较，已经扫出来的行全留着（r37）。
             .when(self.busy, |bar| bar.child(self.scan_button(cx)))
@@ -16150,6 +16269,73 @@ impl Fcmp {
                                             ),
                                     ),
                             )
+                            // 默认比较规则：新开一对目录按这一档走；目录工具栏里也能随时切。
+                            .child(div().h(px(1.0)).w_full().bg(rgb(BORDER)).my_1())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(64.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(rgb(DIM))
+                                            .child("比较规则"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(rgb(DIM))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(self.rule.hint()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("home-rule")
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(rgb(BORDER))
+                                            .text_xs()
+                                            .text_color(rgb(FG))
+                                            .cursor_pointer()
+                                            .hover(|style| {
+                                                style.bg(rgb(0x1f232b)).border_color(rgb(ACCENT))
+                                            })
+                                            .child(SharedString::from(format!(
+                                                "{} ▸",
+                                                self.rule.label()
+                                            )))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _event, _window, cx| {
+                                                    let at = CompareRule::ALL
+                                                        .iter()
+                                                        .position(|rule| *rule == this.rule)
+                                                        .unwrap_or(0);
+                                                    let next = CompareRule::ALL
+                                                        [(at + 1) % CompareRule::ALL.len()];
+                                                    this.rule = next;
+                                                    this.content = next.content();
+                                                    this.status = format!(
+                                                        "默认比较规则：{} —— {}",
+                                                        next.label(),
+                                                        next.hint()
+                                                    )
+                                                    .into();
+                                                    this.persist();
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    ),
+                            )
                             // 快捷键：和上面几项同一个设置区，点键位就能改。
                             .child(div().h(px(1.0)).w_full().bg(rgb(BORDER)).my_1())
                             .child(div().text_xs().text_color(rgb(DIM)).child(
@@ -16982,6 +17168,85 @@ impl Fcmp {
                     .left(px(x))
                     .top(px(y + 4.0))
                     .w(px(190.0))
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .shadow_lg()
+                    .children(items),
+            )
+            .into_any_element()
+    }
+
+    /// 比较规则下拉：四档，选完按新规则重扫（展开状态留着）。
+    fn rule_menu_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((x, y)) = self.rule_menu else {
+            return div().into_any_element();
+        };
+        let items: Vec<AnyElement> = CompareRule::ALL
+            .iter()
+            .map(|rule| {
+                let target = *rule;
+                let active = self.rule == target;
+                div()
+                    .id(SharedString::from(format!("rule-{}", target.key())))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .px_3()
+                    .py_1()
+                    .text_sm()
+                    .text_color(rgb(if active { ACCENT } else { FG }))
+                    .when(active, |style| style.bg(rgb(FIELD_ACTIVE)))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(target.label())
+                            .child(if active { "✓" } else { "" }),
+                    )
+                    .child(div().text_xs().text_color(rgb(DIM)).child(target.hint()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.rule_menu = None;
+                            this.rule = target;
+                            this.content = target.content();
+                            this.persist();
+                            this.status = format!(
+                                "比较规则：{} —— {}；按新规则重新扫描",
+                                target.label(),
+                                target.hint()
+                            )
+                            .into();
+                            this.start_scan(cx);
+                        }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.rule_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y + 4.0))
+                    .w(px(300.0))
                     .py_1()
                     .rounded_md()
                     .border_1()
@@ -20242,6 +20507,9 @@ impl Render for Fcmp {
         if self.filter_menu.is_some() {
             root = root.child(self.filter_menu_overlay(cx));
         }
+        if self.rule_menu.is_some() {
+            root = root.child(self.rule_menu_overlay(cx));
+        }
         if self.lang_menu.is_some() {
             root = root.child(self.lang_menu_overlay(cx));
         }
@@ -20427,6 +20695,24 @@ mod tests {
         assert_eq!(combo_parts(true, true, true, "Left"), "ctrl+alt+shift+left");
         assert_eq!(combo_parts(false, false, false, "F5"), "f5");
         assert_eq!(combo_parts(false, false, false, ""), "");
+    }
+
+    #[test]
+    fn compare_rules_round_trip_and_map_to_engine_modes() {
+        for rule in CompareRule::ALL {
+            assert_eq!(
+                CompareRule::of(rule.key()),
+                Some(rule),
+                "{} 认不回来",
+                rule.key()
+            );
+            assert!(!rule.label().is_empty() && !rule.hint().is_empty());
+        }
+        assert_eq!(CompareRule::of("nope"), None);
+        assert_eq!(CompareRule::Smart.content(), ContentMode::Binary);
+        assert_eq!(CompareRule::Fast.content(), ContentMode::Quick);
+        assert_eq!(CompareRule::Checksum.content(), ContentMode::Crc);
+        assert_eq!(CompareRule::Strong.content(), ContentMode::Sha);
     }
 
     #[test]

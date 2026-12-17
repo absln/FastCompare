@@ -177,6 +177,9 @@ pub struct Saved {
     /// 用户在首页改过的快捷键：动作 id → 键位串（`ctrl+r`）。没改的动作不在这里。
     #[serde(default)]
     pub keys: std::collections::BTreeMap<String, String>,
+    /// 目录比较规则：`smart` / `fast` / `crc` / `sha`。新开一对目录照上次这一档走。
+    #[serde(default)]
+    pub compare_rule: String,
 }
 
 fn default_context() -> usize {
@@ -478,6 +481,7 @@ mod tests {
             context: 5,
             line_filter: "diff".to_string(),
             keys: Default::default(),
+            compare_rule: "smart".to_string(),
         };
         let text = serde_json::to_string(&saved).unwrap();
         let back: Saved = serde_json::from_str(&text).unwrap();
