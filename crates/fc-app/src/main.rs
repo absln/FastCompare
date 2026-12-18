@@ -1883,7 +1883,8 @@ impl Fcmp {
             live_epoch: 0,
             last_file_click: None,
             last_row_click: None,
-            filtering: false,
+            // 开屏就把过滤框弹出来，纯粹给截图验收用（FCMP_DEBUG_FILTER_BOX=1）。
+            filtering: std::env::var("FCMP_DEBUG_FILTER_BOX").is_ok(),
             filter_text: String::new(),
             keys: std::collections::BTreeMap::new(),
             key_pick: None,
@@ -3225,7 +3226,9 @@ impl Fcmp {
             .map(|line| line.to_string())
             .collect();
         let active = self.filter_cursor.0.min(lines.len().saturating_sub(1));
-        let mut list = div().flex().flex_col().gap_1();
+        // 一支普通的多行文本框：行与行之间不留缝、没有行号、没有逐行删除按钮，
+        // 想删就直接框选 + Backspace，像在 .gitignore 里改东西一样。
+        let mut list = div().flex().flex_col();
         for (ix, line) in lines.iter().enumerate() {
             let focused = ix == active;
             let chars: Vec<char> = line.chars().collect();
@@ -3246,8 +3249,12 @@ impl Fcmp {
             } else {
                 None
             };
-            // 光标画成一根竖条（不再夹一个 `▏` 字符进去），空行也一定看得见。
+            // 光标画成一根竖条（不再夹一个 `▏` 字符进去），空行也一定看得见；
+            // 只有光标所在的那一行画，别的行不画——一支文本框只有一根光标。
             let caret = || {
+                if !focused {
+                    return div().w(px(0.0)).into_any_element();
+                }
                 div()
                     .w(px(1.5))
                     .h(px(14.0))
@@ -3334,11 +3341,9 @@ impl Fcmp {
                     .id(SharedString::from(format!("filter-rule-{ix}")))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_1()
-                    .py_0p5()
-                    // 整块规则框是一支多行文本框，行只是它里面的行：行自己不画边框、不铺底色。
-                    .when(focused, |this| this.rounded_sm().bg(gpui::rgba(0xffffff0a)))
+                    .h(px(20.0))
+                    // 整块规则框是一支多行文本框，行只是它里面的行：行自己不画边框、
+                    // 不铺底色、不留行号，看着就是一段可以随便改的多行文本。
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -3398,14 +3403,6 @@ impl Fcmp {
                     )
                     .child(
                         div()
-                            .w(px(16.0))
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(rgb(DIM))
-                            .child(SharedString::from(format!("{}", ix + 1))),
-                    )
-                    .child(
-                        div()
                             .flex_1()
                             .min_w_0()
                             .relative()
@@ -3427,41 +3424,6 @@ impl Fcmp {
                                 .left_0()
                                 .w_full()
                                 .h_full(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("filter-rule-del-{ix}")))
-                            .flex_shrink_0()
-                            .px_1()
-                            .rounded_sm()
-                            .text_color(rgb(DIM))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
-                            .child("×")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _event, window, cx| {
-                                    cx.stop_propagation();
-                                    let mut kept: Vec<String> = rule_lines(&this.filter_text)
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(row, _)| *row != ix)
-                                        .map(|(_, line)| line.to_string())
-                                        .collect();
-                                    if kept.is_empty() {
-                                        kept.push(String::new());
-                                    }
-                                    this.filter_text = kept.join("\n");
-                                    let line = ix.min(kept.len() - 1);
-                                    this.filter_cursor = (line, 0);
-                                    this.filter_anchor = None;
-                                    this.filtering = true;
-                                    this.rebuild_rows();
-                                    this.persist();
-                                    window.focus(&this.focus, cx);
-                                    cx.notify();
-                                }),
                             ),
                     ),
             );
@@ -3582,34 +3544,6 @@ impl Fcmp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .id("filter-add-rule")
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .text_xs()
-                                    .text_color(rgb(FG))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(0x2a2f38)))
-                                    .child(tr("＋ 新规则"))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _event, window, cx| {
-                                            cx.stop_propagation();
-                                            let line = rule_lines(&this.filter_text).len();
-                                            this.filter_text.push('\n');
-                                            this.filter_cursor = (line, 0);
-                                            this.filter_anchor = None;
-                                            this.filtering = true;
-                                            this.rebuild_rows();
-                                            window.focus(&this.focus, cx);
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
                             // 一键补齐常用忽略清单：老会话的过滤里常常只有 bin/obj，
                             // 编译输出、IDE 状态、日志、缓存就漏在外面（UX-41 / UX-42）。
                             .child(
@@ -3955,7 +3889,7 @@ impl Fcmp {
             .map(|line| line.to_string())
             .collect();
         let active = form.cursors[3].0.min(lines.len().saturating_sub(1));
-        let mut list = div().flex().flex_col().gap_1();
+        let mut list = div().flex().flex_col();
         for (ix, line) in lines.iter().enumerate() {
             let hot = focused && ix == active;
             let chars: Vec<char> = line.chars().collect();
@@ -3993,13 +3927,7 @@ impl Fcmp {
                     .id(SharedString::from(format!("session-form-rule-{ix}")))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if hot { ACCENT } else { BORDER }))
-                    .bg(rgb(if hot { FIELD_ACTIVE } else { FIELD }))
+                    .h(px(20.0))
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -4016,48 +3944,7 @@ impl Fcmp {
                             }
                         }),
                     )
-                    .child(
-                        div()
-                            .w(px(16.0))
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(rgb(DIM))
-                            .child(SharedString::from(format!("{}", ix + 1))),
-                    )
-                    .child(div().flex_1().min_w_0().overflow_hidden().child(body))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("session-form-rule-del-{ix}")))
-                            .flex_shrink_0()
-                            .px_1()
-                            .rounded_sm()
-                            .text_color(rgb(DIM))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x2a2f38)).text_color(rgb(FG)))
-                            .child("×")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _event, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(form) = this.session_form.as_mut() {
-                                        let mut kept: Vec<String> = rule_lines(&form.filter)
-                                            .iter()
-                                            .enumerate()
-                                            .filter(|(row, _)| *row != ix)
-                                            .map(|(_, line)| line.to_string())
-                                            .collect();
-                                        if kept.is_empty() {
-                                            kept.push(String::new());
-                                        }
-                                        form.filter = kept.join("\n");
-                                        form.field = 3;
-                                        form.cursors[3] = (ix.min(kept.len() - 1), 0);
-                                    }
-                                    window.focus(&this.focus, cx);
-                                    cx.notify();
-                                }),
-                            ),
-                    ),
+                    .child(div().flex_1().min_w_0().overflow_hidden().child(body)),
             );
         }
 
@@ -4119,9 +4006,15 @@ impl Fcmp {
                     .id("session-form-rules")
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .px_2()
+                    .py_1()
                     .max_h(px(170.0))
                     .overflow_y_scroll()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(FIELD))
+                    .cursor_text()
                     .child(list),
             )
             .into_any_element()
