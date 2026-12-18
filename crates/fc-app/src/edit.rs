@@ -102,6 +102,7 @@ impl Overrides {
 }
 
 /// 把修改应用到读出来的行上，返回合并后的行。
+#[allow(dead_code)] // 单测还在用；界面侧改成经过 Overrides 回放了。
 pub fn apply(mut lines: Vec<String>, changes: &BTreeMap<usize, String>) -> Vec<String> {
     for (no, text) in changes {
         if let Some(slot) = no.checked_sub(1).and_then(|ix| lines.get_mut(ix)) {
@@ -169,6 +170,7 @@ pub fn patched_bytes_with(
 }
 
 /// 内存版差异段写回：把 `start..end` 换成 `new_lines`，返回整份新字节。
+#[allow(dead_code)] // 单测与字节级整段替换还用它；界面侧的整段同步已改走 Overrides。
 pub fn spliced_bytes(
     bytes: &[u8],
     start: usize,

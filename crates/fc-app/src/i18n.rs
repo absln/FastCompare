@@ -1120,6 +1120,15 @@ static EN: &[(&str, &str)] = &[
     ),
     ("只有文本视图可以编辑", "Only the text view can be edited"),
     (
+        "已撤销：没有未保存的格子改动了",
+        "Undone: no unsaved cell edits left",
+    ),
+    (
+        "已撤销一步格子改动（还有未保存的改动）",
+        "Undid one cell edit (there are still unsaved changes)",
+    ),
+    ("表格改动", "cell edits"),
+    (
         "只有文本视图能整段写回",
         "Only the text view can write a block back",
     ),
@@ -1756,6 +1765,21 @@ static EN_PATTERNS: &[(&str, &str)] = &[
         "{}（{} 行）· 未保存，Ctrl+S 才写盘",
         "{} ({} lines) · not saved yet, Ctrl+S writes it",
     ),
+    (
+        "{} · {} · 未保存，Ctrl+S 才写盘（Ctrl+Z 可撤回）",
+        "{} · {} · not saved yet, Ctrl+S writes it (Ctrl+Z takes it back)",
+    ),
+    (
+        "{} · 未保存，Ctrl+S 才写盘（Ctrl+Z 可撤回）",
+        "{} · not saved yet, Ctrl+S writes it (Ctrl+Z takes it back)",
+    ),
+    (
+        "{}：写出来的内容跟原来一样，没有改",
+        "{}: the result is identical, nothing changed",
+    ),
+    ("{} 1 格", "{} 1 cell"),
+    ("保存表格改动（{}）", "Save cell edits ({})"),
+    ("未保存 {}", "Unsaved {}"),
     (
         "{}：这一侧这一段已经一样，没有改",
         "{}: this side already matches here, nothing changed",

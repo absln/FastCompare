@@ -171,6 +171,28 @@ pub struct TableMode {
 /// 返回 `(表, 工作表名, 是否按名字找的)`。多工作表时先按 `prefer` 里的表名配对
 /// （R2-3：左 `Orders` 对右 `订单` 这种改名场景，按位置会串行），找不到才退回
 /// 第 `index` 张；CSV 没有工作表名，名字留空。
+fn pick_sheet(
+    sheets: Vec<(String, fc_core::table::Table)>,
+    index: usize,
+    prefer: Option<&str>,
+) -> Option<(fc_core::table::Table, String, bool)> {
+    if sheets.is_empty() {
+        return None;
+    }
+    let by_name = prefer.and_then(|want| {
+        sheets
+            .iter()
+            .position(|(name, _)| name.trim() == want.trim())
+    });
+    let (at, matched) = match by_name {
+        Some(at) => (at, true),
+        None => (index.min(sheets.len() - 1), prefer.is_none()),
+    };
+    let (name, mut table) = sheets.into_iter().nth(at)?;
+    table.has_header = true;
+    Some((table, name, matched))
+}
+
 fn load_table(
     path: &Path,
     index: usize,
@@ -181,25 +203,36 @@ fn load_table(
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "xlsx" | "xlsm"));
     if is_excel {
-        let sheets = fc_core::office::sheet_tables(path).ok()?;
-        if sheets.is_empty() {
-            return None;
-        }
-        let by_name = prefer.and_then(|want| {
-            sheets
-                .iter()
-                .position(|(name, _)| name.trim() == want.trim())
-        });
-        let (at, matched) = match by_name {
-            Some(at) => (at, true),
-            None => (index.min(sheets.len() - 1), prefer.is_none()),
-        };
-        let (name, mut table) = sheets.into_iter().nth(at)?;
-        table.has_header = true;
-        return Some((table, name, matched));
+        return pick_sheet(fc_core::office::sheet_tables(path).ok()?, index, prefer);
     }
     let text = std::fs::read_to_string(path).ok()?;
     Some((fc_core::table::parse_text(&text, true), String::new(), true))
+}
+
+/// 同一套读法，但内容来自给定的字节（网格里有未保存的格子改动时用）。
+fn load_table_bytes(
+    input: &SideInput,
+    bytes: &[u8],
+    index: usize,
+    prefer: Option<&str>,
+) -> Option<(fc_core::table::Table, String, bool)> {
+    let name: &Path = match input {
+        SideInput::Local(path) => path.as_path(),
+        SideInput::Member { rel, .. } => Path::new(rel),
+    };
+    let is_excel = name
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "xlsx" | "xlsm"));
+    if is_excel {
+        return pick_sheet(
+            fc_core::office::sheet_tables_bytes(bytes).ok()?,
+            index,
+            prefer,
+        );
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some((fc_core::table::parse_text(text, true), String::new(), true))
 }
 
 /// 「怎么对的」这一段摘要：工作表名、主键、容差、顺序不同的行数。
@@ -320,13 +353,44 @@ pub fn table_grid(
     mode: &TableMode,
     opts: &fc_core::DiffOptions,
 ) -> FileView {
-    let Some((left_table, left_sheet, _)) = load_table(left, mode.sheet, None) else {
+    table_grid_sides(
+        &SideInput::Local(left.to_path_buf()),
+        &SideInput::Local(right.to_path_buf()),
+        None,
+        None,
+        mode,
+        opts,
+    )
+}
+
+/// 同一套网格，但某一侧可以给一份字节（有未保存的格子改动时按内存内容重画）。
+pub fn table_grid_sides(
+    left: &SideInput,
+    right: &SideInput,
+    left_bytes: Option<&[u8]>,
+    right_bytes: Option<&[u8]>,
+    mode: &TableMode,
+    opts: &fc_core::DiffOptions,
+) -> FileView {
+    let load = |input: &SideInput, bytes: Option<&[u8]>, index: usize, prefer: Option<&str>| {
+        match bytes {
+            Some(bytes) => load_table_bytes(input, bytes, index, prefer),
+            None => match input {
+                SideInput::Local(path) => load_table(path, index, prefer),
+                SideInput::Member { .. } => input
+                    .bytes()
+                    .and_then(|bytes| load_table_bytes(input, &bytes, index, prefer)),
+            },
+        }
+    };
+    let Some((left_table, left_sheet, _)) = load(left, left_bytes, mode.sheet, None) else {
         return FileView::Note(
             trs("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）").to_string(),
         );
     };
     let prefer = (!left_sheet.is_empty()).then_some(left_sheet.as_str());
-    let Some((right_table, right_sheet, right_matched)) = load_table(right, mode.sheet, prefer)
+    let Some((right_table, right_sheet, right_matched)) =
+        load(right, right_bytes, mode.sheet, prefer)
     else {
         return FileView::Note(
             trs("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）").to_string(),
@@ -1202,8 +1266,39 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_side_still_shows_something() {
-        let left = temp("only.txt", b"hello\n");
+    fn grid_can_be_drawn_from_unsaved_bytes() {
+        // 网格里有没有保存的格子改动时，按给进来的字节重画，磁盘上的原文不参与。
+        let left = temp("m1.csv", b"id,name\n1,A\n");
+        let right = temp("m2.csv", b"id,name\n1,B\n");
+        let opts = fc_core::DiffOptions::default();
+        let mode = TableMode {
+            key: 0,
+            tolerance: 0.0,
+            sheet: 0,
+            map: Vec::new(),
+        };
+        let right_now = b"id,name\n1,A\n";
+        match table_grid_sides(
+            &SideInput::Local(left),
+            &SideInput::Local(right),
+            None,
+            Some(right_now),
+            &mode,
+            &opts,
+        ) {
+            FileView::Grid(data) => {
+                assert_eq!(data.grid.rows.len(), 1);
+                assert!(
+                    !data.grid.rows[0].differs(),
+                    "右侧内存里已经是 A，不该再报差异"
+                );
+            }
+            other => panic!("expected grid, got {}", other.kind_label()),
+        }
+    }
+
+    #[test]
+    fn a_missing_side_still_shows_something() {        let left = temp("only.txt", b"hello\n");
         let right = std::env::temp_dir().join("fcmp-view-does-not-exist.txt");
         let _ = std::fs::remove_file(&right);
         let view = build(

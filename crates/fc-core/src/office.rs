@@ -762,7 +762,15 @@ pub struct Sheet {
 }
 
 fn sheets(path: &Path) -> std::io::Result<Vec<Sheet>> {
-    let mut archive = open_zip(path)?;
+    sheets_of(open_zip(path)?)
+}
+
+fn open_zip_bytes(bytes: &[u8]) -> std::io::Result<ZipArchive<std::io::Cursor<Vec<u8>>>> {
+    ZipArchive::new(std::io::Cursor::new(bytes.to_vec()))
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))
+}
+
+fn sheets_of<R: Read + Seek>(mut archive: ZipArchive<R>) -> std::io::Result<Vec<Sheet>> {
     let shared = shared_strings(&mut archive);
     let plan = sheet_plan(&mut archive);
     let styles = styles(&mut archive);
@@ -797,14 +805,22 @@ pub fn sheet_names(path: &Path) -> std::io::Result<Vec<String>> {
 /// 工作簿里每个工作表摊成网格（O5 用）：`(工作表名, 表格)`。
 /// 表格按地址铺成行列，空行空列在末尾去掉；第一行当表头。
 pub fn sheet_tables(path: &Path) -> std::io::Result<Vec<(String, crate::table::Table)>> {
-    let sheets = sheets(path)?;
-    Ok(sheets
+    Ok(tables_of(sheets(path)?))
+}
+
+/// 同一套摊平，只是工作簿来自内存字节（未保存的逐格改动要能就地重新比较）。
+pub fn sheet_tables_bytes(bytes: &[u8]) -> std::io::Result<Vec<(String, crate::table::Table)>> {
+    Ok(tables_of(sheets_of(open_zip_bytes(bytes)?)?))
+}
+
+fn tables_of(sheets: Vec<Sheet>) -> Vec<(String, crate::table::Table)> {
+    sheets
         .into_iter()
         .map(|sheet| {
             let table = crate::table::from_cells(&sheet.cells, true);
             (sheet.name, table)
         })
-        .collect())
+        .collect()
 }
 
 fn shared_strings<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Vec<String> {
@@ -1134,11 +1150,7 @@ fn general_display(raw: &str) -> String {
         }
         None => text,
     };
-    if text == "-0" {
-        "0".to_string()
-    } else {
-        text
-    }
+    if text == "-0" { "0".to_string() } else { text }
 }
 
 /// 按数字格式把原始值写成「人看到的样子」。
@@ -2166,6 +2178,12 @@ mod tests {
     #[test]
     fn entities_decode() {
         assert_eq!(unescape("a &amp; b &#65; &#x42;"), "a & b A B");
+    }
+
+    /// 内存字节不是工作簿时只报错，不许 panic（网格重画会直接喂字节进来）。
+    #[test]
+    fn sheet_tables_bytes_rejects_garbage() {
+        assert!(sheet_tables_bytes(b"not a zip at all").is_err());
     }
 
     #[test]

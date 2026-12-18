@@ -1484,6 +1484,11 @@ struct Fcmp {
     /// 还没 Ctrl+S 的改动可以一步步撤回：每次动 `overrides` 前把旧状态压进来。
     /// 落了盘就走 `ops` 的撤销栈，这里只兜「内存里的改动」。
     undo_edits: Vec<edit::Overrides>,
+    /// 网格（CSV / TSV / xlsx）里还没 Ctrl+S 的整份字节：两侧各一份「磁盘字节 + 所有格子改动」。
+    /// 网格按路径读，所以在内存里改了格子就存到这儿，重画时优先用它。
+    grid_bytes: [Option<Vec<u8>>; 2],
+    /// 网格改动的撤销栈：每改一格压一份改动前的整份字节（`None`＝回到磁盘原文）。
+    grid_undo: Vec<[Option<Vec<u8>>; 2]>,
     line_edit: Option<LineEdit>,
     /// 实时重比的防抖轮次：每敲一键 +1，只有最后那一次定时器到点才真重算（BUG-15）。
     live_epoch: usize,
@@ -1835,6 +1840,8 @@ impl Fcmp {
             pending_note: None,
             overrides: edit::Overrides::default(),
             undo_edits: Vec::new(),
+            grid_bytes: [None, None],
+            grid_undo: Vec::new(),
             line_edit: None,
             live_epoch: 0,
             last_file_click: None,
@@ -5043,6 +5050,8 @@ impl Fcmp {
         self.expanded.clear();
         self.editing = None;
         self.overrides.clear();
+        self.grid_bytes = [None, None];
+        self.grid_undo.clear();
         self.line_edit = None;
         self.pins.clear();
         self.pin_pick = None;
@@ -5138,6 +5147,8 @@ impl Fcmp {
         // 手动对齐的行对也只属于上一份文件，一起清掉（O10）。
         if self.selected.as_deref() != Some(row.rel.as_str()) {
             self.overrides.clear();
+            self.grid_bytes = [None, None];
+            self.grid_undo.clear();
             self.line_edit = None;
             self.pins.clear();
             self.pin_pick = None;
@@ -5182,6 +5193,8 @@ impl Fcmp {
         let table = self.table_settings();
         // 有未保存的行内改动时不进网格：改动只存在文本行上，网格里看不到会当成没改。
         let grid = !self.grid_text && self.overrides.is_empty();
+        // 网格里没保存的格子改动：按内存内容重画，别拿磁盘原文把改动盖掉。
+        let gbytes = self.grid_bytes.clone();
         let struct_filter = self.struct_filter;
         let task = cx.background_executor().spawn(async move {
             let mut json_note = None;
@@ -5205,7 +5218,14 @@ impl Fcmp {
                 && overrides.is_empty()
             {
                 let view = if grid {
-                    fileview::table_grid(l, r, &mode, &opts)
+                    fileview::table_grid_sides(
+                        &left,
+                        &right,
+                        gbytes[0].as_deref(),
+                        gbytes[1].as_deref(),
+                        &mode,
+                        &opts,
+                    )
                 } else {
                     fileview::table_view(l, r, &mode, align, &opts)
                 };
@@ -5906,6 +5926,153 @@ impl Fcmp {
             until,
             lines,
         });
+    }
+
+    /// 网格里读某一侧的当前内容：有未保存的格子改动就用内存那份，否则读原文。
+    fn read_grid_side(
+        &self,
+        side: Side,
+        base: &std::path::Path,
+        rel: &str,
+        archive: bool,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(bytes) = self.grid_bytes_of(side) {
+            return Ok(bytes.to_vec());
+        }
+        read_side_bytes(base, rel, archive)
+    }
+
+    /// 网格里有没有还没保存的格子改动。
+    fn has_grid_edits(&self) -> bool {
+        self.grid_bytes.iter().any(Option::is_some)
+    }
+
+    fn grid_bytes_of(&self, side: Side) -> Option<&[u8]> {
+        let at = if side == Side::Left { 0 } else { 1 };
+        self.grid_bytes[at].as_deref()
+    }
+
+    /// 动网格内存之前先把两侧快照压进撤销栈（Ctrl+Z 一格一格退）。
+    fn note_grid_undo(&mut self) {
+        if self.grid_undo.len() >= 200 {
+            self.grid_undo.remove(0);
+        }
+        self.grid_undo.push(self.grid_bytes.clone());
+    }
+
+    /// 记下这一侧网格的新内容（只改内存；Ctrl+S 才落盘）。
+    fn set_grid_bytes(&mut self, side: Side, bytes: Vec<u8>) {
+        let at = if side == Side::Left { 0 } else { 1 };
+        self.grid_bytes[at] = Some(bytes);
+    }
+
+    /// 按内存里的字节把网格重画一遍（不走 open_files / open_diff：那两个会把改动清掉）。
+    fn refresh_grid(&mut self, cx: &mut Context<Self>) {
+        let Some(rel) = self.selected.clone() else {
+            cx.notify();
+            return;
+        };
+        let (Some(left), Some(right)) = self.side_inputs(&rel) else {
+            cx.notify();
+            return;
+        };
+        let Some(mode) = self.table_settings() else {
+            cx.notify();
+            return;
+        };
+        let opts = self.diff_opts();
+        let lb = self.grid_bytes[0].clone();
+        let rb = self.grid_bytes[1].clone();
+        let view = fileview::table_grid_sides(
+            &left,
+            &right,
+            lb.as_deref(),
+            rb.as_deref(),
+            &mode,
+            &opts,
+        );
+        let (pos, col) = self.grid_cursor;
+        self.install_view(view);
+        self.grid_cursor = (pos, col);
+        self.grid_restore = Some((pos, col));
+        cx.notify();
+    }
+
+    /// Ctrl+S 时把网格的两侧改动写回去（本地文件走 `ops`，归档成员整份换）。
+    /// `saved` / `failed` 是给调用方拼提示用的。
+    fn save_grid(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.has_grid_edits() {
+            return false;
+        }
+        let Some(rel) = self.selected.clone() else {
+            return false;
+        };
+        let mut saved: Vec<String> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        let mut jobs: Vec<Job> = Vec::new();
+        for side in [Side::Left, Side::Right] {
+            let at = if side == Side::Left { 0 } else { 1 };
+            let Some(bytes) = self.grid_bytes[at].clone() else {
+                continue;
+            };
+            let Some((base, rel, archive)) = self.grid_target(side) else {
+                failed.push(tr("找不到这一侧的文件").to_string());
+                continue;
+            };
+            let name = if side == Side::Left {
+                tr("左")
+            } else {
+                tr("右")
+            };
+            if archive {
+                saved.push(trf(format!("{name} 1 格")));
+                jobs.push(Job::WriteMember {
+                    target: base,
+                    rel: rel.clone(),
+                    bytes,
+                });
+                continue;
+            }
+            let path = if rel.is_empty() {
+                base.clone()
+            } else {
+                base.join(&rel)
+            };
+            match apply::commit(
+                &mut self.ops,
+                &path,
+                bytes,
+                trf(format!("保存表格改动（{name}）")),
+            ) {
+                Ok(true) => saved.push(trf(format!("{name} 1 格"))),
+                Ok(false) => {}
+                Err(err) => failed.push(format!("{name}：{err}")),
+            }
+        }
+        self.grid_bytes = [None, None];
+        self.grid_undo.clear();
+        let _ = cx;
+        if !failed.is_empty() {
+            self.status = trf(format!("保存失败：{}", failed.join("；"))).into();
+            return true;
+        }
+        if !jobs.is_empty() {
+            self.start_jobs(
+                jobs,
+                trf(format!("保存到归档（{}）", saved.join("，"))),
+                Some(rel),
+                cx,
+            );
+            return true;
+        }
+        if let Some(index) = self.cursor_index() {
+            self.open_diff(index, cx);
+            self.status = trf(format!("已保存（{}）", saved.join("，"))).into();
+        } else {
+            self.status = trf(format!("已保存（{}）", saved.join("，"))).into();
+            cx.notify();
+        }
+        true
     }
 
     /// 当前比较规则：忽略空白 / 忽略大小写。界面把「只差空白或大小写」的行
@@ -6893,10 +7060,11 @@ impl Fcmp {
             table_col_letter(col),
             self.grid_row_no(pos)
         ));
-        let bytes = if archive {
-            archive_ops::read_any_entry(&base, &rel)
-        } else {
-            std::fs::read(&path).map_err(|err| trf(format!("读不了 {}：{err}", path.display())))
+        // 有未保存的格子改动时以内存里那份为底，否则读原文。
+        let bytes = match self.grid_bytes_of(side).map(<[u8]>::to_vec) {
+            Some(bytes) => Ok(bytes),
+            None if archive => archive_ops::read_any_entry(&base, &rel),
+            None => std::fs::read(&path).map_err(|err| trf(format!("读不了 {}：{err}", path.display()))),
         };
         let bytes = match bytes {
             Ok(bytes) => bytes,
@@ -6910,52 +7078,22 @@ impl Fcmp {
                 self.status = trf(format!("{note}：这一格本来就是这个值，没有写")).into();
                 cx.notify();
             }
-            Ok((new_bytes, _)) if archive => {
-                self.status = trf(format!("正在{note}…")).into();
-                self.grid_restore = Some((pos, col));
-                self.start_jobs(
-                    vec![Job::WriteMember {
-                        target: base,
-                        rel: rel.clone(),
-                        bytes: new_bytes,
-                    }],
-                    note,
-                    Some(rel),
-                    cx,
-                );
-            }
             Ok((new_bytes, _)) => {
-                match apply::commit(&mut self.ops, &path, new_bytes, note.clone()) {
-                    Ok(true) => {
-                        let note_line =
-                            trf(format!("{note} · {}（Ctrl+Z 可撤销）", path.display()));
-                        self.status = note_line.clone().into();
-                        self.sync_pending = None;
-                        self.pending_note = Some(note_line.into());
-                        self.jump_after_load = Some(true);
-                        self.jump_after_load_line = Some(table_row + 1);
-                        self.grid_restore = Some((pos, col));
-                        if self.pair {
-                            let left = PathBuf::from(self.left_path.trim());
-                            let right = PathBuf::from(self.right_path.trim());
-                            self.open_files(left, right, cx);
-                        } else if let Some(ix) = self.cursor_index() {
-                            self.open_diff(ix, cx);
-                        } else {
-                            self.jump_after_load = None;
-                            self.jump_after_load_line = None;
-                            cx.notify();
-                        }
-                    }
-                    Ok(false) => {
-                        self.status = trf(format!("{note}：这一格没有变化，没有写")).into();
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        self.status = trf(format!("{note}失败：{err}")).into();
-                        cx.notify();
-                    }
-                }
+                // 只改内存：格子改动进 `grid_bytes`，不碰盘，Ctrl+S 才写回，Ctrl+Z 可撤。
+                self.note_grid_undo();
+                self.set_grid_bytes(side, new_bytes);
+                let note_line = trf(format!(
+                    "{note} · 未保存，Ctrl+S 才写盘（Ctrl+Z 可撤回）"
+                ));
+                self.status = note_line.clone().into();
+                self.sync_pending = None;
+                self.pending_note = None;
+                self.jump_after_load = None;
+                self.jump_after_load_line = None;
+                self.grid_restore = Some((pos, col));
+                self.refresh_grid(cx);
+                self.status = note_line.into();
+                cx.notify();
             }
             Err(err) => {
                 self.status = trf(format!("{note}失败：{err}")).into();
@@ -7059,8 +7197,9 @@ impl Fcmp {
                 tname.display()
             )));
         }
-        let tbytes = read_side_bytes(&tbase, &trel, tarchive)?;
-        let sbytes = read_side_bytes(&sbase, &srel, sarchive)?;
+        // 网格里有未保存的格子改动时，以内存那份为底算，别再拿磁盘原文去覆盖它。
+        let tbytes = self.read_grid_side(target, &tbase, &trel, tarchive)?;
+        let sbytes = self.read_grid_side(from, &sbase, &srel, sarchive)?;
         let tlines = edit::lines_of(&tbytes)?;
         let slines = edit::lines_of(&sbytes)?;
         let ttext = tlines.join("\n");
@@ -7180,7 +7319,7 @@ impl Fcmp {
                 cx,
             );
         } else {
-            self.commit_grid_bytes(&base, &rel, new_text.into_bytes(), note, (pos, col), cx);
+            self.commit_grid_bytes(target, &base, &rel, new_text.into_bytes(), note, (pos, col), cx);
         }
     }
 
@@ -7602,7 +7741,7 @@ impl Fcmp {
         let pos_col = self.grid_cursor;
         match plan {
             GridPlan::Rows { changes, .. } => {
-                let tbytes = match read_side_bytes(&tbase, &trel, tarchive) {
+                let tbytes = match self.read_grid_side(target, &tbase, &trel, tarchive) {
                     Ok(bytes) => bytes,
                     Err(msg) => {
                         self.status = trf(format!("同步失败：{msg}")).into();
@@ -7645,18 +7784,18 @@ impl Fcmp {
                         cx,
                     );
                 } else {
-                    self.commit_grid_bytes(&tbase, &trel, new_bytes, note, pos_col, cx);
+                    self.commit_grid_bytes(target, &tbase, &trel, new_bytes, note, pos_col, cx);
                 }
             }
             GridPlan::Cells { cells, .. } => {
-                let tbytes = match read_side_bytes(&tbase, &trel, tarchive) {
+                let tbytes = match self.read_grid_side(target, &tbase, &trel, tarchive) {
                     Ok(bytes) => bytes,
                     Err(msg) => {
                         self.status = trf(format!("同步失败：{msg}")).into();
                         return cx.notify();
                     }
                 };
-                let sbytes = match read_side_bytes(&sbase, &srel, sarchive) {
+                let sbytes = match self.read_grid_side(from, &sbase, &srel, sarchive) {
                     Ok(bytes) => bytes,
                     Err(msg) => {
                         self.status = trf(format!("同步失败：{msg}")).into();
@@ -7701,15 +7840,16 @@ impl Fcmp {
                         cx,
                     );
                 } else {
-                    self.commit_grid_bytes(&tbase, &trel, new_bytes, note, pos_col, cx);
+                    self.commit_grid_bytes(target, &tbase, &trel, new_bytes, note, pos_col, cx);
                 }
             }
         }
     }
 
-    /// 表格写回落盘 + 收尾（留住提示、重读、回到刚才那一格）。
+    /// 表格改动只留在内存（`grid_bytes`）：不碰盘、可撤销，Ctrl+S 才写回。
     fn commit_grid_bytes(
         &mut self,
+        target: Side,
         base: &std::path::Path,
         rel: &str,
         bytes: Vec<u8>,
@@ -7722,23 +7862,20 @@ impl Fcmp {
         } else {
             base.join(rel)
         };
-        match apply::commit(&mut self.ops, &path, bytes, note.clone()) {
-            Ok(true) => {
-                let done = trf(format!("{note} · {}（Ctrl+Z 可撤销）", path.display()));
-                self.after_grid_write(done, pos_col.0, pos_col.1, cx);
-            }
-            Ok(false) => {
-                self.status = trf(format!("{note}：写出来的内容跟原来一样，没有写")).into();
-                cx.notify();
-            }
-            Err(err) => {
-                self.status = trf(format!("{note}失败：{err}")).into();
-                cx.notify();
-            }
+        if self.grid_bytes_of(target) == Some(bytes.as_slice()) {
+            self.status = trf(format!("{note}：写出来的内容跟原来一样，没有改")).into();
+            return cx.notify();
         }
+        self.note_grid_undo();
+        self.set_grid_bytes(target, bytes);
+        let done = trf(format!(
+            "{note} · {} · 未保存，Ctrl+S 才写盘（Ctrl+Z 可撤回）",
+            path.display()
+        ));
+        self.after_grid_write(done, pos_col.0, pos_col.1, cx);
     }
 
-    /// 写回成功后的收尾：提示留住、重读、回到刚才那一格。
+    /// 内存里改完之后的收尾：提示留住、按内存内容重画、回到刚才那一格。
     fn after_grid_write(
         &mut self,
         note_line: String,
@@ -7748,21 +7885,13 @@ impl Fcmp {
     ) {
         self.status = note_line.clone().into();
         self.sync_pending = None;
-        self.pending_note = Some(note_line.into());
-        self.jump_after_load = Some(true);
-        self.jump_after_load_line = Some(self.grid_row_no(pos));
+        self.pending_note = None;
+        self.jump_after_load = None;
+        self.jump_after_load_line = None;
         self.grid_restore = Some((pos, col));
-        if self.pair {
-            let left = PathBuf::from(self.left_path.trim());
-            let right = PathBuf::from(self.right_path.trim());
-            self.open_files(left, right, cx);
-        } else if let Some(ix) = self.cursor_index() {
-            self.open_diff(ix, cx);
-        } else {
-            self.jump_after_load = None;
-            self.jump_after_load_line = None;
-            cx.notify();
-        }
+        self.refresh_grid(cx);
+        self.status = note_line.into();
+        cx.notify();
     }
 
     /// 网格里 `Ctrl+R/L`：把对面这一格写进目标侧这一格（CSV / TSV，一步撤销）。
@@ -7872,7 +8001,7 @@ impl Fcmp {
                 );
             }
             Ok((new_bytes, _)) => {
-                self.commit_grid_bytes(&base, &rel, new_bytes, note, (pos, col), cx);
+                self.commit_grid_bytes(target, &base, &rel, new_bytes, note, (pos, col), cx);
             }
             Err(msg) => {
                 self.status = trf(format!("{note}失败：{msg}")).into();
@@ -7939,14 +8068,14 @@ impl Fcmp {
             side_label(target),
             side_label(source)
         ));
-        let tbytes = match read_side_bytes(base, rel, archive) {
+        let tbytes = match self.read_grid_side(target, base, rel, archive) {
             Ok(bytes) => bytes,
             Err(msg) => {
                 self.status = trf(format!("{note}失败：{msg}")).into();
                 return cx.notify();
             }
         };
-        let sbytes = match read_side_bytes(&sbase, &srel, sarchive) {
+        let sbytes = match self.read_grid_side(source, &sbase, &srel, sarchive) {
             Ok(bytes) => bytes,
             Err(msg) => {
                 self.status = trf(format!("{note}失败：{msg}")).into();
@@ -7976,7 +8105,7 @@ impl Fcmp {
                 );
             }
             Ok(Some(new_bytes)) => {
-                self.commit_grid_bytes(base, rel, new_bytes, note, pos_col, cx);
+                self.commit_grid_bytes(target, base, rel, new_bytes, note, pos_col, cx);
             }
             Err(msg) => {
                 self.status = trf(format!("{note}失败：{msg}")).into();
@@ -8238,6 +8367,10 @@ impl Fcmp {
 
     /// Ctrl+S：把两侧的改动按行号写回各自文件（目录直接写，归档成员整份换）。
     fn save_edits(&mut self, cx: &mut Context<Self>) {
+        // 网格（CSV / TSV / xlsx）的格子改动是整份字节，单独一条保存路。
+        if self.has_grid_edits() && self.save_grid(cx) {
+            return;
+        }
         if self.overrides.is_empty() {
             self.status = tr("没有要保存的修改").into();
             cx.notify();
@@ -8352,6 +8485,7 @@ impl Fcmp {
             }
         }
         self.overrides.clear();
+        self.undo_edits.clear();
         self.line_edit = None;
         if !failed.is_empty() {
             self.status = trf(format!("保存失败：{}", failed.join("；"))).into();
@@ -8380,12 +8514,17 @@ impl Fcmp {
 
     /// 丢掉未保存的改动。
     fn discard_edits(&mut self, cx: &mut Context<Self>) {
-        if self.overrides.is_empty() {
+        if self.overrides.is_empty() && !self.has_grid_edits() {
             return;
         }
+        let grid = self.has_grid_edits();
         self.overrides.clear();
+        self.grid_bytes = [None, None];
+        self.grid_undo.clear();
         self.line_edit = None;
-        if let Some(index) = self.cursor_index() {
+        if grid {
+            self.refresh_grid(cx);
+        } else if let Some(index) = self.cursor_index() {
             self.open_diff(index, cx);
         }
         self.status = tr("已放弃未保存的改动").into();
@@ -11940,6 +12079,20 @@ impl Fcmp {
     }
 
     fn undo(&mut self, cx: &mut Context<Self>) {
+        // 网格里的格子改动（CSV / TSV / xlsx）：一步退一份整份字节。
+        if matches!(self.file, Some(FileView::Grid(_)))
+            && let Some(prev) = self.grid_undo.pop()
+        {
+            self.grid_bytes = prev;
+            self.sync_pending = None;
+            self.status = if self.has_grid_edits() {
+                tr("已撤销一步格子改动（还有未保存的改动）").into()
+            } else {
+                tr("已撤销：没有未保存的格子改动了").into()
+            };
+            self.refresh_grid(cx);
+            return;
+        }
         // 内存里的改动优先：同步 / 行内编辑还没 Ctrl+S，撤回的一律是这些。
         if let Some(prev) = self.undo_edits.pop() {
             self.overrides = prev;
@@ -13086,9 +13239,9 @@ impl Fcmp {
         self.status = done.clone().into();
         // 同步触发的重读同样要留住完成提示（BUG-11）。
         let _ = label;
-        if self.pair {
-            // 两个文件直接比：改动只在内存里，按内存内容重算这一对。
-            // 绝不能走 open_files——那会清空 overrides 再按磁盘重读，刚同步的内容当场丢。
+        if self.pair || matches!(self.file, Some(FileView::Lines { .. })) {
+            // 改动只在内存里，按内存内容重算这一对（目录比较里的本地文件 / 归档成员同样如此）。
+            // 绝不能走 open_files / open_diff——那会清空 overrides 再按磁盘重读，刚同步的内容当场丢。
             self.pending_note = None;
             self.refresh_edited(cx);
             self.status = done.into();
@@ -13213,49 +13366,13 @@ impl Fcmp {
                 _ => None,
             }
         };
-        let Some((base, rel)) = resolved else {
+        let Some((_base, _rel)) = resolved else {
             self.status = tr("找不到要写回的文件").into();
             cx.notify();
             return false;
         };
-        // 归档成员还是当场写回（成员没有「内存版文件」这一层）；磁盘上的文件只改内存。
-        if !self.pair && archive_ops::is_archive(&base) {
-            // 归档成员：读出整份 → 换掉这一段 → 整份写回成员。
-            let spliced = archive_ops::read_any_entry(&base, &rel)
-                .and_then(|bytes| edit::spliced_bytes(&bytes, at, until, &new_lines));
-            match spliced {
-                Ok((_, 0)) => {
-                    self.status = trf(format!("{note}：这一侧这一段已经一样，没有写")).into();
-                    cx.notify();
-                    return false;
-                }
-                Ok((bytes, changed)) => {
-                    if clear {
-                        self.overrides.clear();
-                        self.line_edit = None;
-                    }
-                    // 单段写回之后，之前算好的「使两侧相同」确认就作废了（BUG-11）。
-                    self.sync_pending = None;
-                    self.start_jobs(
-                        vec![Job::WriteMember {
-                            target: base,
-                            rel: rel.clone(),
-                            bytes,
-                        }],
-                        trf(format!("{note}（{changed} 行）")),
-                        Some(rel),
-                        cx,
-                    );
-                    return false;
-                }
-                Err(err) => {
-                    self.status = trf(format!("{note}失败：{err}")).into();
-                    cx.notify();
-                    return false;
-                }
-            }
-        }
-        // 磁盘上的文件：只改内存里的这一份（跟行内编辑一套规矩）——不碰盘，
+        // 归档成员和磁盘上的文件一样：只改内存里的这一份，Ctrl+S 才写回去。
+        // （归档成员在 save_edits 里走 read_any_entry → patched_bytes_with → 整份写回。）
         // 所以没 Ctrl+S 之前随时可以 Ctrl+Z 撤回。
         let already = {
             let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
@@ -13289,9 +13406,10 @@ impl Fcmp {
         let note_line = trf(format!("{note}（{changed} 行）· 未保存，Ctrl+S 才写盘"));
         self.status = note_line.clone().into();
         self.sync_pending = None;
-        if self.pair {
-            // 两个文件直接比：按内存内容重算这一对，差异当场消失。
-            // 不能走 open_files——它会清掉 overrides 从磁盘重读，改动和撤销栈里的东西一起没了。
+        if self.pair || matches!(self.file, Some(FileView::Lines { .. })) {
+            // 按内存内容重算这一对，差异当场消失。两个文件直接比、目录比较里的文本文件
+            // （本地或归档成员）都走这里；绝不能走 open_files / open_diff——那会清掉
+            // overrides 从磁盘重读，刚同步的内容当场丢。
             self.pending_note = None;
             self.refresh_edited(cx);
             self.status = note_line.into();
@@ -16283,9 +16401,13 @@ impl Fcmp {
                 ));
         }
 
-        // 未保存的行改动：保存 / 放弃。
-        if !self.overrides.is_empty() {
-            let count = self.overrides.len();
+        // 未保存的改动：行改动按行数说，表格改动按格说。
+        if !self.overrides.is_empty() || self.has_grid_edits() {
+            let count = if self.has_grid_edits() {
+                tr("表格改动").to_string()
+            } else {
+                trf(format!("{} 行", self.overrides.len()))
+            };
             bar = bar
                 .child(sep())
                 .child(
@@ -16293,7 +16415,7 @@ impl Fcmp {
                         .px_1()
                         .text_xs()
                         .text_color(rgb(0xe0b050))
-                        .child(SharedString::from(trf(format!("未保存 {count} 行")))),
+                        .child(SharedString::from(trf(format!("未保存 {count}")))),
                 )
                 .child(glyph_button(
                     "icons/save.svg",
