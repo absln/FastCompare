@@ -9,6 +9,10 @@
 //! scrolling stay responsive while a 100k-entry folder is being read. All the
 //! actual comparison logic lives in `fc-core`, which the CLI uses too.
 
+// 发布版是 Windows GUI 子系统：双击 FastCompare.exe 不再弹控制台黑框。
+// debug 构建保留控制台，方便 `cargo run` 看 `debug_event` 等输出。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 // ====================================================================
 // ==== 1 模块 · 导入 · 常量与调色板 ====
 // ====================================================================
