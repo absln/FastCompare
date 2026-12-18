@@ -90,6 +90,7 @@ pub struct Session {
 }
 
 impl Session {
+    /// 会话在列表 / 标签页上显示的名字：没改过名就是「左名 - 右名」（UX-40）。
     pub fn title(&self) -> String {
         if !self.name.trim().is_empty() {
             return self.name.clone();
@@ -97,7 +98,7 @@ impl Session {
         let left = short_name(&self.left);
         let right = short_name(&self.right);
         match (left.is_empty(), right.is_empty()) {
-            (false, false) => format!("{left} ↔ {right}"),
+            (false, false) => format!("{left} - {right}"),
             (false, true) => left,
             (true, false) => right,
             (true, true) => trs("未命名会话").to_string(),
@@ -120,6 +121,9 @@ pub struct TabRec {
     pub left: String,
     #[serde(default)]
     pub right: String,
+    /// 这个标签页自己的名字（UX-40）：空 = 显示「左名 - 右名」。
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub selected: String,
     #[serde(default)]
@@ -491,6 +495,7 @@ mod tests {
             tabs: vec![TabRec {
                 left: "C:\\a".to_string(),
                 right: "C:\\b".to_string(),
+                name: "我的一对目录".to_string(),
                 selected: "sub\\x.txt".to_string(),
                 expanded: vec!["sub".to_string(), "sub\\deep".to_string()],
                 pins: vec![(3, 7)],
@@ -577,7 +582,7 @@ mod tests {
         assert_eq!(saved.sessions[0].name, "发布对比", "名字去掉首尾空格");
 
         saved.rename_session("s1", "");
-        assert_eq!(saved.sessions[0].title(), "a ↔ b", "留空回到按路径取名");
+        assert_eq!(saved.sessions[0].title(), "a - b", "留空回到按路径取名");
 
         saved.toggle_pin("s1");
         assert_eq!(saved.sessions[0].id, "s2", "取消置顶后回到按时间排");
@@ -586,7 +591,7 @@ mod tests {
     #[test]
     fn title_falls_back_to_folder_names() {
         let mut item = session("s1", "C:\\work\\left", "C:\\work\\right", 1);
-        assert_eq!(item.title(), "left ↔ right");
+        assert_eq!(item.title(), "left - right");
         item.name = "发布对比".to_string();
         assert_eq!(item.title(), "发布对比");
     }
@@ -655,7 +660,7 @@ mod tests {
             "第一次是新建"
         );
         assert_eq!(saved.sessions.len(), 1);
-        assert_eq!(saved.sessions[0].title(), "a ↔ b", "没名字时按文件夹名");
+        assert_eq!(saved.sessions[0].title(), "a - b", "没名字时按文件夹名");
 
         let id = saved.sessions[0].id.clone();
         saved.rename_session(&id, "发布对比");

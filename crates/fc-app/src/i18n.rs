@@ -1128,6 +1128,24 @@ static EN: &[(&str, &str)] = &[
         "Undid one cell edit (there are still unsaved changes)",
     ),
     ("表格改动", "cell edits"),
+    ("会话名", "Session name"),
+    (
+        "会话名已恢复默认（左名 - 右名）",
+        "Session name is back to the default (left - right)",
+    ),
+    (
+        "回车确定 · Esc 取消 · 留空＝回到默认的「左名 - 右名」",
+        "Enter to confirm · Esc to cancel · leave it empty for the default \"left - right\"",
+    ),
+    (
+        "改会话名：回车确定，Esc 取消，留空回默认",
+        "Rename this session: Enter to confirm, Esc to cancel, empty for the default",
+    ),
+    ("＋ 构建产物", "+ Build output"),
+    (
+        "构建产物规则已经齐了",
+        "The build-output rules are already in place",
+    ),
     (
         "只有文本视图能整段写回",
         "Only the text view can write a block back",
@@ -1573,6 +1591,8 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ),
     ("第 {} 行整行 · Ctrl+C 复制", "Whole row {} · Ctrl+C copies"),
     ("第 {} 行", "Row {}"),
+    ("会话名改成「{}」", "Session name is now \"{}\""),
+    ("已补上 {} 条构建产物规则", "Added {} build-output rule(s)"),
     ("第 {} 张", "Sheet {}"),
     ("第 {}–{} 行", "Rows {}–{}"),
     (

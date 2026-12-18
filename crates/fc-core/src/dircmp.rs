@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::crcache::{CrcCache, file_crc, file_sha256};
 use crate::dirdiff::{ContentMode, DirOptions, DirStats, Status};
 use crate::fsutil::{MAX_DEPTH, read_sorted};
+use crate::pattern::Patterns;
 
 const CHUNK: usize = 64 * 1024;
 /// 已经判出「不同」之后，还愿意把整份读完补一个 CRC 的体积上限（差异行不至于一堆「—」）。
@@ -133,6 +134,18 @@ pub struct DirSession {
     content_read: usize,
     /// 其中有多少个是「直接从 CRC 缓存里拿的结论」——这些文件根本没被打开。
     content_from_cache: usize,
+    /// 过滤框里的排除规则（UX-38）：命中的条目既不显示、也不参与父目录结论。
+    skip: Patterns,
+}
+
+/// 这个目录的某一级祖先是不是已经被排掉了。
+///
+/// 目录规则只写在祖先上也照样要把子孙一起收进来：不然「bin/ 被排掉、bin/Release 还在」
+/// 会让 bin 的差异从 Release 里漏出来。
+fn has_hidden_ancestor(hidden: &HashSet<String>, rel: &str) -> bool {
+    rel.char_indices()
+        .filter(|(_, ch)| *ch == '/')
+        .any(|(ix, _)| hidden.contains(&rel[..ix]))
 }
 
 struct SideScan {
@@ -209,6 +222,7 @@ impl ScanSnapshot {
             stats: DirStats::default(),
             content_read: 0,
             content_from_cache: 0,
+            skip: Patterns::default(),
         };
         session.index_directories();
         session
@@ -745,6 +759,7 @@ fn open_with_depth(
         stats: DirStats::default(),
         content_read: 0,
         content_from_cache: 0,
+        skip: Patterns::default(),
     };
     session.index_directories();
     if opts.content.reads_content() && !session.shallow {
@@ -868,34 +883,24 @@ impl DirSession {
             let right_path = self.right_root.join(&rel);
             // 漏斗顺序（便宜的在前，贵的在后）：
             //   ① 名称配对 —— 外层已经做完；
-            //   ② 元数据快筛（只智能 / 二进制档）：大小与修改时间一模一样 → 直接算相同，
-            //      一个字节都不读。复制出来的两份、同一个工程重扫都落在这一条上；
-            //      时间差 1 ms 就不采信，交给 ④ 去读。校验和 / 强校验两档不抄这条捷径——
-            //      那两档的卖点就是「每一对都有校验值，敢签字」；
+            //   ② 「大小 + 修改时间」只算**快速档**的结论，智能档不吃这条捷径：界面上选
+            //      「快速」才一个字节都不读。智能档（默认）宁可慢一点 —— 只差几个字节的
+            //      同一份文本、或者改过时间又改回来的文件，只有真读一遍才敢下结论；
             //   ③ 大小不同 → 按文本判等（跳 BOM、折 CRLF/LF）。同一份文本、一侧带 BOM
             //      或换行符不同，字节数就差几个，这种对不能算差异，否则它的父目录会跟着
             //      出现在「仅差异」里，跟用户的用法相反；
-            //   ④ 剩下的才读内容（逐块 / CRC / SHA，缓存命中则零读盘）。
+            //   ④ 剩下的才读内容（逐块 / CRC / SHA）。CRC 缓存命中就零读盘，所以同一个
+            //      目录第二次重扫本来就不读文件。
             // 目录结论永远由子项汇总，文件夹自身的时间戳不参与（见 `index_directories`）。
             let (left_stat, right_stat) = (stat_sig(&left_path), stat_sig(&right_path));
-            let meta_same = mode == ContentMode::Binary
-                && matches!(
-                    (&left_stat, &right_stat),
-                    (Ok((left_size, left_time)), Ok((right_size, right_time)))
-                        if left_size == right_size && left_time == right_time && *left_time != 0
-                );
-            let text_verdict = if meta_same {
-                Some(true)
-            } else {
-                match mode {
-                    ContentMode::Quick => None,
-                    _ => match (left_stat, right_stat) {
-                        (Ok((left_size, _)), Ok((right_size, _))) if left_size != right_size => {
-                            text_same(&left_path, &right_path, cancel)
-                        }
-                        _ => None,
-                    },
-                }
+            let text_verdict = match mode {
+                ContentMode::Quick => None,
+                _ => match (left_stat, right_stat) {
+                    (Ok((left_size, _)), Ok((right_size, _))) if left_size != right_size => {
+                        text_same(&left_path, &right_path, cancel)
+                    }
+                    _ => None,
+                },
             };
             let verdict =
                 if text_verdict.is_some() {
@@ -955,8 +960,58 @@ impl DirSession {
         self.index_directories();
     }
 
+    /// 下发过滤框里的排除规则（UX-38）。
+    ///
+    /// 下发之后被排除的条目**不再存在**：列表里不出现，父目录的结论与摘要也不再理它。
+    /// 规则没变就直接返回，免得每次重绘都把整棵树重算一遍。
+    pub fn set_exclusions(&mut self, skip: Patterns) {
+        if self.skip == skip {
+            return;
+        }
+        self.skip = skip;
+        self.index_directories();
+    }
+
+    pub fn exclusions(&self) -> &Patterns {
+        &self.skip
+    }
+
+    /// 某个目录的结论（按当前过滤规则算过的）。没有这个目录时按「不同」保守处理。
+    pub fn dir_status_of(&self, rel: &str) -> Status {
+        *self.dir_status.get(rel).unwrap_or(&Status::Different)
+    }
+
+    /// 被规则排掉的目录集合（含被排掉的祖先下面的整棵子树）。
+    fn hidden_dirs(&self) -> HashSet<String> {
+        let mut hidden: HashSet<String> = HashSet::new();
+        if self.skip.is_empty() {
+            return hidden;
+        }
+        let mut dirs: Vec<String> = self
+            .left_dirs
+            .iter()
+            .chain(self.right_dirs.iter())
+            .cloned()
+            .collect();
+        // 浅的先判：祖先落在集合里，子孙靠 `has_hidden_ancestor` 跟上。重复项无害。
+        dirs.sort_by_key(|rel| depth_of(rel));
+        for rel in dirs {
+            if rel.is_empty() {
+                continue;
+            }
+            if !self.skip.keeps(&rel, true) || has_hidden_ancestor(&hidden, &rel) {
+                hidden.insert(rel);
+            }
+        }
+        hidden
+    }
+
     /// Walk the union tree bottom-up and give every folder a size/mtime verdict.
     /// 统计与目录结论全部基于元数据 + 已缓存的逐字节结论，不读文件内容。
+    ///
+    /// 被过滤掉的条目当成**不存在**（UX-38）：一个目录里看得见的东西全都相同，
+    /// 那这个目录就是相同的，「仅差异」里整条消失——找差异的人不该被
+    /// 「里面只有被排除的构建产物不同」的目录牵着走。
     fn index_directories(&mut self) {
         self.stats = DirStats::default();
         // Empty folders have no children map entry, so the dir set is the
@@ -968,8 +1023,14 @@ impl DirSession {
             }
         }
         dirs.sort_by_key(|rel| std::cmp::Reverse(depth_of(rel)));
+        let hidden = self.hidden_dirs();
 
         for rel in dirs {
+            // 规则把整个目录排掉了：它自己不算、也不往父目录里报。
+            if hidden.contains(&rel) {
+                self.dir_status.insert(rel, Status::Same);
+                continue;
+            }
             let mut delta = DirStats::default();
             let mut all_same = true;
 
@@ -978,6 +1039,11 @@ impl DirSession {
                 let r = self.right.get(&rel);
                 for (name, a, b) in union(&l, &r).into_iter() {
                     let child_rel = join_rel(&rel, name);
+                    let is_dir =
+                        a.map(|v| v.is_dir).unwrap_or(false) || b.map(|v| v.is_dir).unwrap_or(false);
+                    if !self.skip.keeps(&child_rel, is_dir) || hidden.contains(&child_rel) {
+                        continue;
+                    }
                     match (a, b) {
                         (Some(a), Some(b)) if a.is_dir && b.is_dir => {
                             // A shallow session knows the folders exist but not
@@ -1080,9 +1146,11 @@ impl DirSession {
             return Err(format!("没有这个目录：{rel}"));
         }
 
-        let total = union_count(&self.left.get(rel), &self.right.get(rel));
         let mut entries = Vec::new();
         let deferred = 0usize;
+        // 被过滤框排掉的条目在这里就不存在了：翻页计数、总行数、「N 项」都按看得见的算。
+        let hidden = self.hidden_dirs();
+        let mut kept_rows = 0usize;
 
         {
             let l = self.left.get(rel);
@@ -1099,6 +1167,13 @@ impl DirSession {
             });
             let mut index = 0usize;
             for (name, a, b) in rows.into_iter() {
+                let look_dir =
+                    a.map(|v| v.is_dir).unwrap_or(false) || b.map(|v| v.is_dir).unwrap_or(false);
+                let look_rel = join_rel(rel, name);
+                if !self.skip.keeps(&look_rel, look_dir) || hidden.contains(&look_rel) {
+                    continue;
+                }
+                kept_rows += 1;
                 if index < offset {
                     index += 1;
                     continue;
@@ -1195,7 +1270,7 @@ impl DirSession {
         Ok(DirPage {
             entries,
             offset,
-            total,
+            total: kept_rows,
             deferred,
         })
     }
@@ -1294,31 +1369,6 @@ fn union<'a>(
         }
     }
     out
-}
-
-fn union_count(left: &Option<&Vec<Child>>, right: &Option<&Vec<Child>>) -> usize {
-    // Count the actual union; a cheap upper bound would break paging.
-    let mut count = 0usize;
-    let (mut i, mut j) = (0usize, 0usize);
-    let lv: &[Child] = left.as_ref().map(|v| v.as_slice()).unwrap_or(&[]);
-    let rv: &[Child] = right.as_ref().map(|v| v.as_slice()).unwrap_or(&[]);
-    while i < lv.len() || j < rv.len() {
-        match (lv.get(i), rv.get(j)) {
-            (Some(a), Some(b)) => match a.name.cmp(&b.name) {
-                std::cmp::Ordering::Less => i += 1,
-                std::cmp::Ordering::Greater => j += 1,
-                std::cmp::Ordering::Equal => {
-                    i += 1;
-                    j += 1;
-                }
-            },
-            (Some(_), None) => i += 1,
-            (None, Some(_)) => j += 1,
-            (None, None) => break,
-        }
-        count += 1;
-    }
-    count
 }
 
 #[allow(dead_code)]
@@ -1738,7 +1788,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn union_count_merges_names() {
+    fn union_merges_names() {
         let left = vec![
             Child {
                 name: "a".into(),
@@ -1761,8 +1811,58 @@ mod tests {
         }];
         let l = Some(&left);
         let r = Some(&right);
-        assert_eq!(union_count(&Some(&left), &Some(&right)), 3);
         assert_eq!(union(&l, &r).len(), 3);
+    }
+
+    /// UX-38：一个目录里只有被过滤掉的构建产物不同，目录本身就该是「相同」。
+    /// 用户的原话是「文件夹的差异主要看里面文件的内容」，看不见的东西不该继续算差异。
+    #[test]
+    fn excluded_build_output_does_not_keep_a_folder_different() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("l");
+        let right = dir.path().join("r");
+        for root in [&left, &right] {
+            std::fs::create_dir_all(root.join("src/app/bin/Release")).unwrap();
+            std::fs::write(root.join("src/app/main.cs"), b"same").unwrap();
+        }
+        // 只有左侧有构建产物：不排除的话，src 整条都是差异。
+        std::fs::write(left.join("src/app/bin/Release/app.exe"), b"binary").unwrap();
+
+        let mut session = open(
+            &left,
+            &right,
+            DirOptions::quick(),
+            10_000,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            session.dir_status.get("src"),
+            Some(&Status::Different),
+            "没过滤时 bin 里的产物让 src 变差异"
+        );
+        let page = session.children("src/app", 0, 100).unwrap();
+        assert!(
+            page.entries.iter().any(|node| node.name == "bin"),
+            "没过滤时 bin 是看得见的"
+        );
+
+        session.set_exclusions(Patterns::parse("bin/"));
+        assert_eq!(
+            session.dir_status.get(""),
+            Some(&Status::Same),
+            "把 bin 排掉之后整棵树都相同"
+        );
+        assert_eq!(session.dir_status.get("src/app"), Some(&Status::Same));
+        let page = session.children("src/app", 0, 100).unwrap();
+        assert!(
+            !page.entries.iter().any(|node| node.name == "bin"),
+            "被排除的目录不该再列出来"
+        );
+        assert_eq!(page.total, 1, "总行数也只算看得见的");
+        // 统计跟着走：没有差异了。
+        assert_eq!(session.stats().different, 0);
     }
 
     /// 预算用完以后，目录行必须还在（原来整体停下，后面的目录凭空消失）。
@@ -1996,10 +2096,10 @@ mod tests {
         }
     }
 
-    /// 智能（二进制）档的元数据快筛：大小与修改时间分秒不差就直接算相同、不读盘；
-    /// 校验和 / 强校验两档不吃这条捷径 —— 它们的卖点就是「每一对都有校验值」。
+    /// 智能档（默认）不吃「大小 + 时间一致就算相同」这条捷径：宁可慢，也不能把改过内容
+    /// 又改回时间戳的文件报成相同。要快就切「快速」档，要更硬就校验和 / 强校验。
     #[test]
-    fn smart_mode_trusts_identical_size_and_mtime_but_strict_modes_read_content() {
+    fn smart_mode_reads_content_even_when_size_and_mtime_agree() {
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("l");
         let right = dir.path().join("r");
@@ -2041,8 +2141,8 @@ mod tests {
 
         assert_eq!(
             status_in(crate::dirdiff::ContentMode::Binary),
-            Status::Same,
-            "智能档：大小 + 时间都对上就不读盘，照「相同」算"
+            Status::Different,
+            "智能档：大小 + 时间都对上，也要读一遍内容，字节不同就是差异"
         );
         assert_eq!(
             status_in(crate::dirdiff::ContentMode::Crc),

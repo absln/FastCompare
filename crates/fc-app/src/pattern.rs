@@ -1,144 +1,55 @@
-//! 过滤框的通配语法：`*`、`?`、`**`、行首 `/` 锚定、行尾 `/` 只匹配目录。
+//! 目录过滤框用到的两份语法：
+//! - 通配规则（`*` / `?` / `**` / 行首锚定 / 行尾只认目录）直接用引擎那份
+//!   （`fc_core::pattern::Patterns`）：目录结论也按同一套规则算（UX-38），两处不能有分歧；
+//! - 大小 / 时间规则留在界面这一层：它们是「我想看什么」，不参与「目录算不算相同」。
 //!
-//! 只有一种读法：**写出来的模式就是「排除」**，命中就藏起来（UX-26 统一口径）。
-//! 不提供 `!` 取反，也不提供「只看匹配」白名单——`!` 按字面字符匹配，写 `!*.md`
-//! 只会藏掉名字以 `!` 开头、`.md` 结尾的文件。不写任何规则 = 不过滤。
-//! 过滤框里一行一条规则，空格或逗号分隔也认；只看规则本身，不读磁盘上的 `.gitignore`。
+//! 老会话里 `!bin` 这种取反写法在 UX-26 之后已经没有意义（`!` 成了字面字符），
+//! 读盘时用 `migrate_bangs` 把行首的 `!` 去掉，还原当年「排除」的意思。
 
-/// 一条规则。
-#[derive(Debug, Clone)]
-struct Rule {
-    dir_only: bool,
-    anchored: bool,
-    /// 已经按 `/` 切好的各段，小写。
-    segments: Vec<String>,
-}
+pub use fc_core::pattern::Patterns;
 
-/// 一组规则；空组表示「不过滤」。
-#[derive(Debug, Default, Clone)]
-pub struct Patterns {
-    rules: Vec<Rule>,
-}
+/// 新比较默认带上的过滤规则：构建产物和依赖目录。
+///
+/// 这个工具是拿来比源码目录的，`bin/obj/target/node_modules` 里的东西十次有九次
+/// 只会在「仅差异」里制造噪声，还会把父目录一路拖成「不同」（`target/` 和 `bin/`
+/// 一样是编译输出，老默认只写了 bin/obj，Rust 工程就漏了——dev 会话里 `AgentEdge`
+/// 明明内容一致却还挂在「仅差异」上就是这么来的）。
+pub const DEFAULT_RULES: &str = "bin/\nobj/\ntarget/\nnode_modules/";
 
-impl Patterns {
-    pub fn parse(text: &str) -> Self {
-        let mut rules = Vec::new();
-        for raw in text.split([' ', ',', ';', '\t', '\n']) {
-            let mut token = raw.trim();
-            if token.is_empty() || token == "/" {
-                continue;
-            }
-            let mut anchored = false;
-            if let Some(rest) = token.strip_prefix('/') {
-                anchored = true;
-                token = rest;
-            }
-            let mut dir_only = false;
-            if let Some(rest) = token.strip_suffix('/') {
-                dir_only = true;
-                token = rest;
-            }
-            // 中间出现空段（`a//b`）就当没写；`**` 段保留。
-            let segments: Vec<String> = token
-                .split(['/', '\\'])
-                .filter(|seg| !seg.is_empty())
-                .map(|seg| seg.to_lowercase())
-                .collect();
-            if segments.is_empty() {
-                continue;
-            }
-            rules.push(Rule {
-                dir_only,
-                anchored,
-                segments,
-            });
-        }
-        Self { rules }
-    }
+/// 老默认规则里出现过的那几个名字：迁移时只认这一组，别把用户自己写的规则冲掉。
+const LEGACY_DEFAULTS: [&str; 5] = ["bin", "obj", "output", "target", "node_modules"];
 
-    pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
-    }
-
-    /// 命中任意一条规则就排除（藏起来）；没写规则、或哪条都没命中就留下。
-    pub fn keeps(&self, rel: &str, is_dir: bool) -> bool {
-        if self.rules.is_empty() {
-            return true;
-        }
-        let path: Vec<String> = rel
-            .split(['/', '\\'])
-            .filter(|seg| !seg.is_empty())
-            .map(|seg| seg.to_lowercase())
-            .collect();
-        !self
-            .rules
-            .iter()
-            .any(|rule| (!rule.dir_only || is_dir) && rule.hits(&path))
-    }
-}
-
-impl Rule {
-    fn hits(&self, path: &[String]) -> bool {
-        if self.anchored {
-            return match_from(&self.segments, path, 0) == Some(path.len());
-        }
-        // 未锚定：从任意一层开始匹配（`*.rs` 能命中 `src/main.rs`）。
-        (0..path.len()).any(|start| match_from(&self.segments, path, start) == Some(path.len()))
-    }
-}
-
-/// 从 `pat[pi]` 与 `path[si]` 开始比，能整段吃完就返回吃到的位置。
-fn match_from(pat: &[String], path: &[String], si: usize) -> Option<usize> {
-    let mut pi = 0;
-    let mut si = si;
-    while pi < pat.len() {
-        if pat[pi] == "**" {
-            // `**` 吃掉任意多段（含 0 段）。
-            if pi + 1 == pat.len() {
-                return Some(path.len());
-            }
-            for next in si..=path.len() {
-                if let Some(end) = match_from(&pat[pi + 1..], path, next) {
-                    return Some(end);
-                }
-            }
-            return None;
-        }
-        let seg = path.get(si)?;
-        if !segment_match(&pat[pi], seg) {
-            return None;
-        }
-        pi += 1;
-        si += 1;
-    }
-    Some(si)
-}
-
-/// 单段通配：`*` 任意字符、`?` 单个字符，其余按字面。
-fn segment_match(pat: &str, text: &str) -> bool {
-    let pat: Vec<char> = pat.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star: Option<(usize, usize)> = None;
-    while ti < text.len() {
-        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == text[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < pat.len() && pat[pi] == '*' {
-            star = Some((pi, ti));
-            pi += 1;
-        } else if let Some((sp, st)) = star {
-            pi = sp + 1;
-            ti = st + 1;
-            star = Some((sp, st + 1));
+/// 把老写法 `!bin` 迁成 `bin`：逐行去掉行首的一个 `!`（后面还有内容才动）。
+///
+/// UX-26 之前 `!` 表示「排除这条」；之后的语义是「写出来就是排除」，
+/// 于是 `!bin` 变成了去找名字叫 `!bin` 的条目——老会话里的 bin / obj / output
+/// 排除规则就这样全部失效，构建产物重新挤进列表（UX-39）。
+pub fn migrate_bangs(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        let lead = line.trim_start();
+        let indent = &line[..line.len() - lead.len()];
+        let body = lead.strip_prefix('!').unwrap_or(lead);
+        let fixed = if lead.starts_with('!') && !body.trim().is_empty() {
+            body
         } else {
-            return false;
-        }
+            lead
+        };
+        out.push(format!("{indent}{fixed}"));
     }
-    while pi < pat.len() && pat[pi] == '*' {
-        pi += 1;
+    // 老会话里存的如果就是工具当年自带的那几条（bin / obj / output），直接升到
+    // 现在的默认预设：那几条本来就不是用户手写的，顺带把 `target` 这类编译目录补上，
+    // 否则 Rust 工程会因为 `src/xxx/target/` 一直挂在「仅差异」上（UX-41）。
+    // 空规则不动——「什么都不想滤」是明确的意思，不能拿预设去盖。
+    let mut names = out
+        .iter()
+        .map(|line| line.trim().trim_end_matches('/'))
+        .filter(|name| !name.is_empty())
+        .peekable();
+    if names.peek().is_some() && names.all(|name| LEGACY_DEFAULTS.contains(&name)) {
+        return DEFAULT_RULES.to_string();
     }
-    pi == pat.len()
+    out.join("\n")
 }
 
 /// 目录过滤里的「大小 / 时间」两个维度。
@@ -362,6 +273,54 @@ mod tests {
     fn empty_pattern_keeps_everything() {
         assert!(keeps("", "src/main.rs", false));
         assert!(Patterns::parse("  ").is_empty());
+    }
+
+    /// UX-39：老会话里的 `!bin` 要迁成 `bin`，迁完的文本仍然按「命中即排除」读。
+    #[test]
+    fn legacy_bang_rules_are_migrated_to_plain_exclusions() {
+        // 整条规则集就是当年自带的那几条：直接升到现在的默认预设（补上 target 等）。
+        // 已经迁过一遍、盘上存成 `bin/obj/output` 的会话同样升，不然 dev 会话里的
+        // `AgentEdge` 还会因为 `src/relay/target/` 挂在「仅差异」上。
+        assert_eq!(
+            migrate_bangs("!bin\n!obj \n!output"),
+            DEFAULT_RULES.to_string()
+        );
+        assert_eq!(
+            migrate_bangs("bin\nobj \noutput"),
+            DEFAULT_RULES.to_string()
+        );
+        // 空规则是「什么都不滤」的意思，不拿预设去盖。
+        assert_eq!(migrate_bangs(""), "");
+        assert_eq!(migrate_bangs("\n  \n"), "\n  \n");
+        // 只要掺了用户自己写的东西，就只去掉 `!`，不擅自加规则。
+        assert_eq!(migrate_bangs("!bin\n*.bak"), "bin\n*.bak");
+        // 没有 `!` 的照原样，不碰空格和空行。
+        assert_eq!(migrate_bangs("bin\n\n*.bak"), "bin\n\n*.bak");
+        // 只有一个 `!` 的残行不动（那确实是名字里带 `!`）。
+        assert_eq!(migrate_bangs("!"), "!");
+        assert_eq!(migrate_bangs("!!bin"), "!bin");
+        // 迁完之后那条规则真的挡得住构建产物：`bin` 命中目录本身，
+        // 目录下面的 `bin/Release/...` 由引擎 / 列表的「整棵子树跟着藏」负责。
+        let migrated = migrate_bangs("!bin\n!obj");
+        assert!(!keeps(&migrated, "src/app/bin", true));
+        assert!(!keeps(&migrated, "obj", true));
+        assert!(keeps(&migrated, "src/app/main.cs", false));
+    }
+
+    /// 默认预设：Rust / .NET / 前端三种工程最常见的输出目录都得挡住，源码不能误伤。
+    #[test]
+    fn default_rules_hide_build_output_at_any_depth() {
+        for rel in [
+            "src/app/bin",
+            "src/relay/target",
+            "crates/fc-core/target",
+            "obj",
+            "web/node_modules",
+        ] {
+            assert!(!keeps(DEFAULT_RULES, rel, true), "{rel} 该被默认挡掉");
+        }
+        assert!(keeps(DEFAULT_RULES, "crates/fc-core/src/main.rs", false));
+        assert!(keeps(DEFAULT_RULES, "target.md", false));
     }
 
     #[test]

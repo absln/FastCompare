@@ -620,6 +620,15 @@ fn rule_lines(text: &str) -> Vec<&str> {
     text.split('\n').collect()
 }
 
+/// 一份全新的比较用哪套规则：忽略选项全默认，过滤框预置构建产物
+/// （`bin/`、`obj/`、`target/`、`node_modules/`），别让编译输出把整棵目录拖成「不同」。
+fn default_rules() -> store::Rules {
+    store::Rules {
+        filter: pattern::DEFAULT_RULES.to_string(),
+        ..store::Rules::default()
+    }
+}
+
 /// 第 `line` 行的字节区间（不含行尾换行）；行号越界就落到末尾的空位。
 fn rule_line_span(text: &str, line: usize) -> (usize, usize) {
     let mut start = 0;
@@ -1329,6 +1338,8 @@ enum PromptKind {
     Rename { rel: String, side: Side },
     /// 网格里就地改一格（CSV / TSV）：`pos` 是网格行号，`col` 是网格列号。
     CellEdit { pos: usize, col: usize, side: Side },
+    /// 给当前标签页 / 会话改名（UX-40）：标签双击进来，回车确定。
+    TabName,
 }
 
 /// 一个比较标签页只记住两侧路径和选中的文件，切回来时重新扫描，
@@ -1337,6 +1348,9 @@ enum PromptKind {
 struct Tab {
     left: String,
     right: String,
+    /// 标签页 / 会话的名字。空 = 用默认名「左名 - 右名」（UX-40）；
+    /// 改过之后标签一直显示这个名字，落盘跟着走。
+    name: String,
     selected: Option<String>,
     /// 这个标签页里手动展开过的目录（相对路径）。
     expanded: Vec<String>,
@@ -1358,9 +1372,15 @@ struct Tab {
 }
 
 impl Tab {
+    /// 标签页上显示的字：用户改过名就用它，没改过就是「左名 - 右名」（UX-40）。
+    /// 会话列表里的默认名也是同一套（`store::Session::title`），两处不会打架。
     fn title(&self) -> String {
         if self.blank || self.left.trim().is_empty() && self.right.trim().is_empty() {
             return tr("新建比较").to_string();
+        }
+        let custom = self.name.trim();
+        if !custom.is_empty() {
+            return custom.to_string();
         }
         let name = |path: &str| -> String {
             std::path::Path::new(path)
@@ -1369,7 +1389,12 @@ impl Tab {
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| path.to_string())
         };
-        format!("{} ↔ {}", name(&self.left), name(&self.right))
+        match (self.left.trim().is_empty(), self.right.trim().is_empty()) {
+            (false, false) => format!("{} - {}", name(&self.left), name(&self.right)),
+            (false, true) => name(&self.left),
+            (true, false) => name(&self.right),
+            (true, true) => tr("新建比较").to_string(),
+        }
     }
 }
 
@@ -1380,6 +1405,9 @@ struct Fcmp {
     focus: FocusHandle,
     left_path: String,
     right_path: String,
+    /// 当前标签页 / 会话的名字（UX-40）：空 = 用默认的「左名 - 右名」。
+    /// 标签双击能改，改完标签、会话列表、落盘的会话条目三处一致。
+    tab_name: String,
     editing: Option<Side>,
     session: Option<DirSession>,
     expanded: HashSet<String>,
@@ -1760,6 +1788,7 @@ impl Fcmp {
             focus,
             left_path: String::new(),
             right_path: String::new(),
+            tab_name: String::new(),
             editing: None,
             session: None,
             expanded: HashSet::new(),
@@ -1946,7 +1975,9 @@ impl Fcmp {
             i18n::set_lang(lang);
         }
         // 过滤框跟着上次的规则走（下面那个 `FCMP_DEBUG_FILTER_TEXT` 会再盖一次）。
-        app.filter_text = app.saved.filter.clone();
+        // 老会话里的 `!bin` 是当年「排除」的写法，UX-26 之后 `!` 成了字面字符，
+        // 这里顺手迁成 `bin`，不然 bin / obj / output 会重新挤进列表（UX-39）。
+        app.filter_text = pattern::migrate_bangs(&app.saved.filter);
         // 分段上下文行数也跟着上次走（旧会话文件没有这一项时默认 3）。
         if CONTEXT_CHOICES.contains(&app.saved.context) {
             app.context = app.saved.context;
@@ -2051,6 +2082,7 @@ impl Fcmp {
                 .map(|rec| Tab {
                     left: rec.left.clone(),
                     right: rec.right.clone(),
+                    name: rec.name.clone(),
                     selected: if rec.selected.trim().is_empty() {
                         None
                     } else {
@@ -2071,6 +2103,7 @@ impl Fcmp {
             let tab = app.tabs[app.active].clone();
             app.left_path = tab.left;
             app.right_path = tab.right;
+            app.tab_name = tab.name;
             app.preselect = tab.selected;
             app.pending_expanded = tab.expanded.clone();
             // 列宽跟它属于的那份文件一起恢复：重启回来还是上次拖开的宽度（R3）。
@@ -2335,11 +2368,13 @@ impl Fcmp {
         {
             self.tabs.push(Tab {
                 blank: true,
-                rules: store::Rules::default(),
+                rules: default_rules(),
                 ..Default::default()
             });
             self.active = self.tabs.len() - 1;
             self.reset_compare();
+            // 新比较一律从默认规则起步（过滤框预置构建产物），别把上一对的规则带过来。
+            self.apply_rules(&default_rules());
         }
         self.left_path = left;
         self.right_path = right;
@@ -2638,12 +2673,13 @@ impl Fcmp {
             .iter()
             .enumerate()
             .map(|(ix, tab)| {
-                // 活动标签页用内存里的最新状态（展开的目录、规则可能刚变过）。
-                let (left, right, selected, expanded, pins, rules, grid_cols, grid_cols_rel) =
+                // 活动标签页用内存里的最新状态（展开的目录、规则、名字可能刚变过）。
+                let (left, right, name, selected, expanded, pins, rules, grid_cols, grid_cols_rel) =
                     if ix == self.active {
                         (
                             self.left_path.clone(),
                             self.right_path.clone(),
+                            self.tab_name.clone(),
                             self.selected.clone().unwrap_or_default(),
                             expanded_list(&self.expanded),
                             self.pins.clone(),
@@ -2655,6 +2691,7 @@ impl Fcmp {
                         (
                             tab.left.clone(),
                             tab.right.clone(),
+                            tab.name.clone(),
                             tab.selected.clone().unwrap_or_default(),
                             tab.expanded.clone(),
                             tab.pins.clone(),
@@ -2666,6 +2703,7 @@ impl Fcmp {
                 store::TabRec {
                     left,
                     right,
+                    name,
                     selected,
                     expanded,
                     pins,
@@ -2714,6 +2752,7 @@ impl Fcmp {
         let tab = Tab {
             left: self.left_path.clone(),
             right: self.right_path.clone(),
+            name: self.tab_name.clone(),
             selected: self.selected.clone(),
             expanded: expanded_list(&self.expanded),
             blank: self.left_path.trim().is_empty() && self.right_path.trim().is_empty(),
@@ -2769,6 +2808,7 @@ impl Fcmp {
         self.x_shift = 0.0;
         self.left_path = tab.left;
         self.right_path = tab.right;
+        self.tab_name = tab.name;
         self.preselect = tab.selected;
         // 手动对齐的行对跟着标签走：切回来还是钉在一起（O10）。
         self.pins = tab.pins.clone();
@@ -2842,11 +2882,13 @@ impl Fcmp {
         self.tabs.push(Tab {
             blank: true,
             pins: Vec::new(),
-            rules: store::Rules::default(),
+            rules: default_rules(),
             ..Default::default()
         });
         self.active = self.tabs.len() - 1;
         self.reset_compare();
+        // 新标签也从默认规则起步：过滤框预置构建产物，忽略选项回到默认。
+        self.apply_rules(&default_rules());
         self.pending_expanded.clear();
         self.left_path.clear();
         self.right_path.clear();
@@ -3010,6 +3052,13 @@ impl Fcmp {
     fn rebuild_rows(&mut self) {
         match self.session.as_mut() {
             Some(session) => {
+                // 过滤框里的排除规则先下发到引擎（UX-38）：目录结论、统计、翻页计数
+                // 都按「看得见的世界」算，父目录不再被被排除的构建产物拖成差异。
+                let (_, name_text) = pattern::Limits::take(&self.filter_text);
+                let pats = pattern::Patterns::parse(&name_text);
+                if session.exclusions() != &pats {
+                    session.set_exclusions(pats);
+                }
                 if self.flat {
                     model::build_flat_rows(session, &mut self.rows);
                 } else {
@@ -3548,6 +3597,61 @@ impl Fcmp {
                                             this.filter_anchor = None;
                                             this.filtering = true;
                                             this.rebuild_rows();
+                                            window.focus(&this.focus, cx);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            // 一键补齐构建产物：老会话的过滤里常常只有 bin/obj，
+                            // Rust 的 target/、前端的 node_modules/ 就漏在外面（UX-41）。
+                            .child(
+                                div()
+                                    .id("filter-build-junk")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .text_xs()
+                                    .text_color(rgb(FG))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(0x2a2f38)))
+                                    .child(tr("＋ 构建产物"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, window, cx| {
+                                            cx.stop_propagation();
+                                            let mut lines: Vec<String> = rule_lines(&this.filter_text)
+                                                .iter()
+                                                .map(|line| line.trim().to_string())
+                                                .filter(|line| !line.is_empty())
+                                                .collect();
+                                            let mut added = 0;
+                                            for rule in pattern::DEFAULT_RULES.split('\n') {
+                                                let bare = rule.trim_end_matches('/');
+                                                let covered = lines.iter().any(|line| {
+                                                    line.trim_end_matches('/') == bare
+                                                });
+                                                if !covered {
+                                                    lines.push(rule.to_string());
+                                                    added += 1;
+                                                }
+                                            }
+                                            if added > 0 {
+                                                this.filter_text = lines.join("\n");
+                                                this.filter_cursor =
+                                                    (lines.len() - 1, 0);
+                                                this.filter_anchor = None;
+                                                this.filtering = true;
+                                                this.rebuild_rows();
+                                                this.persist();
+                                            }
+                                            this.status = if added > 0 {
+                                                trf(format!("已补上 {added} 条构建产物规则"))
+                                            } else {
+                                                tr("构建产物规则已经齐了").to_string()
+                                            }
+                                            .into();
                                             window.focus(&this.focus, cx);
                                             cx.notify();
                                         }),
@@ -4894,6 +4998,7 @@ impl Fcmp {
         self.tabs.push(Tab {
             left: left_text.clone(),
             right: right_text.clone(),
+            name: String::new(),
             selected: Some(row.name.clone()),
             expanded: Vec::new(),
             blank: false,
@@ -6383,7 +6488,7 @@ impl Fcmp {
         if CONTEXT_CHOICES.contains(&rules.context) {
             self.context = rules.context;
         }
-        self.filter_text = rules.filter.clone();
+        self.filter_text = pattern::migrate_bangs(&rules.filter);
         // 表格对齐：主键列存的是「1 起」的口径，界面里用 0 起。
         self.table_mode = rules.table;
         self.table_key = rules.table_key.max(1) - 1;
@@ -11334,6 +11439,40 @@ impl Fcmp {
         self.start_scan(cx);
     }
 
+    /// 给当前标签页改名（UX-40）：标签、会话列表、落盘的会话条目一起改。
+    ///
+    /// 名字是「这一对路径的会话」的属性，所以改名顺手更新同一对路径的会话条目；
+    /// 留空就回到默认的「左名 - 右名」。
+    fn rename_tab(&mut self, name: String, cx: &mut Context<Self>) {
+        self.tab_name = name.trim().to_string();
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.name = self.tab_name.clone();
+        }
+        let (left, right) = (
+            self.left_path.trim().to_string(),
+            self.right_path.trim().to_string(),
+        );
+        // 同一对路径的会话条目一起改名：主页列表和标签页显示的永远是同一个名字。
+        let ids: Vec<String> = self
+            .saved
+            .sessions
+            .iter()
+            .filter(|item| item.left == left && item.right == right)
+            .map(|item| item.id.clone())
+            .collect();
+        for id in &ids {
+            self.saved.rename_session(id, &self.tab_name);
+        }
+        self.saved.sort_sessions();
+        self.status = if self.tab_name.is_empty() {
+            tr("会话名已恢复默认（左名 - 右名）").into()
+        } else {
+            trf(format!("会话名改成「{}」", self.tab_name)).into()
+        };
+        self.persist();
+        cx.notify();
+    }
+
     /// 输入弹窗回车：真的去建目录或改名；归档侧变成作业。
     fn commit_prompt(&mut self, cx: &mut Context<Self>) {
         let Some(prompt) = self.prompt.take() else {
@@ -11347,6 +11486,11 @@ impl Fcmp {
         }
         let text = prompt.text.trim().to_string();
         if text.is_empty() {
+            // 会话名清空就是回到默认的「左名 - 右名」，不算错。
+            if matches!(prompt.kind, PromptKind::TabName) {
+                self.rename_tab(String::new(), cx);
+                return;
+            }
             self.status = tr("名称不能为空").into();
             self.prompt = Some(prompt);
             cx.notify();
@@ -11355,6 +11499,10 @@ impl Fcmp {
         let outcome: Result<(String, Option<String>), String> = match prompt.kind {
             // 单元格改写上面已经处理完，走不到这里。
             PromptKind::CellEdit { .. } => return,
+            PromptKind::TabName => {
+                self.rename_tab(text, cx);
+                return;
+            }
             PromptKind::NewFolder { parent } => {
                 let side = self.selected_side.unwrap_or(Side::Left);
                 let base = self
@@ -11669,6 +11817,7 @@ impl Fcmp {
                 }
             }
             PromptKind::Rename { rel, .. } => SharedString::from(trf(format!("重命名 {rel}"))),
+            PromptKind::TabName => SharedString::from(tr("会话名")),
             PromptKind::CellEdit { pos, col, side } => {
                 let name = match side {
                     Side::Left => tr("左"),
@@ -11683,6 +11832,9 @@ impl Fcmp {
         };
         let hint: &str = match &prompt.kind {
             PromptKind::CellEdit { .. } => trs("回车写入并重新比较 · Esc 取消 · 空内容＝清空格子"),
+            PromptKind::TabName => {
+                trs("回车确定 · Esc 取消 · 留空＝回到默认的「左名 - 右名」")
+            }
             _ => trs("回车确定 · Esc 取消 · 名称不能带 \\ / : * ? \" < > |"),
         };
         let text = SharedString::from(prompt.text.clone());
@@ -12414,6 +12566,7 @@ impl Fcmp {
                     self.tabs.push(Tab {
                         left: left.clone(),
                         right: right.clone(),
+                        name: String::new(),
                         selected: None,
                         expanded: Vec::new(),
                         blank: false,
@@ -12459,6 +12612,7 @@ impl Fcmp {
                 self.tabs.push(Tab {
                     left: left.clone(),
                     right: text.clone(),
+                    name: String::new(),
                     selected: None,
                     expanded: Vec::new(),
                     blank: false,
@@ -12680,6 +12834,11 @@ impl Fcmp {
             let moved = left != open_left || right != open_right;
             self.left_path = left;
             self.right_path = right;
+            // 会话表单里改的名字立刻反映到标签页上（UX-40）。
+            self.tab_name = form.name.trim().to_string();
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.name = self.tab_name.clone();
+            }
             self.filter_text = filter;
             self.filter_cursor = (0, 0);
             self.filter_anchor = None;
@@ -12724,6 +12883,8 @@ impl Fcmp {
         self.tabs.push(Tab {
             left: session.left.clone(),
             right: session.right.clone(),
+            // 会话自己有名字就带上：标签页显示的就是会话名（UX-40）。
+            name: session.name.trim().to_string(),
             selected: None,
             expanded: Vec::new(),
             blank: false,
@@ -12737,6 +12898,7 @@ impl Fcmp {
         self.reset_compare();
         self.left_path = session.left;
         self.right_path = session.right;
+        self.tab_name = session.name;
         self.preselect = None;
         self.persist();
         self.start_scan(cx);
@@ -17200,7 +17362,16 @@ impl Fcmp {
 
         for (index, tab) in self.tabs.iter().enumerate() {
             let active = index == self.active && !self.home;
-            let title = SharedString::from(tab.title());
+            // 活动标签用内存里的名字：刚改完名不用等落盘就显示新名字。
+            let title = SharedString::from(if active {
+                let mut live = tab.clone();
+                live.left = self.left_path.clone();
+                live.right = self.right_path.clone();
+                live.name = self.tab_name.clone();
+                live.title()
+            } else {
+                tab.title()
+            });
             let mut chip = div()
                 .id(("cmp-tab", index))
                 .flex()
@@ -17224,7 +17395,18 @@ impl Fcmp {
                 .hover(|style| style.bg(rgb(0x1f232b)))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _event, _window, cx| this.switch_tab(index, cx)),
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                        this.switch_tab(index, cx);
+                        // 双击标签改名（UX-40）：名字就写在标签上，跟浏览器一致。
+                        if event.click_count >= 2 {
+                            this.prompt = Some(Prompt {
+                                kind: PromptKind::TabName,
+                                text: this.tab_name.clone(),
+                            });
+                            this.status = tr("改会话名：回车确定，Esc 取消，留空回默认").into();
+                            cx.notify();
+                        }
+                    }),
                 )
                 // 和浏览器一致：中键点标签即关闭（只剩一个时不动）。
                 .on_mouse_down(

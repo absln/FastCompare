@@ -27,6 +27,7 @@ pub mod image_info;
 pub mod inline;
 pub mod office;
 pub mod ops;
+pub mod pattern;
 pub mod preview;
 pub mod streamdiff;
 pub mod structview;
