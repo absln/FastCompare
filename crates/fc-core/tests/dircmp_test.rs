@@ -795,3 +795,42 @@ fn smart_mode_leaves_pptx_to_a_plain_byte_compare() {
     fs::copy(left.join("deck.pptx"), right.join("deck.pptx")).unwrap();
     assert_eq!(scan(ContentMode::Smart), Status::Same);
 }
+
+/// 扫描只筛疑似、内容比较再确认不同：元数据（大小 + 修改时间）一模一样的一对，
+/// 扫描阶段一个字节都不读、先当相同；确认阶段（`verify_contents_forced`）按规则
+/// 读一遍，才把「其实不一样」这件事实说出口。
+#[test]
+fn the_scan_trusts_metadata_and_the_confirm_pass_settles_it() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    fs::write(left.join("a.txt"), b"aaaa\n").unwrap();
+    fs::write(right.join("a.txt"), b"bbbb\n").unwrap();
+    // 时间也对齐：只靠元数据分不出这两份不同的内容。
+    let stamp = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for side in [&left, &right] {
+        let file = fs::File::options()
+            .write(true)
+            .open(side.join("a.txt"))
+            .unwrap();
+        file.set_modified(stamp).unwrap();
+    }
+
+    let mut s = open(&left, &right, DirOptions::smart());
+    assert_eq!(
+        by_name(&root(&mut s), "a.txt").status,
+        Status::Same,
+        "扫描阶段只看元数据：大小 + 时间一致就先当相同，不读盘"
+    );
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    s.verify_contents_forced(&cancel, &mut |_| {}, None);
+    s.reindex();
+    assert_eq!(
+        by_name(&root(&mut s), "a.txt").status,
+        Status::Different,
+        "确认阶段按规则读内容：字节不同就是不同"
+    );
+}

@@ -64,34 +64,50 @@ impl Patterns {
     }
 
     /// 命中任意一条规则就排除（藏起来）；没写规则、或哪条都没命中就留下。
+    ///
+    /// 这条函数在扫描 / 建行里是**每个条目都要过一遍**的热路径（几十万条目 ×
+    /// 十几条规则），所以不切分、不转小写、不分配：先用「规则的最后一段必须对上
+    /// 条目自己的名字」做预筛，绝大多数条目在第一行就被筛掉。
     pub fn keeps(&self, rel: &str, is_dir: bool) -> bool {
         if self.rules.is_empty() {
             return true;
         }
-        let path: Vec<String> = rel
-            .split(['/', '\\'])
-            .filter(|seg| !seg.is_empty())
-            .map(|seg| seg.to_lowercase())
-            .collect();
-        !self
-            .rules
-            .iter()
-            .any(|rule| (!rule.dir_only || is_dir) && rule.hits(&path))
+        let name = rel
+            .rsplit(['/', '\\'])
+            .find(|seg| !seg.is_empty())
+            .unwrap_or(rel);
+        for rule in &self.rules {
+            if rule.dir_only && !is_dir {
+                continue;
+            }
+            let Some(last) = rule.segments.last() else {
+                continue;
+            };
+            // 规则要吃掉整条路径，最后一段必然对上「条目自己的名字」。
+            if last != "**" && !segment_match_ci(last, name) {
+                continue;
+            }
+            if rule.hits(rel) {
+                return false;
+            }
+        }
+        true
     }
 }
 
 impl Rule {
-    fn hits(&self, path: &[String]) -> bool {
+    fn hits(&self, rel: &str) -> bool {
+        let path: Vec<&str> = rel.split(['/', '\\']).filter(|seg| !seg.is_empty()).collect();
         if self.anchored {
-            return match_from(&self.segments, path, 0) == Some(path.len());
+            return match_from(&self.segments, &path, 0) == Some(path.len());
         }
         // 未锚定：从任意一层开始匹配（`*.rs` 能命中 `src/main.rs`）。
-        (0..path.len()).any(|start| match_from(&self.segments, path, start) == Some(path.len()))
+        (0..path.len()).any(|start| match_from(&self.segments, &path, start) == Some(path.len()))
     }
 }
 
 /// 从 `pat[pi]` 与 `path[si]` 开始比，能整段吃完就返回吃到的位置。
-fn match_from(pat: &[String], path: &[String], si: usize) -> Option<usize> {
+fn match_from(pat: &[String], path: &[&str], si: usize) -> Option<usize> {
     let mut pi = 0;
     let mut si = si;
     while pi < pat.len() {
@@ -108,7 +124,7 @@ fn match_from(pat: &[String], path: &[String], si: usize) -> Option<usize> {
             return None;
         }
         let seg = path.get(si)?;
-        if !segment_match(&pat[pi], seg) {
+        if !segment_match_ci(&pat[pi], seg) {
             return None;
         }
         pi += 1;
@@ -118,6 +134,7 @@ fn match_from(pat: &[String], path: &[String], si: usize) -> Option<usize> {
 }
 
 /// 单段通配：`*` 任意字符、`?` 单个字符，其余按字面。
+#[cfg(test)]
 fn segment_match(pat: &str, text: &str) -> bool {
     let pat: Vec<char> = pat.chars().collect();
     let text: Vec<char> = text.chars().collect();
@@ -139,6 +156,70 @@ fn segment_match(pat: &str, text: &str) -> bool {
         }
     }
     while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+/// 同上，但忽略大小写、且常见路径**一次分配都没有**（`keeps` 每个条目都要调它）。
+///
+/// - 全 ASCII（99% 的路径）走字节 + `eq_ignore_ascii_case`，不建字符数组；
+/// - 出现非 ASCII 字符（中文目录名之类）才退回 Unicode 折小写那条路，语义不变。
+fn segment_match_ci(pat: &str, text: &str) -> bool {
+    if pat.is_ascii() && text.is_ascii() {
+        return ascii_glob(pat.as_bytes(), text.as_bytes());
+    }
+    let pat: Vec<char> = pat.chars().collect();
+    let text: Vec<char> = text
+        .chars()
+        .map(|ch| ch.to_lowercase().next().unwrap_or(ch))
+        .collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+/// ASCII 版单段通配：`pat` 已小写，`text` 按 ASCII 忽略大小写比。
+fn ascii_glob(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == b'?' || pat[pi].eq_ignore_ascii_case(&text[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star = Some(pi + 1);
+            mark = ti;
+            pi += 1;
+        } else if let Some(sp) = star {
+            // 回溯到最近的 `*`，让它多吞一个字符。
+            pi = sp;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
         pi += 1;
     }
     pi == pat.len()

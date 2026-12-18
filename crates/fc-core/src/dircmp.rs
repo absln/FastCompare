@@ -136,6 +136,10 @@ pub struct DirSession {
     content_from_cache: usize,
     /// 过滤框里的排除规则（UX-38）：命中的条目既不显示、也不参与父目录结论。
     skip: Patterns,
+    /// `compute_hidden_dirs()` 的缓存。界面每翻一页 `children()` 都要问一次
+    /// 「哪些目录被排掉了」，几万个目录 × 几十次翻页就是十几秒的假卡顿；
+    /// 规则不变就复用同一份集合（`set_exclusions` 会把它清掉）。
+    hidden: Option<Arc<HashSet<String>>>,
 }
 
 /// 这个目录的某一级祖先是不是已经被排掉了。
@@ -223,6 +227,7 @@ impl ScanSnapshot {
             content_read: 0,
             content_from_cache: 0,
             skip: Patterns::default(),
+            hidden: None,
         };
         session.index_directories();
         session
@@ -760,6 +765,7 @@ fn open_with_depth(
         content_read: 0,
         content_from_cache: 0,
         skip: Patterns::default(),
+        hidden: None,
     };
     session.index_directories();
     if opts.content.reads_content() && !session.shallow {
@@ -893,11 +899,36 @@ impl DirSession {
         progress: &mut dyn FnMut(DirProgress),
         cache: Option<&Arc<std::sync::Mutex<CrcCache>>>,
     ) {
+        self.verify_contents_inner(cancel, progress, cache, true);
+    }
+
+    /// 同上，但**不认「大小 + 修改时间都一样就当相同」这条捷径**：每一对同名文件
+    /// 都按规则读一遍。目录扫描先出快清单（只筛疑似），随后拿这个在后台逐对确认
+    /// —— 用户要的「扫描最快，内容比较时再确认不同」就是这两步。
+    pub fn verify_contents_forced(
+        &mut self,
+        cancel: &Arc<AtomicBool>,
+        progress: &mut dyn FnMut(DirProgress),
+        cache: Option<&Arc<std::sync::Mutex<CrcCache>>>,
+    ) {
+        self.verify_contents_inner(cancel, progress, cache, false);
+    }
+
+    fn verify_contents_inner(
+        &mut self,
+        cancel: &Arc<AtomicBool>,
+        progress: &mut dyn FnMut(DirProgress),
+        cache: Option<&Arc<std::sync::Mutex<CrcCache>>>,
+        use_stamp_gate: bool,
+    ) {
         if !self.left_root.is_dir() || !self.right_root.is_dir() {
             // 归档没有可直接重开的路径，只能留着大小 + 时间的快速结论。
             return;
         }
         let mode = self.opts.content;
+        // 被过滤框排掉的条目一律不校验：它们既不出现在列表里，也不参与父目录结论，
+        // 读它们纯属浪费（node_modules 里那几万个 js 就是这么把确认阶段拖到几十秒的）。
+        let hidden = self.hidden_set();
         let mut todo: Vec<(String, u64)> = Vec::new();
         for (rel, left) in &self.left {
             let Some(right) = self.right.get(rel) else {
@@ -917,6 +948,22 @@ impl DirSession {
                 }
                 let child_rel = join_rel(rel, &a.name);
                 if self.content.contains_key(&child_rel) {
+                    continue;
+                }
+                if !self.skip.keeps(&child_rel, false) || has_hidden_ancestor(&hidden, &child_rel) {
+                    continue;
+                }
+                // 「扫描只筛疑似」：大小与修改时间都对得上的对，直接当相同、一个字节都不读。
+                // 智能档以前是「每一对都读」，几万个文件就要几万次读盘 + 解包，界面跟着卡；
+                // 现在只把元数据对不上的（大小变了 / 时间变了）拉去按规则比内容。
+                // 真要逐对抠，右键「比较内容」还能手工复核。
+                // 只有智能档吃这条捷径：二进制 / CRC / SHA 是用户点名要的逐字节口径。
+                if use_stamp_gate
+                    && mode == ContentMode::Smart
+                    && a.size == b.size
+                    && a.mtime.is_some()
+                    && a.mtime == b.mtime
+                {
                     continue;
                 }
                 // CRC / SHA 档要的是「每对文件的校验值」，大小不同也要各算各的：
@@ -1026,6 +1073,7 @@ impl DirSession {
             return;
         }
         self.skip = skip;
+        self.hidden = None;
         self.index_directories();
     }
 
@@ -1038,8 +1086,20 @@ impl DirSession {
         *self.dir_status.get(rel).unwrap_or(&Status::Different)
     }
 
-    /// 被规则排掉的目录集合（含被排掉的祖先下面的整棵子树）。
-    fn hidden_dirs(&self) -> HashSet<String> {
+    /// 被规则排掉的目录集合（含被排掉的祖先下面的整棵子树），带缓存。
+    ///
+    /// 界面每翻一页都要问一次「哪些目录被排掉了」；几万个目录 × 几十次翻页
+    /// 就是十几秒的假卡顿，所以规则不变就复用同一份集合。
+    fn hidden_set(&mut self) -> Arc<HashSet<String>> {
+        if let Some(set) = &self.hidden {
+            return set.clone();
+        }
+        let set = Arc::new(self.compute_hidden_dirs());
+        self.hidden = Some(set.clone());
+        set
+    }
+
+    fn compute_hidden_dirs(&self) -> HashSet<String> {
         let mut hidden: HashSet<String> = HashSet::new();
         if self.skip.is_empty() {
             return hidden;
@@ -1080,7 +1140,7 @@ impl DirSession {
             }
         }
         dirs.sort_by_key(|rel| std::cmp::Reverse(depth_of(rel)));
-        let hidden = self.hidden_dirs();
+        let hidden = self.hidden_set();
 
         for rel in dirs {
             // 规则把整个目录排掉了：它自己不算、也不往父目录里报。
@@ -1206,7 +1266,7 @@ impl DirSession {
         let mut entries = Vec::new();
         let deferred = 0usize;
         // 被过滤框排掉的条目在这里就不存在了：翻页计数、总行数、「N 项」都按看得见的算。
-        let hidden = self.hidden_dirs();
+        let hidden = self.hidden_set();
         let mut kept_rows = 0usize;
 
         {
@@ -1542,6 +1602,10 @@ fn same_and_crc(
 /// 全读一遍不值当。
 const TEXT_SAME_MAX: u64 = 64 * 1024 * 1024;
 
+/// 智能档愿意解包比内容的 Office 文档上限。再大就按字节比：解析一个上百 MB 的
+/// xlsx / docx 要好几秒，目录扫描里等不起。
+const SMART_MAX_OFFICE: u64 = 24 * 1024 * 1024;
+
 /// 智能档的一对：先按格式挑比法，挑不出来才退回逐字节。
 ///
 /// - Word（.docx）：比**正文**（段落文本拼起来），zip 里的时间戳、修订作者、
@@ -1553,6 +1617,13 @@ const TEXT_SAME_MAX: u64 = 64 * 1024 * 1024;
 /// 返回 `None` 表示「这一对判不了」（取消、读盘/解包出错），调用方不写结论。
 pub(crate) fn smart_same(left: &Path, right: &Path, cancel: &AtomicBool) -> Option<bool> {
     use crate::office;
+
+    // 太大的 Office 文档不解包：解析一个 100 MB 的 xlsx 要几秒，界面等不起。
+    // 这种直接按字节比 —— 结论可能偏保守（同内容换了打包方式会报差异），但不会卡。
+    let small = |path: &Path| stat_sig(path).map(|(size, _)| size <= SMART_MAX_OFFICE);
+    if !(small(left).ok()? && small(right).ok()?) {
+        return same_and_crc(left, right, cancel, None).map(|(same, _)| same);
+    }
 
     if office::is_docx(left) && office::is_docx(right) {
         let (a, b) = (office::docx_text(left).ok()?, office::docx_text(right).ok()?);

@@ -519,6 +519,7 @@ mod tests {
             line_filter: "diff".to_string(),
             keys: Default::default(),
             compare_rule: "smart".to_string(),
+            rule_migrated: true,
             lang: "en".to_string(),
         };
         let text = serde_json::to_string(&saved).unwrap();

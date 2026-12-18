@@ -3079,13 +3079,24 @@ impl Fcmp {
                 let (_, name_text) = pattern::Limits::take(&self.filter_text);
                 let pats = pattern::Patterns::parse(&name_text);
                 if session.exclusions() != &pats {
+                    let t = std::time::Instant::now();
                     session.set_exclusions(pats);
+                    debug_event(&format!(
+                        "ui-step: 套用过滤规则 {} ms",
+                        t.elapsed().as_millis()
+                    ));
                 }
+                let t_rows = std::time::Instant::now();
                 if self.flat {
                     model::build_flat_rows(session, &mut self.rows);
                 } else {
                     build_rows(session, &self.expanded, &mut self.rows);
                 }
+                debug_event(&format!(
+                    "ui-step: build_rows {} ms（{} 行）",
+                    t_rows.elapsed().as_millis(),
+                    self.rows.len()
+                ));
                 let filter = self.filter;
                 self.rows
                     .retain(|row| filter.matches(row, self.ignore_minor));
@@ -4357,6 +4368,12 @@ impl Fcmp {
         let content = self.content;
         let crc = self.crc.clone();
         let progress = counted.clone();
+        // 过滤规则跟着扫描一起下发：列表里看不见的条目（node_modules 里那几万个 js）
+        // 不参与内容确认，否则「确认不同」这一步要白读几十秒。
+        let scan_skip = {
+            let (_, name_text) = pattern::Limits::take(&self.filter_text);
+            pattern::Patterns::parse(&name_text)
+        };
         // 逐层推进：第 1 层（首层）上面那个任务已经负责，这里从第 2 层开始，
         // 每扫完一层就把结果交给界面先画出来，再继续往深走。
         // 「这一层」通过 stage 交给界面（session 整个让出去），后台只留内容结论，
@@ -4373,6 +4390,7 @@ impl Fcmp {
             let mut prev_total: Option<usize> = None;
             let mut deepest: Option<dircmp::DirSession> = None;
             let mut depth = 2usize;
+            debug_event(&format!("full-start: 规则 {content:?}"));
             while depth <= 64 {
                 if cancel_right.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
@@ -4390,25 +4408,49 @@ impl Fcmp {
                     &mut sink,
                 )
                 .map_err(|err| err.to_string())?;
+                debug_event(&format!(
+                    "depth-ok: {depth} 层，左 {} 右 {}（{} 毫秒）",
+                    session.left_total, session.right_total, session.elapsed_ms
+                ));
                 // 上一层判过的对直接从结论里搬，不重读文件。
                 session.adopt_verdicts(&verdicts);
-                if content.reads_content() {
-                    session.verify_contents(&cancel_right, &mut sink, Some(&crc));
-                    session.reindex();
-                }
-                verdicts = session.verdicts();
                 let total = session.left_total + session.right_total;
                 // 这一层没有比上一层多出任何条目 → 已经到底了。
                 let bottom = prev_total == Some(total) || depth >= 64;
                 prev_total = Some(total);
+                // 内容比较不随层跑：`open_depth` 收尾时已经按规则复核过一遍（它自己
+                // 就在后台线程上）。剩下的「大小 + 时间都一样、按快捷方式放过去」的文件，
+                // 在这一层的最后再逐对确认一次 —— 先出快清单，再确认不同。
+                if bottom && content.reads_content() {
+                    // 先按当前过滤规则把清单收窄，再交给界面（第一屏就已经是过滤后的样子）。
+                    session.set_exclusions(scan_skip.clone());
+                    if let Ok(mut slot) = stage_pair.lock() {
+                        *slot = Some(session.clone());
+                    }
+                    session.verify_contents_forced(&cancel_right, &mut sink, Some(&crc));
+                    session.reindex();
+                    debug_event(&format!(
+                        "confirm-done: 逐对比了 {} 个文件，不同 {}",
+                        session.content_read(),
+                        session.stats().different
+                    ));
+                }
+                verdicts = session.verdicts();
                 if bottom {
+                    // 收尾前把暂存位清掉，免得界面拿「只按元数据」的那份盖掉确认结果。
+                    if let Ok(mut slot) = stage_pair.lock() {
+                        *slot = None;
+                    }
                     deepest = Some(session);
                     break;
                 }
                 if let Ok(mut slot) = stage_pair.lock() {
                     *slot = Some(session);
                 }
-                depth += 1;
+                // 只分两趟：第 2 层先画出来让人有东西看，然后一口气扫到底。
+                // 每多一层就要把整棵树重走一遍（几万次 readdir），逐层 +1 的话
+                // 界面前十几秒全花在重复走目录上 —— 内容比较不再随层跑，没必要一层一层来。
+                depth = 64;
             }
             // 缓存写盘放在后台线程收尾，界面不用等它。
             if !matches!(content, ContentMode::Quick)
@@ -4615,8 +4657,13 @@ impl Fcmp {
                             .into();
                         }
                         // 扫描清单落盘：下次同一对路径先进来先铺列表，再后台核对。
+                        let t_snap = std::time::Instant::now();
                         let snap = session.snapshot();
                         this.scan_cache.put(snap);
+                        debug_event(&format!(
+                            "ui-step: 快照 + 缓存 {} ms",
+                            t_snap.elapsed().as_millis()
+                        ));
                         let cache_copy = this.scan_cache.clone();
                         cx.background_executor()
                             .spawn(async move {
@@ -4624,8 +4671,14 @@ impl Fcmp {
                             })
                             .detach();
                         this.session = Some(session);
+                        let t_rows = std::time::Instant::now();
                         this.apply_pending_expanded();
                         this.rebuild_rows();
+                        debug_event(&format!(
+                            "ui-step: 重建行 {} ms（{} 行）",
+                            t_rows.elapsed().as_millis(),
+                            this.rows.len()
+                        ));
                         this.refresh_stamp();
                         // 比较成功就自动记进会话列表，不用再点「保存当前比较」。
                         this.touch_session();
@@ -4660,6 +4713,7 @@ impl Fcmp {
                         }
                         this.sync_tab();
                         this.persist();
+                        debug_event(&format!("ui-step: 存盘完成 {} ms", t_rows.elapsed().as_millis()));
                         // 截图 / 验收用：`FCMP_DEBUG_SESSIONS=1` 时直接把会话面板打开。
                         if std::env::var("FCMP_DEBUG_SESSIONS").is_ok() {
                             this.show_sessions = true;
@@ -4709,6 +4763,7 @@ impl Fcmp {
                     }
                     Err(err) => {
                         let cancelled = err.contains(trs("取消"));
+                        debug_event(&format!("full-err: {err}"));
                         debug_event(if cancelled {
                             "full-cancelled: 全量扫描被中止"
                         } else {
