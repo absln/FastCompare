@@ -17,15 +17,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::crcache::{file_crc, file_sha256, CrcCache};
+use crate::crcache::{CrcCache, file_crc, file_sha256};
 use crate::dirdiff::{ContentMode, DirOptions, DirStats, Status};
-use crate::fsutil::{read_sorted, MAX_DEPTH};
+use crate::fsutil::{MAX_DEPTH, read_sorted};
 
 const CHUNK: usize = 64 * 1024;
 /// 已经判出「不同」之后，还愿意把整份读完补一个 CRC 的体积上限（差异行不至于一堆「—」）。
@@ -1321,7 +1321,10 @@ fn same_and_crc(
     let (lsize, lmtime) = stat_sig(left).ok()?;
     let (rsize, rmtime) = stat_sig(right).ok()?;
     if lsize != rsize {
-        return Some((false, None));
+        // 大小不同不等于内容不同：同一份文本，一侧带 UTF-8 BOM、或者一行是 CRLF
+        // 一行是 LF，字节数就差几个。这种对按文本层判等 —— 文本视图对同一对文件
+        // 说的也是 `files are identical`，目录里不能反过来说它们有差异。
+        return Some((text_same(left, right, cancel).unwrap_or(false), None));
     }
     // 缓存里两侧都有现成的校验值：一个字节都不读。
     if let Some(cache) = cache {
@@ -1393,6 +1396,194 @@ fn same_and_crc(
         }
     }
     Some((true, Some((ca, cb))))
+}
+
+/// 大小不同时愿意按文本判等的体积上限：再大的对基本不会是「只差 BOM / 换行符」，
+/// 全读一遍不值当。
+const TEXT_SAME_MAX: u64 = 64 * 1024 * 1024;
+
+/// 两侧大小不同时，判它们是不是「同一份文本」：只看两件事——开头有没有 UTF-8 BOM、
+/// 行尾是 CRLF 还是 LF。折完之后逐字节相同就是内容相同。
+///
+/// 口径跟文本视图一致（`files are identical`），所以目录里那些「只差换行符 / BOM」
+/// 的对不再算差异，「仅差异」下也就不再列出来。
+///
+/// 不是文本的东西一律说「不相等」：任一侧出现 NUL 字节、或者整份不是合法 UTF-8、
+/// 或者带 UTF-16 BOM（那是编码不同，不是换行不同），都不掺和。取消、读盘失败按
+/// 「判不出来」返回 `None`，调用方落回「不同」。
+fn text_same(left: &Path, right: &Path, cancel: &AtomicBool) -> Option<bool> {
+    let (lsize, _) = stat_sig(left).ok()?;
+    let (rsize, _) = stat_sig(right).ok()?;
+    let (small, big) = if lsize <= rsize {
+        (lsize, rsize)
+    } else {
+        (rsize, lsize)
+    };
+    // BOM 只差 3 个字节，CRLF→LF 最多把体积砍一半；差得离谱的连读都不读。
+    if big > TEXT_SAME_MAX || small.saturating_mul(2).saturating_add(16) < big {
+        return Some(false);
+    }
+    let mut a = TextProbe::open(left)?;
+    let mut b = TextProbe::open(right)?;
+    let mut steps = 0u32;
+    loop {
+        steps = steps.wrapping_add(1);
+        if steps % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (x, y) = (a.next(), b.next());
+        if a.bad || b.bad {
+            return Some(false);
+        }
+        match (x, y) {
+            (Some(x), Some(y)) if x == y => {}
+            (None, None) => return Some(true),
+            _ => return Some(false),
+        }
+    }
+}
+
+/// 文本判等用的读取器：跳过开头的 UTF-8 BOM，把 CRLF（和孤零零的 CR）折成 LF，
+/// 顺手确认整份是合法 UTF-8、并且没有 NUL —— 不满足就把 `bad` 置上，判等直接放弃。
+struct TextProbe {
+    file: fs::File,
+    /// 从文件里读出来的原始字节。
+    raw: Vec<u8>,
+    /// 折完以后等着一层层吐出去的字节。
+    out: Vec<u8>,
+    /// `out` 里吐到第几个字节。
+    pos: usize,
+    /// 开头的 BOM 已经吃掉、还没处理完的那几个字节。
+    pending: Vec<u8>,
+    /// 这一对还没吐出来的 CR（等下一个字节看是不是 LF）。
+    pending_cr: bool,
+    /// 上一块末尾没凑齐的多字节尾巴。
+    tail: Vec<u8>,
+    eof: bool,
+    bad: bool,
+}
+
+impl TextProbe {
+    fn open(path: &Path) -> Option<Self> {
+        let mut file = fs::File::open(path).ok()?;
+        let mut head = [0u8; 3];
+        let mut filled = 0usize;
+        while filled < head.len() {
+            match file.read(&mut head[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return None,
+            }
+        }
+        let mut probe = TextProbe {
+            file,
+            raw: vec![0u8; CHUNK],
+            out: Vec::with_capacity(CHUNK),
+            pos: 0,
+            pending: Vec::new(),
+            pending_cr: false,
+            tail: Vec::new(),
+            eof: false,
+            bad: false,
+        };
+        let bom = filled == 3 && head == [0xEF, 0xBB, 0xBF];
+        // UTF-16 的 BOM：编码不同，不按文本判等。
+        let wide = filled >= 2
+            && ((head[0] == 0xFF && head[1] == 0xFE) || (head[0] == 0xFE && head[1] == 0xFF));
+        if wide {
+            probe.bad = true;
+        } else if !bom {
+            probe.pending.extend_from_slice(&head[..filled]);
+        }
+        Some(probe)
+    }
+
+    /// 再看一块：把原始字节校验 + 折叠成 `out`。返回有没有新的字节可吐。
+    fn fill(&mut self) -> bool {
+        loop {
+            let chunk: Vec<u8> = if self.pending.is_empty() {
+                if self.eof {
+                    return false;
+                }
+                let got = match self.file.read(&mut self.raw) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        self.bad = true;
+                        return false;
+                    }
+                };
+                if got == 0 {
+                    self.eof = true;
+                    if !self.tail.is_empty() {
+                        // 整份不是合法 UTF-8，尾巴凑不齐了。
+                        self.bad = true;
+                        return false;
+                    }
+                    if self.pending_cr {
+                        self.pending_cr = false;
+                        self.out.clear();
+                        self.pos = 0;
+                        self.out.push(b'\n');
+                        return true;
+                    }
+                    return false;
+                }
+                self.raw[..got].to_vec()
+            } else {
+                std::mem::take(&mut self.pending)
+            };
+
+            self.out.clear();
+            self.pos = 0;
+            for &byte in &chunk {
+                if byte == 0 {
+                    self.bad = true;
+                    return false;
+                }
+                // UTF-8 校验：凑不齐的多字节尾巴留到下一块。
+                self.tail.push(byte);
+                match std::str::from_utf8(&self.tail) {
+                    Ok(_) => self.tail.clear(),
+                    Err(err) if err.error_len().is_none() && self.tail.len() < 4 => {}
+                    Err(_) => {
+                        self.bad = true;
+                        return false;
+                    }
+                }
+                if self.pending_cr {
+                    self.pending_cr = false;
+                    // CRLF 折成一个 LF；CR 后面不是 LF，CR 自己也算一次换行。
+                    self.out.push(b'\n');
+                    if byte == b'\n' {
+                        continue;
+                    }
+                }
+                if byte == b'\r' {
+                    self.pending_cr = true;
+                } else {
+                    self.out.push(byte);
+                }
+            }
+            if !self.out.is_empty() {
+                return true;
+            }
+            // 这一块全是 CR，继续往后读。
+        }
+    }
+
+    /// 下一个归一化后的字节；`None` 表示读完了。
+    fn next(&mut self) -> Option<u8> {
+        loop {
+            if self.pos < self.out.len() {
+                let byte = self.out[self.pos];
+                self.pos += 1;
+                return Some(byte);
+            }
+            if !self.fill() {
+                return None;
+            }
+        }
+    }
 }
 
 fn read_chunk(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
@@ -1563,7 +1754,7 @@ mod tests {
     /// 该目录在「仅差异」下消失（目录结论变 Same，统计计入相同）。
     #[test]
     fn subdir_with_one_same_content_file_disappears_after_backfill() {
-        use filetime::{set_file_mtime, FileTime};
+        use filetime::{FileTime, set_file_mtime};
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("l");
         let right = dir.path().join("r");
@@ -1666,6 +1857,77 @@ mod tests {
             .find(|e| e.name == "a.txt")
             .unwrap();
         assert_eq!(inner.status, Status::Same);
+    }
+
+    /// UX-32：大小不同但文本等价（有无 BOM、CRLF↔LF）算内容相同 —— 文本视图对
+    /// 同一对文件说的就是 `files are identical`，目录里不能反过来说它们有差异；
+    /// 真正的差异（只差末尾换行、二进制里的 NUL）照旧算不同。
+    #[test]
+    fn bom_and_crlf_only_differences_are_the_same_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("l");
+        let right = dir.path().join("r");
+        for root in [&left, &right] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        std::fs::write(left.join("crlf.txt"), b"a\r\nb\r\n").unwrap();
+        std::fs::write(right.join("crlf.txt"), b"a\nb\n").unwrap();
+        std::fs::write(left.join("bom.txt"), b"hello\n").unwrap();
+        std::fs::write(right.join("bom.txt"), b"\xEF\xBB\xBFhello\n").unwrap();
+        std::fs::write(left.join("eof.txt"), b"hello").unwrap();
+        std::fs::write(right.join("eof.txt"), b"hello\n").unwrap();
+        std::fs::write(left.join("bin.dat"), b"\x00\r\n").unwrap();
+        std::fs::write(right.join("bin.dat"), b"\x00\n").unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut session = open(
+            &left,
+            &right,
+            DirOptions::plain(),
+            100,
+            cancel.clone(),
+            &mut |_| {},
+        )
+        .unwrap();
+        session.verify_contents(&cancel, &mut |_| {}, None);
+        session.reindex();
+        let status_of = |session: &mut DirSession, name: &str| {
+            session
+                .children("", 0, 100)
+                .unwrap()
+                .entries
+                .into_iter()
+                .find(|e| e.name == name)
+                .map(|e| e.status)
+                .unwrap()
+        };
+        assert_eq!(status_of(&mut session, "crlf.txt"), Status::Same, "CRLF↔LF");
+        assert_eq!(status_of(&mut session, "bom.txt"), Status::Same, "有无 BOM");
+        assert_eq!(
+            status_of(&mut session, "eof.txt"),
+            Status::Different,
+            "只差末尾换行还算不同"
+        );
+        assert_eq!(
+            status_of(&mut session, "bin.dat"),
+            Status::Different,
+            "带 NUL 的二进制不按文本判等"
+        );
+    }
+
+    /// 文本判等本身：孤零零的 CR 也算一次换行；NUL 与非 UTF-8 直接说不相等。
+    #[test]
+    fn text_probe_folds_line_endings_and_rejects_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        let bin = dir.path().join("bin.dat");
+        std::fs::write(&a, b"x\ry\r\nz").unwrap();
+        std::fs::write(&b, b"x\ny\nz").unwrap();
+        std::fs::write(&bin, b"x\0y").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert_eq!(text_same(&a, &b, &cancel), Some(true));
+        assert_eq!(text_same(&a, &bin, &cancel), Some(false));
     }
 
     #[test]
