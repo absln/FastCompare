@@ -751,3 +751,47 @@ fn smart_mode_still_reports_real_word_and_excel_edits() {
     assert_eq!(by_name(&page, "memo.docx").status, Status::Different);
     assert_eq!(by_name(&page, "plan.xlsx").status, Status::Different);
 }
+
+/// pptx 不在「按格式比内容」的范围里：只按字节比。同一个包换个压缩方式就得算差异
+/// （用户口径：pptx 不做内容比较）。字节完全一样当然还是相同。
+#[test]
+fn smart_mode_leaves_pptx_to_a_plain_byte_compare() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    let deck = "<p:presentation xmlns:p=\"ns\"><p:sldIdLst/></p:presentation>";
+    write_office(
+        &left.join("deck.pptx"),
+        true,
+        &[("[Content_Types].xml", "<Types/>"), ("ppt/presentation.xml", deck)],
+    );
+    write_office(
+        &right.join("deck.pptx"),
+        false,
+        &[("[Content_Types].xml", "<Types/>"), ("ppt/presentation.xml", deck)],
+    );
+
+    let scan = |content| {
+        let mut s = open(
+            &left,
+            &right,
+            DirOptions {
+                ignore_git: true,
+                content,
+            },
+        );
+        root(&mut s).entries[0].status
+    };
+    assert_eq!(
+        scan(ContentMode::Smart),
+        Status::Different,
+        "pptx 只比字节：打包方式不同就是差异"
+    );
+    assert_eq!(scan(ContentMode::Binary), Status::Different);
+
+    // 字节一致时仍然是相同（不是「pptx 一律算差异」）。
+    fs::copy(left.join("deck.pptx"), right.join("deck.pptx")).unwrap();
+    assert_eq!(scan(ContentMode::Smart), Status::Same);
+}
