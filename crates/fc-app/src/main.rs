@@ -457,7 +457,7 @@ fn default_key(id: &str) -> &'static str {
 /// 决定扫描时读不读内容、读到什么程度；选过的档位记住，下次开新目录照旧。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CompareRule {
-    /// 智能（默认）：先看大小 + 时间，只有它对不上才去读内容。
+    /// 智能（默认）：逐对比内容（大小 + 时间只当元数据，不当结论）。
     Smart,
     /// 快速：只比大小 + 时间，一个字节都不读。
     Fast,
@@ -496,7 +496,7 @@ impl CompareRule {
     /// 下拉里补一句人话，说清这一档会付出多少代价。
     fn hint(self) -> &'static str {
         match self {
-            CompareRule::Smart => trs("先比大小与时间，对不上才读内容 · 推荐"),
+            CompareRule::Smart => trs("逐对比内容，大小与时间只当参考 · 推荐"),
             CompareRule::Fast => trs("只比大小与时间，不读盘 · 最快，可能误判"),
             CompareRule::Checksum => trs("逐字节比并缓存 CRC32 · 重扫不再读盘"),
             CompareRule::Strong => trs("SHA-256 逐文件 · 最稳，最慢"),
@@ -1570,8 +1570,16 @@ struct Fcmp {
     grid_text: bool,
     /// 结构视图（JSON / HTML / Word）的显示开关：Ctrl+D 只看差异、Ctrl+E 按层折叠（FMT-06）。
     struct_filter: fc_core::structview::Filter,
-    /// 路径框里「刚点进来、整条被选中」：此时输入或粘贴直接替换整条路径。
-    path_all: bool,
+    /// 路径框的光标：字符下标（不是字节）。编辑时它决定插入点、退格删哪个字。
+    path_caret: usize,
+    /// 路径框的选区锚点（不动的那端，同为字符下标）：`None` 表示没有选区。
+    path_anchor: Option<usize>,
+    /// 路径框里正按着左键划选。
+    path_drag: bool,
+    /// 渲染时记下两个路径框的矩形（左 / 右）：点进去才能把光标落到点中的字符上。
+    path_bounds: std::rc::Rc<std::cell::RefCell<[Option<gpui::Bounds<gpui::Pixels>>; 2]>>,
+    /// 编辑时这半栏从第几个字符开始显示（长路径靠它把光标留在可见区）。
+    path_shift: std::rc::Rc<std::cell::RefCell<[usize; 2]>>,
     /// 点进路径框那一刻的原文：Esc 退出编辑时原样还回去，编辑不落地。
     path_backup: Option<(Side, String)>,
     /// 正有文件从系统里拖在窗口上：记下指针落在哪半边，松开就放到那一侧。
@@ -1854,7 +1862,11 @@ impl Fcmp {
             name_text: String::new(),
             home_closed: std::collections::HashSet::new(),
             line_filter: LineFilter::All,
-            path_all: false,
+            path_caret: 0,
+            path_anchor: None,
+            path_drag: false,
+            path_bounds: std::rc::Rc::new(std::cell::RefCell::new([None, None])),
+            path_shift: std::rc::Rc::new(std::cell::RefCell::new([0, 0])),
             path_backup: None,
             show_numbers: true,
             sections_on: true,
@@ -2830,6 +2842,8 @@ impl Fcmp {
         self.preselect = None;
         self.path_backup = Some((Side::Left, String::new()));
         self.editing = Some(Side::Left);
+        self.path_caret = 0;
+        self.path_anchor = None;
         self.status = tr("填写左右路径后按回车或点「比较」").into();
         self.persist();
         cx.notify();
@@ -2841,6 +2855,146 @@ impl Fcmp {
             Side::Right => &mut self.right_path,
         }
     }
+
+    fn path_ref(&self, side: Side) -> &String {
+        match side {
+            Side::Left => &self.left_path,
+            Side::Right => &self.right_path,
+        }
+    }
+
+    /// 路径框的选区（字符区间，起 < 止）；没有选区就是 `None`。
+    fn path_sel(&self) -> Option<(usize, usize)> {
+        let anchor = self.path_anchor?;
+        (anchor != self.path_caret).then(|| (anchor.min(self.path_caret), anchor.max(self.path_caret)))
+    }
+
+    /// 正在编辑的那一栏的字符数。
+    fn path_chars(&self) -> usize {
+        match self.editing {
+            Some(side) => self.path_ref(side).chars().count(),
+            None => 0,
+        }
+    }
+
+    /// 把路径框里的选区删掉（没选区就什么都不动），返回删除后的光标位置。
+    fn path_take_selection(&mut self) -> usize {
+        let Some(side) = self.editing else {
+            return self.path_caret;
+        };
+        let Some((start, end)) = self.path_sel() else {
+            return self.path_caret;
+        };
+        let text = self.path_mut(side);
+        let byte = |chars: usize| {
+            text.char_indices()
+                .nth(chars)
+                .map(|(at, _)| at)
+                .unwrap_or(text.len())
+        };
+        let (from, to) = (byte(start), byte(end));
+        text.replace_range(from..to, "");
+        self.path_anchor = None;
+        self.path_caret = start;
+        start
+    }
+
+    /// 在光标处插入文字（有选区先吃掉选区），光标停在插入内容之后 —— 跟正常输入框一致。
+    fn path_insert(&mut self, text: &str) {
+        if self.editing.is_none() {
+            return;
+        }
+        let at = self.path_take_selection();
+        let Some(side) = self.editing else {
+            return;
+        };
+        let buffer = self.path_mut(side);
+        let byte = buffer
+            .char_indices()
+            .nth(at)
+            .map(|(at, _)| at)
+            .unwrap_or(buffer.len());
+        buffer.insert_str(byte, text);
+        self.path_caret = at + text.chars().count();
+        self.path_anchor = None;
+    }
+
+    /// 退格：有选区删选区，否则删光标前一个字。
+    fn path_backspace(&mut self) {
+        if self.path_sel().is_some() {
+            self.path_take_selection();
+            return;
+        }
+        if self.path_caret == 0 {
+            return;
+        }
+        self.path_anchor = Some(self.path_caret - 1);
+        self.path_take_selection();
+    }
+
+    /// Delete：有选区删选区，否则删光标后一个字。
+    fn path_delete_forward(&mut self) {
+        if self.path_sel().is_some() {
+            self.path_take_selection();
+            return;
+        }
+        if self.path_caret + 1 > self.path_chars() {
+            return;
+        }
+        self.path_anchor = Some(self.path_caret + 1);
+        self.path_take_selection();
+    }
+
+    /// 移动光标：`extend` 为真（Shift）时拉选区，否则把选区收掉。
+    fn path_move_caret(&mut self, to: usize, extend: bool) {
+        let to = to.min(self.path_chars());
+        if extend {
+            if self.path_anchor.is_none() {
+                self.path_anchor = Some(self.path_caret);
+            }
+        } else {
+            self.path_anchor = None;
+        }
+        self.path_caret = to;
+    }
+
+    fn path_select_all(&mut self) {
+        let len = self.path_chars();
+        self.path_anchor = Some(0);
+        self.path_caret = len;
+    }
+
+    /// 路径框里横向坐标 `x` 落在第几个字符上：点选落光标、按住划选都走这一个算法。
+    fn path_col_at(&self, window: &mut Window, side: Side, x: Pixels) -> usize {
+        let text = self.path_ref(side).clone();
+        let slot = if side == Side::Left { 0 } else { 1 };
+        let shift = self.path_shift.borrow()[slot];
+        let visible: String = text.chars().skip(shift).take(PATH_FIELD_CHARS).collect();
+        if visible.is_empty() {
+            return shift;
+        }
+        let Some(bounds) = self.path_bounds.borrow()[slot] else {
+            return shift + visible.chars().count();
+        };
+        // 框内左侧留白 `px_2`（8px），换算成文字里的相对坐标。
+        let rel = if x < bounds.origin.x {
+            px(0.0)
+        } else {
+            x - bounds.origin.x - px(8.0)
+        };
+        let runs = [gpui::TextRun {
+            len: visible.len(),
+            font: gpui::font(".SystemUIFont"),
+            color: rgb(FG).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        let layout = window.text_system().layout_line(&visible, px(12.0), &runs, None);
+        let at = layout.closest_index_for_x(rel).min(visible.len());
+        shift + visible[..at].chars().count()
+    }
+
 
     fn rebuild_rows(&mut self) {
         match self.session.as_mut() {
@@ -14334,7 +14488,6 @@ impl Fcmp {
 
         // Esc：从文件视图退回目录列表（文件对标签页没有目录可回，不动它）。
         if keystroke.key == "escape" {
-            self.path_all = false;
             if self.view == View::File && !self.pair {
                 self.view = View::Dir;
             }
@@ -14352,13 +14505,14 @@ impl Fcmp {
         match keystroke.key.as_str() {
             "enter" => {
                 // 路径框里回车＝直接开始比较（不再需要「比较」按钮）。
-                self.path_all = false;
+                self.path_anchor = None;
                 self.path_backup = None;
                 self.editing = None;
                 self.start_scan(cx);
             }
             "escape" => {
-                self.path_all = false;
+                self.path_anchor = None;
+                self.path_drag = false;
                 if let Some((side, saved)) = self.path_backup.take() {
                     *self.path_mut(side) = saved;
                     self.status = tr("已放弃路径修改").into();
@@ -14366,24 +14520,30 @@ impl Fcmp {
                 self.editing = None;
                 cx.notify();
             }
+            // 光标：左右一字符、Home / End 到两头；按住 Shift 就是拉选区。
+            "left" | "right" | "home" | "end" => {
+                if self.editing.is_none() {
+                    return;
+                }
+                let caret = self.path_caret.min(self.path_chars());
+                let to = match keystroke.key.as_str() {
+                    "left" => caret.saturating_sub(1),
+                    "right" => (caret + 1).min(self.path_chars()),
+                    "home" => 0,
+                    _ => self.path_chars(),
+                };
+                self.path_move_caret(to, keystroke.modifiers.shift);
+                cx.notify();
+            }
             "backspace" => {
-                if let Some(side) = self.editing {
-                    if self.path_all {
-                        // 整条被选中时退格＝清空，和普通输入框一致。
-                        self.path_mut(side).clear();
-                        self.path_all = false;
-                    } else {
-                        self.path_mut(side).pop();
-                    }
+                if self.editing.is_some() {
+                    self.path_backspace();
                     cx.notify();
                 }
             }
             "delete" => {
-                if let Some(side) = self.editing
-                    && self.path_all
-                {
-                    self.path_mut(side).clear();
-                    self.path_all = false;
+                if self.editing.is_some() {
+                    self.path_delete_forward();
                     cx.notify();
                 }
             }
@@ -14393,7 +14553,8 @@ impl Fcmp {
                         Side::Left => Side::Right,
                         Side::Right => Side::Left,
                     });
-                    self.path_all = true;
+                    // 换到另一边就整条选中：直接打字替换，退格清空。
+                    self.path_select_all();
                     window.focus(&self.focus, cx);
                     cx.notify();
                 }
@@ -14415,26 +14576,34 @@ impl Fcmp {
                                     .trim()
                                     .to_string();
                                 if !one_line.is_empty() {
-                                    if self.path_all {
-                                        self.path_mut(side).clear();
-                                        self.path_all = false;
-                                    }
-                                    self.path_mut(side).push_str(&one_line);
+                                    self.path_insert(&one_line);
                                     self.status = tr("路径已粘贴 · 回车开始比较").into();
                                     cx.notify();
                                 }
                             }
                         }
                         "a" => {
-                            self.path_all = true;
+                            self.path_select_all();
                             cx.notify();
                         }
                         "c" | "x" => {
-                            let text = self.path_mut(side).clone();
-                            if !text.is_empty() {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                            // 有选区就只动选区，没选区就整条 —— 跟正常输入框一致。
+                            let all = self.path_ref(side).clone();
+                            let chars: Vec<char> = all.chars().collect();
+                            let picked = match self.path_sel() {
+                                Some((start, end)) => chars[start..end].iter().collect::<String>(),
+                                None => all.clone(),
+                            };
+                            if !picked.is_empty() {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(picked));
                                 if keystroke.key == "x" {
-                                    self.path_mut(side).clear();
+                                    if self.path_sel().is_some() {
+                                        self.path_take_selection();
+                                    } else {
+                                        self.path_mut(side).clear();
+                                        self.path_caret = 0;
+                                        self.path_anchor = None;
+                                    }
                                 }
                                 cx.notify();
                             }
@@ -14446,11 +14615,7 @@ impl Fcmp {
                 let Some(text) = typed_text(keystroke) else {
                     return;
                 };
-                if self.path_all {
-                    self.path_mut(side).clear();
-                    self.path_all = false;
-                }
-                self.path_mut(side).push_str(&text);
+                self.path_insert(&text);
                 cx.notify();
             }
         }
@@ -14875,11 +15040,8 @@ impl Fcmp {
         // 焦点侧（UX-07）：没在输入时也给一道淡蓝描边，一眼看出 F2 会落在哪一栏。
         let focused = !active && self.focus_side == Some(side);
         let empty = value.trim().is_empty();
-        let selected = active && self.path_all;
-        // 编辑时显示完整路径（不再截尾巴），平时才截断成尾巴，省宽度。
-        let shown = if selected {
-            value.clone()
-        } else if empty {
+        // 不编辑时按尾部截断，省宽度；编辑时由下面的字符窗口决定显示哪一段。
+        let shown = if empty {
             trf(format!("{label}：点击后输入、粘贴路径，回车比较"))
         } else {
             tail_path(&value, PATH_FIELD_CHARS)
@@ -14900,53 +15062,176 @@ impl Fcmp {
                     .items_center()
                     .gap_1()
                     .child(
-                        div()
-                            .id(if side == Side::Left {
-                                "left-field"
+                        {
+                            // 编辑时按字符窗口显示：光标永远留在框里，长路径自己往左让位。
+                            let chars: Vec<char> = value.chars().collect();
+                            let len = chars.len();
+                            let caret = if active { self.path_caret.min(len) } else { len };
+                            let sel = if active { self.path_sel() } else { None };
+                            let slot = if side == Side::Left { 0 } else { 1 };
+                            let cap = PATH_FIELD_CHARS;
+                            let (from, to) = if active {
+                                path_window(len, caret, cap)
                             } else {
-                                "right-field"
-                            })
-                            // 自适应宽度：左右两组各占半栏，两框永远一样宽，
-                            // 长路径靠字符截断，不靠省略号吃掉末级目录。
-                            .flex_1()
-                            .min_w_0()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(if active {
-                                ACCENT
-                            } else if focused {
-                                0x3d5f8f
+                                (0, len)
+                            };
+                            self.path_shift.borrow_mut()[slot] = from;
+                            let slice = |a: usize, b: usize| -> String {
+                                chars[a.min(len)..b.min(len)].iter().collect()
+                            };
+                            let text = |s: String| div().child(SharedString::from(s));
+                            let caret_bar = || {
+                                div()
+                                    .w(px(1.5))
+                                    .h(px(13.0))
+                                    .flex_shrink_0()
+                                    .bg(rgb(ACCENT))
+                                    .into_any_element()
+                            };
+                            let mut line = div().flex().items_center().min_w_0();
+                            if active {
+                                match sel {
+                                    Some((a, b)) => {
+                                        let (a, b) = (a.clamp(from, to), b.clamp(from, to));
+                                        if from < a {
+                                            line = line.child(text(slice(from, a)));
+                                        }
+                                        if a < b {
+                                            line = line.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .bg(rgb(ACCENT))
+                                                    .child(SharedString::from(slice(a, b))),
+                                            );
+                                        }
+                                        if b < to {
+                                            line = line.child(text(slice(b, to)));
+                                        }
+                                    }
+                                    None => {
+                                        if from < caret {
+                                            line = line.child(text(slice(from, caret)));
+                                        }
+                                        line = line.child(caret_bar());
+                                        if caret < to {
+                                            line = line.child(text(slice(caret, to)));
+                                        }
+                                    }
+                                }
+                            } else if empty {
+                                line = line.child(
+                                    div()
+                                        .text_color(rgb(DIM))
+                                        .child(SharedString::from(shown.clone())),
+                                );
                             } else {
-                                BORDER
-                            }))
-                            // 点进来就是「整条选中」：直接 Ctrl+V 粘贴新路径，
-                            // 或者打字替换，然后回车开始比较。
-                            .bg(rgb(if selected {
-                                0x2b4a7a
-                            } else if active {
-                                FIELD_ACTIVE
-                            } else {
-                                FIELD
-                            }))
-                            .text_sm()
-                            .text_color(rgb(color))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(SharedString::from(shown))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _event, window, cx| {
-                                    this.path_backup = Some((side, this.path_mut(side).clone()));
-                                    this.editing = Some(side);
-                                    this.path_all = true;
-                                    this.filtering = false;
-                                    window.focus(&this.focus, cx);
-                                    cx.notify();
-                                }),
-                            ),
+                                line = line.child(SharedString::from(shown.clone()));
+                            }
+                            let store = self.path_bounds.clone();
+                            div()
+                                .id(if side == Side::Left {
+                                    "left-field"
+                                } else {
+                                    "right-field"
+                                })
+                                // 自适应宽度：左右两组各占半栏，两框永远一样宽；
+                                // 不编辑时按尾部截断，编辑时按字符窗口横向滚动。
+                                .flex_1()
+                                .min_w_0()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(if active {
+                                    ACCENT
+                                } else if focused {
+                                    0x3d5f8f
+                                } else {
+                                    BORDER
+                                }))
+                                .bg(rgb(if active { FIELD_ACTIVE } else { FIELD }))
+                                .text_sm()
+                                .text_color(rgb(color))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .when(!active, |el| el.text_ellipsis())
+                                .cursor_text()
+                                .relative()
+                                .child(line)
+                                // 渲染时记下这个框的位置：点进去才能把光标落到点中的字符上。
+                                .child(
+                                    gpui::canvas(
+                                        move |bounds, _window, _cx| {
+                                            store.borrow_mut()[slot] = Some(bounds);
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .w_full()
+                                    .h_full(),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(
+                                        move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            let was_active = this.editing == Some(side);
+                                            if !was_active {
+                                                let current = this.path_ref(side).clone();
+                                                this.path_backup = Some((side, current));
+                                                this.editing = Some(side);
+                                            }
+                                            this.filtering = false;
+                                            let col = this.path_col_at(window, side, event.position.x);
+                                            let len = this.path_ref(side).chars().count();
+                                            if event.click_count >= 2 {
+                                                // 双击＝整条选中（复制 / 粘贴整段路径）。
+                                                this.path_select_all();
+                                                this.path_drag = false;
+                                            } else if event.modifiers.shift
+                                                && was_active
+                                                && this.path_anchor.is_some()
+                                            {
+                                                this.path_caret = col.min(len);
+                                                this.path_drag = true;
+                                            } else {
+                                                // 单击落光标（不再是「整条选中」），按住可以划选。
+                                                this.path_caret = col.min(len);
+                                                this.path_anchor = Some(this.path_caret);
+                                                this.path_drag = true;
+                                            }
+                                            window.focus(&this.focus, cx);
+                                            cx.notify();
+                                        },
+                                    ),
+                                )
+                                .on_mouse_move(cx.listener(
+                                    move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                                        if !this.path_drag || this.editing != Some(side) {
+                                            return;
+                                        }
+                                        let col = this.path_col_at(window, side, event.position.x);
+                                        if this.path_caret == col {
+                                            return;
+                                        }
+                                        this.path_caret = col;
+                                        cx.notify();
+                                    },
+                                ))
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(
+                                        |this, _event: &gpui::MouseUpEvent, _window, cx| {
+                                            if this.path_drag {
+                                                this.path_drag = false;
+                                                cx.notify();
+                                            }
+                                        },
+                                    ),
+                                )
+                        },
                     )
                     .child(glyph_button(
                         "icons/up.svg",
@@ -18507,6 +18792,19 @@ fn tail_path(value: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
+/// 编辑路径框时的可见字符窗口 `[起, 止)`：`cap` 是框里大致放得下的字数。
+///
+/// 光标永远留在窗口里（在末尾就在最后一位），窗口本身尽量靠右 —— 路径最有用的
+/// 是末级目录，所以光标不动时看到的就是尾巴；光标左移，窗口跟着往左让。
+fn path_window(len: usize, caret: usize, cap: usize) -> (usize, usize) {
+    if len <= cap {
+        return (0, len);
+    }
+    let caret = caret.min(len);
+    let start = caret.saturating_sub(cap.saturating_sub(1)).min(len - cap);
+    (start, start + cap)
+}
+
 /// 目录路径的上一层；盘根、UNC 共享根、相对路径都返回 `None`。
 fn parent_of_dir(value: &str) -> Option<String> {
     let trimmed = value.trim().trim_end_matches(['\\', '/']);
@@ -21156,6 +21454,38 @@ mod tests {
         assert_eq!(combo_parts(true, true, true, "Left"), "ctrl+alt+shift+left");
         assert_eq!(combo_parts(false, false, false, "F5"), "f5");
         assert_eq!(combo_parts(false, false, false, ""), "");
+    }
+
+    /// 路径框的可见字符窗口：短路径整条看，长路径看尾巴，光标左移窗口跟着让，
+    /// 光标永远落在窗口内 —— 否则打字看不到自己输入的字。
+    #[test]
+    fn path_window_keeps_caret_visible() {
+        // 装得下就整条给，别提前滚动。
+        assert_eq!(path_window(10, 0, 56), (0, 10));
+        assert_eq!(path_window(10, 10, 56), (0, 10));
+        // 超长且光标在末尾：窗口贴右，末位是光标。
+        assert_eq!(path_window(100, 100, 10), (90, 100));
+        // 光标在中间：窗口以光标为最后一位，右边内容露不出来。
+        assert_eq!(path_window(100, 50, 10), (41, 51));
+        // 光标在最前：窗口贴左，不能出现负索引。
+        assert_eq!(path_window(100, 0, 10), (0, 10));
+        // 边界：空框、单字符窗口。
+        assert_eq!(path_window(0, 0, 10), (0, 0));
+        assert_eq!(path_window(5, 3, 1), (3, 4));
+        // 光标超过长度（例如粘贴后没同步）也不能越界。
+        assert_eq!(path_window(5, 99, 3), (2, 5));
+    }
+
+    /// 路径框平时截尾巴，编辑时用窗口；两者对短路径都不动。
+    #[test]
+    fn path_tail_and_window_agree_on_short_paths() {
+        let short = r"C:\tmp";
+        assert_eq!(tail_path(short, 56), short);
+        assert_eq!(path_window(short.chars().count(), 3, 56), (0, 6));
+        assert_eq!(
+            tail_path(r"D:\dev\Fast Compare\crates\fc-app\src\main.rs", 20),
+            r"…\fc-app\src\main.rs"
+        );
     }
 
     #[test]
