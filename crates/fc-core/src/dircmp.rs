@@ -866,35 +866,68 @@ impl DirSession {
             }
             let left_path = self.left_root.join(&rel);
             let right_path = self.right_root.join(&rel);
-            let verdict = match mode {
-                ContentMode::Quick => None,
-                ContentMode::Binary => {
-                    same_and_crc(&left_path, &right_path, cancel, cache).map(|(same, crcs)| {
-                        if let Some((left_crc, right_crc)) = crcs {
-                            self.crcs.insert(rel.clone(), (left_crc, right_crc));
+            // 漏斗顺序（便宜的在前，贵的在后）：
+            //   ① 名称配对 —— 外层已经做完；
+            //   ② 元数据快筛（只智能 / 二进制档）：大小与修改时间一模一样 → 直接算相同，
+            //      一个字节都不读。复制出来的两份、同一个工程重扫都落在这一条上；
+            //      时间差 1 ms 就不采信，交给 ④ 去读。校验和 / 强校验两档不抄这条捷径——
+            //      那两档的卖点就是「每一对都有校验值，敢签字」；
+            //   ③ 大小不同 → 按文本判等（跳 BOM、折 CRLF/LF）。同一份文本、一侧带 BOM
+            //      或换行符不同，字节数就差几个，这种对不能算差异，否则它的父目录会跟着
+            //      出现在「仅差异」里，跟用户的用法相反；
+            //   ④ 剩下的才读内容（逐块 / CRC / SHA，缓存命中则零读盘）。
+            // 目录结论永远由子项汇总，文件夹自身的时间戳不参与（见 `index_directories`）。
+            let (left_stat, right_stat) = (stat_sig(&left_path), stat_sig(&right_path));
+            let meta_same = mode == ContentMode::Binary
+                && matches!(
+                    (&left_stat, &right_stat),
+                    (Ok((left_size, left_time)), Ok((right_size, right_time)))
+                        if left_size == right_size && left_time == right_time && *left_time != 0
+                );
+            let text_verdict = if meta_same {
+                Some(true)
+            } else {
+                match mode {
+                    ContentMode::Quick => None,
+                    _ => match (left_stat, right_stat) {
+                        (Ok((left_size, _)), Ok((right_size, _))) if left_size != right_size => {
+                            text_same(&left_path, &right_path, cancel)
                         }
-                        same
-                    })
+                        _ => None,
+                    },
                 }
-                ContentMode::Crc => crc_same(&left_path, &right_path, size, cancel, cache).map(
-                    |(same, cached, left_crc, right_crc)| {
-                        if cached {
-                            from_cache += 1;
-                        }
-                        self.crcs.insert(rel.clone(), (left_crc, right_crc));
-                        same
-                    },
-                ),
-                ContentMode::Sha => sha_same(&left_path, &right_path, size, cancel, cache).map(
-                    |(same, cached, left_hex, right_hex)| {
-                        if cached {
-                            from_cache += 1;
-                        }
-                        self.hashes.insert(rel.clone(), (left_hex, right_hex));
-                        same
-                    },
-                ),
             };
+            let verdict =
+                if text_verdict.is_some() {
+                    text_verdict
+                } else {
+                    match mode {
+                        ContentMode::Quick => None,
+                        ContentMode::Binary => same_and_crc(&left_path, &right_path, cancel, cache)
+                            .map(|(same, crcs)| {
+                                if let Some((left_crc, right_crc)) = crcs {
+                                    self.crcs.insert(rel.clone(), (left_crc, right_crc));
+                                }
+                                same
+                            }),
+                        ContentMode::Crc => crc_same(&left_path, &right_path, size, cancel, cache)
+                            .map(|(same, cached, left_crc, right_crc)| {
+                                if cached {
+                                    from_cache += 1;
+                                }
+                                self.crcs.insert(rel.clone(), (left_crc, right_crc));
+                                same
+                            }),
+                        ContentMode::Sha => sha_same(&left_path, &right_path, size, cancel, cache)
+                            .map(|(same, cached, left_hex, right_hex)| {
+                                if cached {
+                                    from_cache += 1;
+                                }
+                                self.hashes.insert(rel.clone(), (left_hex, right_hex));
+                                same
+                            }),
+                    }
+                };
             if let Some(same) = verdict {
                 self.content.insert(rel, same);
             }
@@ -1921,6 +1954,105 @@ mod tests {
             status_of(&mut session, "bin.dat"),
             Status::Different,
             "带 NUL 的二进制不按文本判等"
+        );
+    }
+
+    /// 「大小不同、内容相同」的对在任何一档里都不该算差异，它的父目录也就不该在
+    /// 「仅差异」里露头。CRC / SHA 档原来按原始字节算校验值，BOM / CRLF 对这种
+    /// 只差几个字节的对会漏网，父目录跟着被判成差异。
+    #[test]
+    fn crc_and_sha_modes_also_hide_folders_whose_content_is_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("l");
+        let right = dir.path().join("r");
+        for root in [&left, &right] {
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+        }
+        std::fs::write(left.join("sub/crlf.txt"), b"a\r\nb\r\n").unwrap();
+        std::fs::write(right.join("sub/crlf.txt"), b"a\nb\n").unwrap();
+        std::fs::write(left.join("sub/bom.txt"), b"hello\n").unwrap();
+        std::fs::write(right.join("sub/bom.txt"), b"\xEF\xBB\xBFhello\n").unwrap();
+
+        for mode in [
+            crate::dirdiff::ContentMode::Crc,
+            crate::dirdiff::ContentMode::Sha,
+            crate::dirdiff::ContentMode::Binary,
+        ] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let opts = DirOptions {
+                content: mode,
+                ..DirOptions::plain()
+            };
+            let mut session = open(&left, &right, opts, 100, cancel.clone(), &mut |_| {}).unwrap();
+            session.verify_contents(&cancel, &mut |_| {}, None);
+            session.reindex();
+            let entries = session.children("", 0, 100).unwrap().entries;
+            let sub = entries.iter().find(|e| e.name == "sub").unwrap();
+            assert_eq!(
+                sub.status,
+                Status::Same,
+                "{mode:?}: 子目录内容全同就该判相同"
+            );
+        }
+    }
+
+    /// 智能（二进制）档的元数据快筛：大小与修改时间分秒不差就直接算相同、不读盘；
+    /// 校验和 / 强校验两档不吃这条捷径 —— 它们的卖点就是「每一对都有校验值」。
+    #[test]
+    fn smart_mode_trusts_identical_size_and_mtime_but_strict_modes_read_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("l");
+        let right = dir.path().join("r");
+        for root in [&left, &right] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        std::fs::write(left.join("same.txt"), b"abc\n").unwrap();
+        std::fs::write(right.join("same.txt"), b"abd\n").unwrap();
+        // 把右边的时间戳改成跟左边一模一样：大小相同 + 时间相同。
+        let stamp = std::fs::metadata(left.join("same.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(right.join("same.txt"))
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+
+        let status_in = |mode| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let opts = DirOptions {
+                content: mode,
+                ..DirOptions::plain()
+            };
+            let mut session = open(&left, &right, opts, 100, cancel.clone(), &mut |_| {}).unwrap();
+            session.verify_contents(&cancel, &mut |_| {}, None);
+            session.reindex();
+            session
+                .children("", 0, 100)
+                .unwrap()
+                .entries
+                .into_iter()
+                .find(|e| e.name == "same.txt")
+                .unwrap()
+                .status
+        };
+
+        assert_eq!(
+            status_in(crate::dirdiff::ContentMode::Binary),
+            Status::Same,
+            "智能档：大小 + 时间都对上就不读盘，照「相同」算"
+        );
+        assert_eq!(
+            status_in(crate::dirdiff::ContentMode::Crc),
+            Status::Different,
+            "校验和档要读内容，字节不同就是差异"
+        );
+        assert_eq!(
+            status_in(crate::dirdiff::ContentMode::Sha),
+            Status::Different,
+            "强校验档同样要读内容"
         );
     }
 
