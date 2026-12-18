@@ -873,6 +873,10 @@ static EN: &[(&str, &str)] = &[
         "新规则：*.bak、/build、!keep.txt、size>1M…",
         "New rules: *.bak, /build, !keep.txt, size>1M…",
     ),
+    (
+        "一行一条规则，写法跟 .gitignore 一样：bin/、dist/、*.log、/build、size>1M…",
+        "One rule per line, gitignore-style: bin/, dist/, *.log, /build, size>1M…",
+    ),
     ("新建文件夹", "New folder"),
     ("新建文件夹（在根目录）", "New folder (at the root)"),
     (
@@ -1141,11 +1145,8 @@ static EN: &[(&str, &str)] = &[
         "改会话名：回车确定，Esc 取消，留空回默认",
         "Rename this session: Enter to confirm, Esc to cancel, empty for the default",
     ),
-    ("＋ 构建产物", "+ Build output"),
-    (
-        "构建产物规则已经齐了",
-        "The build-output rules are already in place",
-    ),
+    ("＋ 忽略清单", "+ Ignore list"),
+    ("忽略清单已经齐了", "The ignore list is already complete"),
     (
         "只有文本视图能整段写回",
         "Only the text view can write a block back",
@@ -1592,7 +1593,7 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ("第 {} 行整行 · Ctrl+C 复制", "Whole row {} · Ctrl+C copies"),
     ("第 {} 行", "Row {}"),
     ("会话名改成「{}」", "Session name is now \"{}\""),
-    ("已补上 {} 条构建产物规则", "Added {} build-output rule(s)"),
+    ("已补上 {} 条忽略规则", "Added {} ignore rule(s)"),
     ("第 {} 张", "Sheet {}"),
     ("第 {}–{} 行", "Rows {}–{}"),
     (

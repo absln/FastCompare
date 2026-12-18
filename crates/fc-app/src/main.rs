@@ -94,12 +94,17 @@ const LEFT_ONLY: u32 = 0xe06c75;
 const RIGHT_ONLY: u32 = 0x8fc46a;
 const MINOR: u32 = 0x6fa8dc;
 
-/// Entry limit for one scan. The paged engine keeps the window at one screen of
-/// rows, so this only bounds how much of a huge tree is indexed at all.
-const SCAN_LIMIT: usize = 200_000;
+/// 一次扫描最多索引多少个条目（默认 150 万，可用 `FCMP_SCAN_LIMIT` 调高）。
+/// 分页引擎一次只在窗口里放一屏，这个数只决定「一整棵树能索引到多深」。
+/// 设小了会出现「排在后面、其实没扫到的目录顶着差异」的假象。
+const SCAN_LIMIT: usize = 1_500_000;
 
 /// 每次扫描的条目上限。到顶之后只停文件、目录骨架照旧保留（不会再出现
 /// 「扫着扫着某些目录就不见了」）；`FCMP_SCAN_LIMIT=500000` 可以调高。
+///
+/// 默认 150 万：这个量级下「名称 / 大小 / 时间」清单只占几百 MB 内存，但足够把
+/// `D:\dev` 这种几十个项目、上百万文件的母目录一次扫完。上限设小了会出现更糟的
+/// 假象——排在后面、还没读完的目录（AgentLoop、Gateway…）会一直顶着「差异」。
 fn scan_limit() -> usize {
     std::env::var("FCMP_SCAN_LIMIT")
         .ok()
@@ -3280,7 +3285,7 @@ impl Fcmp {
                     body = body.child(caret());
                     // 占位提示只画在光标那一行，空白行多了也不会满屏灰字。
                     body = body.child(div().text_color(rgb(DIM)).child(SharedString::from(tr(
-                        "一行一条规则：*.bak、/build、!keep.txt、size>1M…",
+                        "一行一条规则，写法跟 .gitignore 一样：bin/、dist/、*.log、/build、size>1M…",
                     ))));
                 }
             } else {
@@ -3602,8 +3607,8 @@ impl Fcmp {
                                         }),
                                     ),
                             )
-                            // 一键补齐构建产物：老会话的过滤里常常只有 bin/obj，
-                            // Rust 的 target/、前端的 node_modules/ 就漏在外面（UX-41）。
+                            // 一键补齐常用忽略清单：老会话的过滤里常常只有 bin/obj，
+                            // 编译输出、IDE 状态、日志、缓存就漏在外面（UX-41 / UX-42）。
                             .child(
                                 div()
                                     .id("filter-build-junk")
@@ -3616,7 +3621,7 @@ impl Fcmp {
                                     .text_color(rgb(FG))
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(0x2a2f38)))
-                                    .child(tr("＋ 构建产物"))
+                                    .child(tr("＋ 忽略清单"))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _event, window, cx| {
@@ -3647,9 +3652,9 @@ impl Fcmp {
                                                 this.persist();
                                             }
                                             this.status = if added > 0 {
-                                                trf(format!("已补上 {added} 条构建产物规则"))
+                                                trf(format!("已补上 {added} 条忽略规则"))
                                             } else {
-                                                tr("构建产物规则已经齐了").to_string()
+                                                tr("忽略清单已经齐了").to_string()
                                             }
                                             .into();
                                             window.focus(&this.focus, cx);

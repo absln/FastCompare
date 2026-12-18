@@ -8,16 +8,39 @@
 
 pub use fc_core::pattern::Patterns;
 
-/// 新比较默认带上的过滤规则：构建产物和依赖目录。
+/// 新比较默认带上的过滤规则：一列可以随便改的多行文本（写法跟 `.gitignore` 一个路子）。
 ///
-/// 这个工具是拿来比源码目录的，`bin/obj/target/node_modules` 里的东西十次有九次
-/// 只会在「仅差异」里制造噪声，还会把父目录一路拖成「不同」（`target/` 和 `bin/`
-/// 一样是编译输出，老默认只写了 bin/obj，Rust 工程就漏了——dev 会话里 `AgentEdge`
-/// 明明内容一致却还挂在「仅差异」上就是这么来的）。
-pub const DEFAULT_RULES: &str = "bin/\nobj/\ntarget/\nnode_modules/";
+/// 这个工具是拿来比源码目录的，编译输出、IDE 状态、日志、缓存十次有九次只会在
+/// 「仅差异」里制造噪声，还会把父目录一路拖成「不同」。默认这套就是 Beyond Compare
+/// 那份常见的排除清单（`.git` / `.vs` / `bin` / `obj` / `target` / `node_modules` /
+/// `dist` / `logs` / 缓存目录 / `*.log`），用户可以整段删、整段加。
+pub const DEFAULT_RULES: &str = "\
+.git/
+.vs/
+.idea/
+wwwroot/
+bin/
+obj/
+target/
+node_modules/
+dist/
+build/
+out/
+output/
+logs/
+artifacts/
+tests/
+.workbuddy/
+.ruff_cache/
+__pycache__/
+*.log";
 
-/// 老默认规则里出现过的那几个名字：迁移时只认这一组，别把用户自己写的规则冲掉。
-const LEGACY_DEFAULTS: [&str; 5] = ["bin", "obj", "output", "target", "node_modules"];
+/// 历史默认清单里出现过的名字：用来判断盘上那套「是不是工具自己发的」。
+const PRESET_NAMES: [&str; 22] = [
+    ".git", ".vs", ".idea", "wwwroot", "bin", "obj", "target", "node_modules", "dist", "build",
+    "out", "output", "logs", "artifacts", "tests", ".workbuddy", ".ruff_cache", "__pycache__",
+    ".pytest_cache", ".mypy_cache", "coverage", ".next",
+];
 
 /// 把老写法 `!bin` 迁成 `bin`：逐行去掉行首的一个 `!`（后面还有内容才动）。
 ///
@@ -37,16 +60,16 @@ pub fn migrate_bangs(text: &str) -> String {
         };
         out.push(format!("{indent}{fixed}"));
     }
-    // 老会话里存的如果就是工具当年自带的那几条（bin / obj / output），直接升到
-    // 现在的默认预设：那几条本来就不是用户手写的，顺带把 `target` 这类编译目录补上，
-    // 否则 Rust 工程会因为 `src/xxx/target/` 一直挂在「仅差异」上（UX-41）。
-    // 空规则不动——「什么都不想滤」是明确的意思，不能拿预设去盖。
-    let mut names = out
+    // 盘上存的如果还是一套「工具自己发的清单」（每条都是历史上任何一个默认清单里的名字，
+    // 且不止一两条），直接换成现在的默认清单：那几条本来就不是用户手写的，跟着版本走。
+    // 只要有一条不是预设里的名字（`*.bak`、`/build`、`*.log` 之类），就当成用户自己编的，
+    // 一个字符都不动；空规则也不动——「什么都不想滤」是明确的意思。
+    let names: Vec<&str> = out
         .iter()
         .map(|line| line.trim().trim_end_matches('/'))
         .filter(|name| !name.is_empty())
-        .peekable();
-    if names.peek().is_some() && names.all(|name| LEGACY_DEFAULTS.contains(&name)) {
+        .collect();
+    if names.len() >= 3 && names.iter().all(|name| PRESET_NAMES.contains(name)) {
         return DEFAULT_RULES.to_string();
     }
     out.join("\n")
@@ -289,11 +312,24 @@ mod tests {
             migrate_bangs("bin\nobj \noutput"),
             DEFAULT_RULES.to_string()
         );
+        // 上一版默认（bin/obj/target/node_modules）和它被「＋ 忽略清单」补过的变体，
+        // 也一并升到现在的清单。
+        assert_eq!(
+            migrate_bangs("bin/\nobj/\ntarget/\nnode_modules/"),
+            DEFAULT_RULES.to_string()
+        );
+        assert_eq!(
+            migrate_bangs("bin/\nobj/\ntarget/\nnode_modules/\noutput/"),
+            DEFAULT_RULES.to_string()
+        );
         // 空规则是「什么都不滤」的意思，不拿预设去盖。
         assert_eq!(migrate_bangs(""), "");
         assert_eq!(migrate_bangs("\n  \n"), "\n  \n");
         // 只要掺了用户自己写的东西，就只去掉 `!`，不擅自加规则。
         assert_eq!(migrate_bangs("!bin\n*.bak"), "bin\n*.bak");
+        // 用户把默认清单删到只剩一条：那是他自己编的，不许拿预设盖回去。
+        assert_eq!(migrate_bangs("bin"), "bin");
+        assert_eq!(migrate_bangs("dist\ndist"), "dist\ndist");
         // 没有 `!` 的照原样，不碰空格和空行。
         assert_eq!(migrate_bangs("bin\n\n*.bak"), "bin\n\n*.bak");
         // 只有一个 `!` 的残行不动（那确实是名字里带 `!`）。
@@ -307,7 +343,7 @@ mod tests {
         assert!(keeps(&migrated, "src/app/main.cs", false));
     }
 
-    /// 默认预设：Rust / .NET / 前端三种工程最常见的输出目录都得挡住，源码不能误伤。
+    /// 默认清单：编译输出、IDE 状态、日志、缓存都得挡住，源码不能误伤。
     #[test]
     fn default_rules_hide_build_output_at_any_depth() {
         for rel in [
@@ -316,9 +352,22 @@ mod tests {
             "crates/fc-core/target",
             "obj",
             "web/node_modules",
+            "Gateway/web/dist",
+            "MarkDocs/build",
+            "AgentLoop/.vs",
+            "Fast Compare/.workbuddy",
+            "voice/.ruff_cache",
+            "svc/__pycache__",
+            "api/artifacts",
+            "svc/logs",
+            "api/tests",
+            "AgentLoop/output",
+            "AgentLoop/output/win-x64/Agent-win-x64/wwwroot",
         ] {
             assert!(!keeps(DEFAULT_RULES, rel, true), "{rel} 该被默认挡掉");
         }
+        // 文件规则：`*.log` 挡住任意深度的日志。
+        assert!(!keeps(DEFAULT_RULES, "user-center/api/server.log", false));
         assert!(keeps(DEFAULT_RULES, "crates/fc-core/src/main.rs", false));
         assert!(keeps(DEFAULT_RULES, "target.md", false));
     }
