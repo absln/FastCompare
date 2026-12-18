@@ -1,9 +1,9 @@
 use std::fs;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fc_core::dircmp::{self, DirPage, DEFAULT_LIMIT};
+use fc_core::dircmp::{self, DEFAULT_LIMIT, DirPage};
 use fc_core::dirdiff::{ContentMode, DirOptions, Status};
 
 fn open(left: &std::path::Path, right: &std::path::Path, opts: DirOptions) -> fc_core::DirSession {
@@ -445,6 +445,63 @@ fn shallow_open_lists_folders_first_and_deep_open_fills_them() {
     let deep = open(&left, &right, DirOptions::plain());
     assert!(!deep.shallow);
 }
+
+#[test]
+fn files_under_lists_only_the_shared_files_of_that_subtree() {
+    let (_guard, left, right) = pair();
+    let mut s = open(&left, &right, DirOptions::plain());
+    // 根下的清单：只算两侧都有的文件，单侧独有和目录都不进来。
+    let all: Vec<String> = s.files_under("").into_iter().map(|(rel, _)| rel).collect();
+    assert!(all.contains(&"same.txt".to_string()));
+    assert!(all.contains(&"sub/one.txt".to_string()));
+    assert!(!all.contains(&"only_left.txt".to_string()));
+    assert!(!all.contains(&"gone/deep/a.txt".to_string()));
+
+    // 只看 sub 这一棵。
+    let sub: Vec<String> = s.files_under("sub").into_iter().map(|(rel, _)| rel).collect();
+    assert_eq!(sub, vec!["sub/one.txt".to_string()]);
+}
+
+#[test]
+fn rechecking_a_whole_folder_writes_every_pair_in_one_pass() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let left = temp.path().join("l");
+    let right = temp.path().join("r");
+    fs::create_dir_all(left.join("proj")).unwrap();
+    fs::create_dir_all(right.join("proj")).unwrap();
+    // 同一份文本，一侧 CRLF、一侧 LF：字节数不同，快速档会判不同。
+    fs::write(left.join("proj/a.md"), b"one\r\ntwo\r\n").unwrap();
+    fs::write(right.join("proj/a.md"), b"one\ntwo\n").unwrap();
+    // 真差异，复核之后还得是差异。
+    fs::write(left.join("proj/b.md"), b"left\n").unwrap();
+    fs::write(right.join("proj/b.md"), b"right\n").unwrap();
+
+    let mut s = open(&left, &right, DirOptions::plain());
+    assert_eq!(s.dir_status_of("proj"), Status::Different);
+
+    let todo = s.files_under("proj");
+    assert_eq!(todo.len(), 2);
+    // 界面就是这么落地的：一次拿到整棵子树的文件，逐个给结论，再一次重算目录。
+    let verdicts: Vec<(String, bool)> = todo
+        .into_iter()
+        .map(|(rel, _)| {
+            let same = fs::read(left.join(&rel)).unwrap() == fs::read(right.join(&rel)).unwrap();
+            (rel, same)
+        })
+        .collect();
+    s.set_contents(&verdicts);
+
+    assert_eq!(s.content_of("proj/a.md"), Some(false), "CRLF 与 LF 是按字节不同");
+    assert_eq!(s.content_of("proj/b.md"), Some(false));
+    assert_eq!(s.dir_status_of("proj"), Status::Different, "还有 b.md 不一样");
+
+    // 把 a.md 记成「内容一样」之后，目录结论只看 b.md，依旧是差异；b 也记成一样才整棵变同。
+    s.set_contents(&[("proj/a.md".to_string(), true)]);
+    assert_eq!(s.dir_status_of("proj"), Status::Different);
+    s.set_contents(&[("proj/b.md".to_string(), true)]);
+    assert_eq!(s.dir_status_of("proj"), Status::Same);
+}
+
 fn zip_tree(path: &std::path::Path, files: &[(&str, &[u8])]) {
     use std::io::Write;
     let file = fs::File::create(path).unwrap();

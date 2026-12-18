@@ -257,6 +257,11 @@ static EN: &[(&str, &str)] = &[
     ("删除左侧这份（可撤销）", "Delete left copy (undoable)"),
     ("回收站", "Recycle Bin"),
     ("按内容复核这一对", "Verify this pair by content"),
+    ("比较内容（这一对，逐字节）", "Compare contents (this pair, byte by byte)"),
+    (
+        "比较内容（这个文件夹，逐字节）",
+        "Compare contents (this folder, byte by byte)",
+    ),
     (
         "排除这个目录（加入过滤）",
         "Exclude this folder (add to filter)",
@@ -554,6 +559,10 @@ static EN: &[(&str, &str)] = &[
     (
         "归档里的成员没法单独重读，这一对复核不了",
         "Members inside an archive can't be re-read on their own, so this pair can't be re-checked",
+    ),
+    (
+        "归档里的成员没法单独重读，这个文件夹复核不了",
+        "Members inside an archive can't be re-read on their own, so this folder can't be re-checked",
     ),
     (
         "归档里的成员暂不支持按选区批量写：打开成员后逐段写回",
@@ -1344,6 +1353,14 @@ static EN_PATTERNS: &[(&str, &str)] = &[
         "{} aren't both files, so they can't be re-checked by content",
     ),
     (
+        "{} 两侧不都是文件夹，没法整棵复核",
+        "{0} isn't a folder on both sides, so its subtree can't be re-checked",
+    ),
+    (
+        "{} 下面没有需要复核的文件（要么都已验过，要么两侧没有同名文件）",
+        "Nothing under {0} needs re-checking (already verified, or no same-named files on both sides)",
+    ),
+    (
         "{} 是目录，用鼠标点开即可",
         "{} is a folder; click it to open",
     ),
@@ -1378,6 +1395,14 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     (
         "{}：内容相同（复核完，这一行不再算差异）",
         "{}: content is identical (re-checked, this row no longer counts as a difference)",
+    ),
+    (
+        "{}：复核了 {} 个文件，其中 {} 个内容相同、{} 个确实不同",
+        "{0}: checked {1} files — {2} identical, {3} really different",
+    ),
+    (
+        "正在逐字节复核 {} 下的 {} 个文件…",
+        "Byte-comparing the {1} files under {0} …",
     ),
     (
         "{}：完成（Ctrl+Z 整份退回）",

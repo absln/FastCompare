@@ -825,6 +825,60 @@ impl DirSession {
         self.content.get(rel).copied()
     }
 
+    /// 批量写内容结论（右键「比较内容」把一整棵子树逐字节复核完之后一次性落地）。
+    ///
+    /// 逐条 `set_content` 会把整棵树重算 N 遍，这里只重算一次。
+    pub fn set_contents(&mut self, pairs: &[(String, bool)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        for (rel, same) in pairs {
+            self.content.insert(rel.clone(), *same);
+        }
+        self.index_directories();
+    }
+
+    /// 某棵子树里「两侧都有、且没被过滤掉」的文件，返回（相对路径, 左侧大小），按路径排序。
+    ///
+    /// 目录比较平时只按大小 + 时间快速判，真要按内容复核一棵子树时，调用方得先知道
+    /// 要读哪些文件——这条就是那张清单。
+    pub fn files_under(&self, rel: &str) -> Vec<(String, u64)> {
+        let prefix = if rel.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", rel.trim_end_matches('/'))
+        };
+        let mut out: Vec<(String, u64)> = Vec::new();
+        for (dir, left) in &self.left {
+            if dir != rel && !dir.starts_with(&prefix) {
+                continue;
+            }
+            let Some(right) = self.right.get(dir) else {
+                continue;
+            };
+            let by_name: HashMap<&str, &Child> =
+                right.iter().map(|c| (c.name.as_str(), c)).collect();
+            for a in left {
+                if a.is_dir {
+                    continue;
+                }
+                let Some(b) = by_name.get(a.name.as_str()) else {
+                    continue;
+                };
+                if b.is_dir {
+                    continue;
+                }
+                let child_rel = join_rel(dir, &a.name);
+                if !self.skip.keeps(&child_rel, false) {
+                    continue;
+                }
+                out.push((child_rel, a.size));
+            }
+        }
+        out.sort();
+        out
+    }
+
     /// 把所有「大小相同、还没校验过」的文件两两读一遍，结果记进 `content`。
     ///
     /// 这是唯一会读文件内容的入口，调用方要保证它在后台线程上跑（界面在

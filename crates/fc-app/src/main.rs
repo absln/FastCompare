@@ -834,6 +834,9 @@ enum MenuAction {
     /// 只把这一对文件按内容重判一次（O9）：复制导致时间戳变了、内容其实一样的文件，
     /// 复核完就不该再算差异。
     VerifyContent,
+    /// 把一个文件夹底下的文件对全部按内容重判一次（「？比较内容」）：快速档只比
+    /// 大小 + 时间，行尾 CRLF/LF 这种差几字节的会被判成不同，复核完整棵子树才作数。
+    VerifyContentDir,
     Reveal,
     PickLeft,
     CompareWith,
@@ -12462,6 +12465,87 @@ impl Fcmp {
         .detach();
     }
 
+    /// 把一个文件夹底下的文件对整棵按内容复核一遍（右键「比较内容」）。
+    ///
+    /// 目录比较默认走快速档：只比大小 + 时间。CRLF/LF、末尾空行这类差几个字节的
+    /// 文本会被判成「不同」，一个假差异就把整棵子树拖成差异目录。这条动作不看档位，
+    /// 把子树里两侧都有的文件逐字节读一遍，结论按文件写回会话，再重算目录结论。
+    fn verify_content_dir(&mut self, rel: &str, cx: &mut Context<Self>) {
+        if self.in_archive() {
+            self.status = tr("归档里的成员没法单独重读，这个文件夹复核不了").into();
+            return cx.notify();
+        }
+        let (Some(left_root), Some(right_root)) = (self.base(Side::Left), self.base(Side::Right))
+        else {
+            self.status = tr("当前没有目录会话").into();
+            return cx.notify();
+        };
+        if !left_root.join(rel).is_dir() || !right_root.join(rel).is_dir() {
+            self.status = trf(format!("{rel} 两侧不都是文件夹，没法整棵复核")).into();
+            return cx.notify();
+        }
+        // 已经按内容验过「相同」的那些不用再读一遍：复核要解决的是假差异。
+        let todo: Vec<(String, u64)> = self
+            .session
+            .as_ref()
+            .map(|session| {
+                session
+                    .files_under(rel)
+                    .into_iter()
+                    .filter(|(child, _)| session.content_of(child) != Some(true))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let name = rel.to_string();
+        if todo.is_empty() {
+            self.status = trf(format!("{name} 下面没有需要复核的文件（要么都已验过，要么两侧没有同名文件）")).into();
+            return cx.notify();
+        }
+        let total = todo.len();
+        let token = self.token;
+        let cancel = self.cancel_scan.clone();
+        self.status = trf(format!("正在逐字节复核 {name} 下的 {total} 个文件…")).into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let done = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out: Vec<(String, bool)> = Vec::new();
+                    for (child, _size) in todo {
+                        if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                            break;
+                        }
+                        let left = left_root.join(&child);
+                        let right = right_root.join(&child);
+                        // 读不出来就跳过：那一对保持原结论，不要把「读失败」当「相同」。
+                        if let Ok(summary) = fc_core::binary::compare(&left, &right) {
+                            out.push((child, summary.identical));
+                        }
+                    }
+                    out
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.token != token {
+                    return;
+                }
+                let same = done.iter().filter(|(_, ok)| *ok).count();
+                let checked = done.len();
+                if let Some(session) = this.session.as_mut() {
+                    session.set_contents(&done);
+                }
+                this.rebuild_rows();
+                this.status = trf(format!(
+                    "{name}：复核了 {checked} 个文件，其中 {same} 个内容相同、{} 个确实不同",
+                    checked.saturating_sub(same)
+                ))
+                .into();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// 右键点在行上：选中它并弹出菜单。
     fn open_menu(&mut self, index: usize, side: Side, x: f32, y: f32, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(index).cloned() else {
@@ -12548,6 +12632,7 @@ impl Fcmp {
                 return self.exclude_rows(&rels, cx);
             }
             MenuAction::VerifyContent => return self.verify_content_row(&rel, cx),
+            MenuAction::VerifyContentDir => return self.verify_content_dir(&rel, cx),
             MenuAction::Reveal => match self.abs_path(&rel) {
                 Some(path) => {
                     cx.reveal_path(&path);
@@ -17984,8 +18069,24 @@ impl Fcmp {
                 .find(|row| row.rel == menu.rel)
                 .map(|row| row.left_size.is_some() && row.right_size.is_some())
                 .unwrap_or(false);
-            if both_sides && !self.in_archive() {
-                items.push(item(trs("按内容复核这一对"), MenuAction::VerifyContent));
+            if !self.in_archive() {
+                if menu.is_dir {
+                    // 文件夹：整棵子树逐字节复核一遍，假差异（CRLF/LF、末尾空行）当场消失。
+                    let both_dirs = match (self.base(Side::Left), self.base(Side::Right)) {
+                        (Some(left), Some(right)) => {
+                            left.join(&menu.rel).is_dir() && right.join(&menu.rel).is_dir()
+                        }
+                        _ => false,
+                    };
+                    if both_dirs {
+                        items.push(item(
+                            trs("比较内容（这个文件夹，逐字节）"),
+                            MenuAction::VerifyContentDir,
+                        ));
+                    }
+                } else if both_sides {
+                    items.push(item(trs("比较内容（这一对，逐字节）"), MenuAction::VerifyContent));
+                }
             }
             items.push(sep());
             // 排除：不改磁盘，只往「文件过滤」里加一条 ! 规则，立刻从比较结果里消失。
