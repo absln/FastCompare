@@ -18,8 +18,8 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::archive::{open_rar, open_sevenz, ZipSource};
-use crate::fsutil::{read_sorted, MAX_DEPTH};
+use crate::archive::{ZipSource, open_rar, open_sevenz};
+use crate::fsutil::{MAX_DEPTH, read_sorted};
 
 const MAX_ENTRIES: usize = 200_000;
 const CHUNK: usize = 64 * 1024;
@@ -57,6 +57,10 @@ pub enum ContentMode {
     Crc,
     /// SHA-256，可缓存复用，强度最高。
     Sha,
+    /// 按格式挑比法（默认档）：Word 比正文、Excel 比单元格、文本折掉 BOM 与
+    /// CRLF/LF、其它才逐字节。zip 容器里的时间戳、不同的排版引擎写法都不该
+    /// 让两份「内容一样」的文档算差异。
+    Smart,
 }
 
 impl ContentMode {
@@ -66,6 +70,7 @@ impl ContentMode {
             ContentMode::Binary => "二进制",
             ContentMode::Crc => "CRC",
             ContentMode::Sha => "SHA",
+            ContentMode::Smart => "智能",
         }
     }
 
@@ -94,6 +99,14 @@ impl DirOptions {
         Self {
             ignore_git: true,
             content: ContentMode::Quick,
+        }
+    }
+
+    /// 智能档：按格式比内容（Word 比正文、Excel 比单元格、文本折 BOM/CRLF，其余逐字节）。
+    pub fn smart() -> Self {
+        Self {
+            ignore_git: true,
+            content: ContentMode::Smart,
         }
     }
 }
@@ -154,6 +167,11 @@ pub trait Source {
     fn scan(&mut self) -> std::io::Result<Vec<ManifestEntry>>;
     fn open(&mut self, rel: &str) -> std::io::Result<Box<dyn Read + '_>>;
     fn label(&self) -> String;
+    /// 这一侧如果是本地目录，给出根路径：智能档要按扩展名挑比法（Word 比正文、
+    /// Excel 比单元格），那得能直接打开两个文件。归档等来源没有路径，返回 `None`。
+    fn root(&self) -> Option<&Path> {
+        None
+    }
 }
 
 pub struct LocalSource {
@@ -180,6 +198,10 @@ impl Source for LocalSource {
 
     fn label(&self) -> String {
         self.root.display().to_string()
+    }
+
+    fn root(&self) -> Option<&Path> {
+        Some(&self.root)
     }
 }
 
@@ -420,8 +442,14 @@ impl<'a> Builder<'a> {
                 }
                 (Some((false, l_size, l_time)), Some((false, r_size, r_time))) => {
                     // 大小不同 = 内容必不同，连内容都不用读（最便宜的排除）。
-                    let same = l_size == r_size
-                        && (!self.opts.content.reads_content() || self.same_content(&rel));
+                    // 智能档例外：Word / Excel 换一次保存、文本一侧带 BOM，字节数就会变，
+                    // 所以这一档不看大小，统一交给 `same_content` 按格式判。
+                    let same = if self.opts.content == ContentMode::Smart {
+                        self.same_content(&rel)
+                    } else {
+                        l_size == r_size
+                            && (!self.opts.content.reads_content() || self.same_content(&rel))
+                    };
                     let minor = same
                         && matches!((l_time, r_time), (Some(a), Some(b)) if (a - b).abs() > MINOR_TOLERANCE_MS);
                     if minor {
@@ -525,6 +553,19 @@ impl<'a> Builder<'a> {
     }
 
     fn same_content(&mut self, rel: &str) -> bool {
+        // 智能档：两侧都是本地目录时，按格式挑比法（Word 比正文、Excel 比单元格、
+        // 文本折 BOM/CRLF），跟界面上的「智能」完全同一把尺子；归档成员没有路径，
+        // 落到下面的字节比较。
+        if self.opts.content == ContentMode::Smart {
+            if let (Some(left), Some(right)) = (self.left.root(), self.right.root()) {
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                if let Some(same) =
+                    crate::dircmp::smart_same(&left.join(rel), &right.join(rel), &cancel)
+                {
+                    return same;
+                }
+            }
+        }
         let left = self.left.open(rel);
         let right = self.right.open(rel);
         let (Ok(mut a), Ok(mut b)) = (left, right) else {

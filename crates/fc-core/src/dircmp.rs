@@ -948,7 +948,7 @@ impl DirSession {
             // 目录结论永远由子项汇总，文件夹自身的时间戳不参与（见 `index_directories`）。
             let (left_stat, right_stat) = (stat_sig(&left_path), stat_sig(&right_path));
             let text_verdict = match mode {
-                ContentMode::Quick => None,
+                ContentMode::Quick | ContentMode::Smart => None,
                 _ => match (left_stat, right_stat) {
                     (Ok((left_size, _)), Ok((right_size, _))) if left_size != right_size => {
                         text_same(&left_path, &right_path, cancel)
@@ -985,6 +985,9 @@ impl DirSession {
                                 self.hashes.insert(rel.clone(), (left_hex, right_hex));
                                 same
                             }),
+                        // 智能档：Word 比正文、Excel 比单元格、文本折换行符，其余逐字节。
+                        // 它比二进制档慢（docx/xlsx 要解包），但「内容一样」才是结论。
+                        ContentMode::Smart => smart_same(&left_path, &right_path, cancel),
                     }
                 };
             if let Some(same) = verdict {
@@ -1538,6 +1541,53 @@ fn same_and_crc(
 /// 大小不同时愿意按文本判等的体积上限：再大的对基本不会是「只差 BOM / 换行符」，
 /// 全读一遍不值当。
 const TEXT_SAME_MAX: u64 = 64 * 1024 * 1024;
+
+/// 智能档的一对：先按格式挑比法，挑不出来才退回逐字节。
+///
+/// - Word（.docx）：比**正文**（段落文本拼起来），zip 里的时间戳、修订作者、
+///   不同的压缩级别都不参与 —— 这正是一份 word 文档「内容有没有变」的意思；
+/// - Excel（.xlsx）：比**单元格**（按 `Sheet!Address` 对齐），同样不看内部结构；
+/// - 其它两侧都是文本：折掉 BOM 与 CRLF/LF 后逐字节比（口径同文本视图）；
+/// - 其余：逐字节。
+///
+/// 返回 `None` 表示「这一对判不了」（取消、读盘/解包出错），调用方不写结论。
+pub(crate) fn smart_same(left: &Path, right: &Path, cancel: &AtomicBool) -> Option<bool> {
+    use crate::office;
+
+    if office::is_docx(left) && office::is_docx(right) {
+        let (a, b) = (office::docx_text(left).ok()?, office::docx_text(right).ok()?);
+        return Some(a == b);
+    }
+    if office::is_xlsx(left) && office::is_xlsx(right) {
+        let diff = office::xlsx_diff(left, right).ok()?;
+        // 单元格、合并区都对齐过一遍，没有一处不同才算相同；比到一半被截断的
+        // 不给「相同」的结论（宁可留着差异，也不谎报干净）。
+        return Some(
+            !diff.truncated
+                && diff.different == 0
+                && diff.left_only == 0
+                && diff.right_only == 0
+                && diff.merge_different == 0,
+        );
+    }
+    // 剩下的是「不是 Word / Excel」的一对：先逐字节比一次（字节一样就完事，最便宜），
+    // 字节不一样时**只有大小不同**才值得再折掉 BOM / CRLF 判一遍 —— 大小相同还字节
+    // 不同，那就是两份真不一样的二进制（.gz、.pptx 之类），不能因为「不像文本」就
+    // 判成不同，也不能反过来判成相同。
+    if let Some((same, _)) = same_and_crc(left, right, cancel, None) {
+        if same {
+            return Some(true);
+        }
+    } else {
+        return None;
+    }
+    let (lsize, _) = stat_sig(left).ok()?;
+    let (rsize, _) = stat_sig(right).ok()?;
+    if lsize != rsize {
+        return text_same(left, right, cancel);
+    }
+    Some(false)
+}
 
 /// 两侧大小不同时，判它们是不是「同一份文本」：只看两件事——开头有没有 UTF-8 BOM、
 /// 行尾是 CRLF 还是 LF。折完之后逐字节相同就是内容相同。

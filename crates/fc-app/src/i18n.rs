@@ -293,6 +293,10 @@ static EN: &[(&str, &str)] = &[
         "Compare content for every pair; size & time are hints · recommended",
     ),
     (
+        "Word 比正文、Excel 比单元格、文本折换行符，其余逐字节 · 推荐",
+        "Word text, Excel cells, text with line endings folded, else bytes · recommended",
+    ),
+    (
         "只比大小与时间，不读盘 · 最快，可能误判",
         "Size & time only, never reads disk · fastest, may misjudge",
     ),
@@ -866,6 +870,10 @@ static EN: &[(&str, &str)] = &[
         "Content for every pair; size and time are hints only · recommended",
     ),
     (
+        "Word 比正文、Excel 比单元格、文本折换行符，其余逐字节 · 推荐",
+        "Word text, Excel cells, text with line endings folded, else bytes · recommended",
+    ),
+    (
         "先对另一行选「选为左侧比较」",
         "Pick 'Use as left side' on another row first",
     ),
@@ -1289,6 +1297,10 @@ static EN: &[(&str, &str)] = &[
 /// 带变量的中文句子 → 英文句子骨架（整句里 `{}` 是变量位，英文里用 `{0}`、`{1}`…）。
 static EN_PATTERNS: &[(&str, &str)] = &[
     (" · 二进制校验 {} 个文件", " · binary-checked {} files"),
+    (
+        " · 按格式比对 {} 个文件（Word 比正文、Excel 比单元格）",
+        " · format-aware compare of {} files (Word text, Excel cells)",
+    ),
     (" · 映射 {} 对", " · {} column pairs mapped"),
     (
         " · CRC 校验 {} 个文件（缓存命中 {}）",
@@ -1662,6 +1674,10 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     (
         "后台扫描 / 二进制校验：{} 项…",
         "Background scan / binary check: {} items…",
+    ),
+    (
+        "后台扫描 / 按格式比对内容：{} 项…",
+        "Background scan / format-aware compare: {} items…",
     ),
     (
         "后台扫描 / CRC 校验：{} 项…",

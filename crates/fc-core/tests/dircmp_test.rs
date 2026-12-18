@@ -609,3 +609,145 @@ fn a_cancelled_deep_check_stops_before_it_verifies_everything() {
     };
     assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
 }
+
+// ---- 智能档：Word / Excel 比「内容」，不比 zip 里那些字节 ---------------------
+//
+// 用户口径：目录扫描只负责把「可能存在差异」挑出来，「有差异」这件事得由内容比较
+// 规则来定 —— 一份 word 重新存过、zip 里的压缩方式和时间戳变了，正文没动，就不该
+// 算差异，它所在的文件夹也不该出现在「仅差异」里。
+
+fn write_office(path: &std::path::Path, stored: bool, entries: &[(&str, &str)]) {
+    use std::io::Write as _;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let file = fs::File::create(path).unwrap();
+    let mut writer = ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(if stored {
+        CompressionMethod::Stored
+    } else {
+        CompressionMethod::Deflated
+    });
+    for (name, body) in entries {
+        writer.start_file(*name, options).unwrap();
+        writer.write_all(body.as_bytes()).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+fn docx(path: &std::path::Path, paragraphs: &[&str], stored: bool) {
+    let mut body = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+    );
+    for text in paragraphs {
+        body.push_str(&format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"));
+    }
+    body.push_str("</w:body></w:document>");
+    write_office(
+        path,
+        stored,
+        &[
+            ("[Content_Types].xml", "<Types/>"),
+            ("word/document.xml", &body),
+        ],
+    );
+}
+
+fn xlsx(path: &std::path::Path, value: &str, stored: bool) {
+    let sheet = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>{value}</v></c></row></sheetData></worksheet>"#
+    );
+    write_office(
+        path,
+        stored,
+        &[
+            ("[Content_Types].xml", "<Types/>"),
+            (
+                "xl/workbook.xml",
+                r#"<workbook><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/styles.xml",
+                r#"<styleSheet><cellXfs count="1"><xf numFmtId="0"/></cellXfs></styleSheet>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", &sheet),
+        ],
+    );
+}
+
+#[test]
+fn smart_mode_reads_word_and_excel_by_content_not_by_zip_bytes() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    for side in [&left, &right] {
+        fs::create_dir_all(side.join("docs")).unwrap();
+    }
+    // 同一份正文 / 同一张表，只是一侧用 Stored、一侧用 Deflated 打包：字节完全不同。
+    docx(&left.join("docs/memo.docx"), &["第一段", "第二段"], true);
+    docx(&right.join("docs/memo.docx"), &["第一段", "第二段"], false);
+    xlsx(&left.join("docs/plan.xlsx"), "42", true);
+    xlsx(&right.join("docs/plan.xlsx"), "42", false);
+
+    let scan = |content| {
+        let mut s = open(
+            &left,
+            &right,
+            DirOptions {
+                ignore_git: true,
+                content,
+            },
+        );
+        let page = root(&mut s);
+        let docs = by_name(&page, "docs").status;
+        let inner = s.children("docs", 0, 100).unwrap();
+        let memo = by_name(&inner, "memo.docx").status;
+        let plan = by_name(&inner, "plan.xlsx").status;
+        (docs, memo, plan)
+    };
+
+    // 二进制档：打包方式不同就是不同 —— 这正是「疑似差异」。
+    let (docs, memo, plan) = scan(ContentMode::Binary);
+    assert_eq!(memo, Status::Different);
+    assert_eq!(plan, Status::Different);
+    assert_eq!(docs, Status::Different);
+
+    // 智能档：比正文、比单元格，文件夹跟着变成相同，整条从「仅差异」里消失。
+    let (docs, memo, plan) = scan(ContentMode::Smart);
+    assert_eq!(memo, Status::Same, "Word 正文没动就不该算差异");
+    assert_eq!(plan, Status::Same, "Excel 单元格没动就不该算差异");
+    assert_eq!(docs, Status::Same);
+}
+
+#[test]
+fn smart_mode_still_reports_real_word_and_excel_edits() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    docx(&left.join("memo.docx"), &["第一段", "第二段"], false);
+    docx(
+        &right.join("memo.docx"),
+        &["第一段", "第二段（改过）"],
+        false,
+    );
+    xlsx(&left.join("plan.xlsx"), "42", false);
+    xlsx(&right.join("plan.xlsx"), "43", false);
+
+    let mut s = open(
+        &left,
+        &right,
+        DirOptions {
+            ignore_git: true,
+            content: ContentMode::Smart,
+        },
+    );
+    let page = root(&mut s);
+    assert_eq!(by_name(&page, "memo.docx").status, Status::Different);
+    assert_eq!(by_name(&page, "plan.xlsx").status, Status::Different);
+}

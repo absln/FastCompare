@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::path::Path;
 
-use fc_core::office::{copy_cells, docx_lines, is_docx, is_xlsx, xlsx_diff, CellKind};
+use fc_core::office::{CellKind, copy_cells, docx_lines, is_docx, is_xlsx, xlsx_diff};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -709,11 +709,13 @@ fn copy_cells_turns_a_shared_follower_into_an_explicit_formula() {
     assert!(!raw.contains("t=\"shared\""), "{raw}");
     // 单元格本身也读得出来了（公式 + 缓存值）。
     let table = &fc_core::office::sheet_tables(&right).unwrap()[0].1;
-    assert!(table
-        .rows
-        .iter()
-        .flatten()
-        .any(|cell| cell == "=SUM(B3:D3) ⇒ 7"));
+    assert!(
+        table
+            .rows
+            .iter()
+            .flatten()
+            .any(|cell| cell == "=SUM(B3:D3) ⇒ 7")
+    );
 }
 
 #[test]
@@ -736,4 +738,48 @@ fn copy_cells_clears_a_cell_the_other_side_does_not_have() {
     let raw = zip_entry(&right, "xl/worksheets/sheet1.xml");
     assert!(!raw.contains(r#"r="B2""#), "{raw}");
     assert!(raw.contains(r#"<c r="A2"><v>1</v></c>"#), "{raw}");
+}
+
+/// 命令行的目录比较也走「智能」这一把尺子：同一个正文、包里多带一份不同的
+/// 元数据（相当于两次保存），`compare_dirs` 不该把它报成差异。
+#[test]
+fn smart_dir_compare_reads_docx_by_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("left");
+    let right = temp.path().join("right");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::create_dir_all(&right).unwrap();
+    let body = r#"<w:document><w:body><w:p><w:r><w:t>正文没动</w:t></w:r></w:p></w:body></w:document>"#;
+    for (side, author) in [(&left, "alice"), (&right, "bob")] {
+        let core = format!("<cp:coreProperties><dc:creator>{author}</dc:creator></cp:coreProperties>");
+        write_zip(
+            &side.join("memo.docx"),
+            &[
+                ("[Content_Types].xml", "<Types/>"),
+                ("word/document.xml", body),
+                ("docProps/core.xml", &core),
+            ],
+        );
+    }
+
+    let smart = fc_core::compare_dirs(&left, &right, &fc_core::DirOptions::smart()).unwrap();
+    assert!(
+        smart
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_dir)
+            .all(|entry| entry.status == fc_core::dirdiff::Status::Same),
+        "智能档应把这两份 docx 判成相同：{:?}",
+        smart.entries
+    );
+
+    let bytes = fc_core::compare_dirs(&left, &right, &fc_core::DirOptions::plain()).unwrap();
+    assert!(
+        bytes
+            .entries
+            .iter()
+            .filter(|entry| !entry.is_dir)
+            .any(|entry| entry.status == fc_core::dirdiff::Status::Different),
+        "逐字节档当然还是不同（这正是「疑似差异」）"
+    );
 }

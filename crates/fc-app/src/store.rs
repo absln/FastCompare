@@ -179,6 +179,11 @@ pub struct Saved {
     /// 目录比较规则：`smart` / `fast` / `crc` / `sha`。新开一对目录照上次这一档走。
     #[serde(default)]
     pub compare_rule: String,
+    /// 老版本的「快速」档只比大小 + 时间就下结论，跟现在「扫描只筛疑似、结论按内容规则定」
+    /// 不是一回事。这个标记保证只把存档里的 `fast` 迁到 `smart` 一次，之后用户自己再选
+    /// 回「快速」不会被反复改掉。
+    #[serde(default)]
+    pub rule_migrated: bool,
     /// 界面语言：`zh` / `en`。空 = 默认中文（旧文件没有这一项）。
     #[serde(default)]
     pub lang: String,

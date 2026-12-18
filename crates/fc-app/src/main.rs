@@ -462,7 +462,8 @@ fn default_key(id: &str) -> &'static str {
 /// 决定扫描时读不读内容、读到什么程度；选过的档位记住，下次开新目录照旧。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CompareRule {
-    /// 智能（默认）：逐对比内容（大小 + 时间只当元数据，不当结论）。
+    /// 智能（默认）：按格式比对内容 —— Word 比正文、Excel 比单元格、文本折掉
+    /// BOM 与 CRLF/LF，其余逐字节；大小 + 时间只当「疑似」的线索，不当结论。
     Smart,
     /// 快速：只比大小 + 时间，一个字节都不读。
     Fast,
@@ -501,7 +502,7 @@ impl CompareRule {
     /// 下拉里补一句人话，说清这一档会付出多少代价。
     fn hint(self) -> &'static str {
         match self {
-            CompareRule::Smart => trs("逐对比内容，大小与时间只当参考 · 推荐"),
+            CompareRule::Smart => trs("Word 比正文、Excel 比单元格、文本折换行符，其余逐字节 · 推荐"),
             CompareRule::Fast => trs("只比大小与时间，不读盘 · 最快，可能误判"),
             CompareRule::Checksum => trs("逐字节比并缓存 CRC32 · 重扫不再读盘"),
             CompareRule::Strong => trs("SHA-256 逐文件 · 最稳，最慢"),
@@ -511,7 +512,7 @@ impl CompareRule {
     /// 落到引擎的内容档位。
     fn content(self) -> ContentMode {
         match self {
-            CompareRule::Smart => ContentMode::Binary,
+            CompareRule::Smart => ContentMode::Smart,
             CompareRule::Fast => ContentMode::Quick,
             CompareRule::Checksum => ContentMode::Crc,
             CompareRule::Strong => ContentMode::Sha,
@@ -1814,7 +1815,7 @@ impl Fcmp {
             } else if std::env::var("FCMP_DIR_QUICK").is_ok() {
                 ContentMode::Quick
             } else {
-                ContentMode::Binary
+                ContentMode::Smart
             },
             crc: Arc::new(std::sync::Mutex::new(fc_core::CrcCache::load(
                 crc_cache_path(),
@@ -2000,6 +2001,16 @@ impl Fcmp {
         // 目录比较规则也跟着上次那一档；验收用的环境变量优先，不被存盘盖掉。
         if let Some(rule) = CompareRule::of(&app.saved.compare_rule) {
             app.rule = rule;
+        }
+        // 一次性迁移：老存档里的「快速」是「只比大小 + 时间就下结论」的那个旧口径，
+        // 现在改成「扫描只筛疑似、结论由内容规则定」，所以把它挪到「智能」。迁过一次
+        // 就打标记，之后用户自己再挑「快速」不会再被改。
+        if !app.saved.rule_migrated {
+            if app.rule == CompareRule::Fast {
+                app.rule = CompareRule::Smart;
+            }
+            app.saved.rule_migrated = true;
+            app.saved.compare_rule = app.rule.key().to_string();
         }
         if std::env::var("FCMP_DIR_SHA").is_err()
             && std::env::var("FCMP_DIR_CRC").is_err()
@@ -2751,6 +2762,8 @@ impl Fcmp {
             keys: self.keys.clone(),
             // 目录比较规则：下次开一对新目录照这一档走。
             compare_rule: self.rule.key().to_string(),
+            // 已经迁过「快速 → 智能」这一次了，别再动用户后来自己挑的档。
+            rule_migrated: true,
             // 界面语言也跟着存：重启后照旧。
             lang: i18n::lang().key().to_string(),
         });
@@ -4458,6 +4471,9 @@ impl Fcmp {
                                 ContentMode::Sha => {
                                     trf(format!("后台扫描 / SHA-256 校验：{n} 项…")).into()
                                 }
+                                ContentMode::Smart => {
+                                    trf(format!("后台扫描 / 按格式比对内容：{n} 项…")).into()
+                                }
                             };
                             cx.notify();
                         }
@@ -4572,6 +4588,10 @@ impl Fcmp {
                             ContentMode::Sha => trf(format!(" · SHA-256 校验 {} 个文件（缓存命中 {}）",
                                 session.content_read(),
                                 session.content_from_cache()
+                            )),
+                            ContentMode::Smart => trf(format!(
+                                " · 按格式比对 {} 个文件（Word 比正文、Excel 比单元格）",
+                                session.content_read()
                             )),
                         };
                         this.status = trf(format!(
@@ -21842,7 +21862,7 @@ mod tests {
             assert!(!rule.label().is_empty() && !rule.hint().is_empty());
         }
         assert_eq!(CompareRule::of("nope"), None);
-        assert_eq!(CompareRule::Smart.content(), ContentMode::Binary);
+        assert_eq!(CompareRule::Smart.content(), ContentMode::Smart);
         assert_eq!(CompareRule::Fast.content(), ContentMode::Quick);
         assert_eq!(CompareRule::Checksum.content(), ContentMode::Crc);
         assert_eq!(CompareRule::Strong.content(), ContentMode::Sha);
