@@ -685,8 +685,8 @@ pub fn build_edited_sides(
         // 有一侧不是文本：改动没法套，退回原样比较。
         return build_sides(left, right, align, opts, html_text);
     };
-    let left_lines = crate::edit::apply(left_lines, &overrides.left);
-    let right_lines = crate::edit::apply(right_lines, &overrides.right);
+    let left_lines = overrides.apply_to(crate::Side::Left, left_lines);
+    let right_lines = overrides.apply_to(crate::Side::Right, right_lines);
     let truncated = left_lines.len() > crate::model::ALIGN_LIMIT
         || right_lines.len() > crate::model::ALIGN_LIMIT;
     lines_view(

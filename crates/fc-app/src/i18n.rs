@@ -284,8 +284,8 @@ static EN: &[(&str, &str)] = &[
     ("校验和", "Checksum"),
     ("强校验", "Strong"),
     (
-        "先比大小与时间，对不上才读内容 · 推荐",
-        "Compare size & time first; read content only when they differ · recommended",
+        "逐对比内容，大小与时间只当参考 · 推荐",
+        "Compare content for every pair; size & time are hints · recommended",
     ),
     (
         "只比大小与时间，不读盘 · 最快，可能误判",
@@ -326,6 +326,10 @@ static EN: &[(&str, &str)] = &[
     ("保存", "Save"),
     ("另存为…", "Save as…"),
     ("撤销", "Undo"),
+    (
+        "已撤销：没有未保存的改动了",
+        "Undone: no unsaved changes left",
+    ),
     ("重做", "Redo"),
     ("查找", "Find"),
     ("替换", "Replace"),
@@ -849,8 +853,8 @@ static EN: &[(&str, &str)] = &[
         "Fill in both paths before editing the session",
     ),
     (
-        "先比大小与时间，对不上才读内容 · 推荐",
-        "Size and time first, content only when they differ · recommended",
+        "逐对比内容，大小与时间只当参考 · 推荐",
+        "Content for every pair; size and time are hints only · recommended",
     ),
     (
         "先对另一行选「选为左侧比较」",
@@ -1115,6 +1119,10 @@ static EN: &[(&str, &str)] = &[
         "Only text and table views can write a block back",
     ),
     ("只有文本视图可以编辑", "Only the text view can be edited"),
+    (
+        "只有文本视图能整段写回",
+        "Only the text view can write a block back",
+    ),
     (
         "只有文本视图能插行 / 删行",
         "Only the text view can insert or delete rows",
@@ -1739,6 +1747,34 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     (
         "已把 {} {}写成{}{}（Ctrl+Z 可整体撤销）",
         "Wrote {} {} into {}{} (Ctrl+Z undoes the whole thing)",
+    ),
+    (
+        "已把 {} {}改成{}{} · 未保存，Ctrl+S 才写盘（Ctrl+Z 可撤回）",
+        "Changed {} {} on the {} side{} · not saved yet, Ctrl+S writes it (Ctrl+Z takes it back)",
+    ),
+    (
+        "{}（{} 行）· 未保存，Ctrl+S 才写盘",
+        "{} ({} lines) · not saved yet, Ctrl+S writes it",
+    ),
+    (
+        "{}：这一侧这一段已经一样，没有改",
+        "{}: this side already matches here, nothing changed",
+    ),
+    (
+        "这一侧这些{}已经一样，没有要改的",
+        "These {} already match on this side, nothing to change",
+    ),
+    (
+        "再点一次确认：把{}改成与{}一致（{} 处差异 · 1 个文件 · 约 {}{}；只改内存，可 Ctrl+Z 撤离）",
+        "Click again to confirm: make {} match {} ({} differences · 1 file · about {}{}; memory only, Ctrl+Z takes it back)",
+    ),
+    (
+        "；另有 {} 处未保存的改动会一起叠进去",
+        "; {} unsaved changes will be stacked in as well",
+    ),
+    (
+        "已撤销一步，还剩 {} 处未保存的改动",
+        "Undid one step; {} unsaved changes left",
     ),
     (
         "已把 {} 放到{}：另一侧还没有路径，再拖一个过来",

@@ -8,11 +8,28 @@ use std::path::Path;
 
 use fc_core::TextFile;
 
-/// 两侧待保存的行；键是 1 起算的行号。
+/// 一整段的整段替换（同步差异、插行、删行）：把 `at..until` 换成 `lines`。
+///
+/// 行号是**当时的视图行号**（0 基、右开）。同一侧的若干次替换按记录顺序回放就能
+/// 复现当时看到的内容，所以「同步 → 再同步」可以一层层叠在内存里。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Splice {
+    pub at: usize,
+    pub until: usize,
+    pub lines: Vec<String>,
+}
+
+/// 两侧待保存的改动；键是 1 起算的行号。
+///
+/// 两种改法可以并存：先按行号换单行（`left` / `right`，行号对着磁盘原文件），
+/// 再按顺序回放整段替换（`*_splices`）。一旦某一侧有了整段替换，之后这一侧的
+/// 单行改动都记成一行的整段替换，行号才不会错位。
 #[derive(Debug, Default, Clone)]
 pub struct Overrides {
     pub left: BTreeMap<usize, String>,
     pub right: BTreeMap<usize, String>,
+    pub left_splices: Vec<Splice>,
+    pub right_splices: Vec<Splice>,
 }
 
 impl Overrides {
@@ -30,17 +47,57 @@ impl Overrides {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.left.is_empty() && self.right.is_empty()
+    pub fn splices(&self, side: crate::Side) -> &[Splice] {
+        match side {
+            crate::Side::Left => &self.left_splices,
+            crate::Side::Right => &self.right_splices,
+        }
     }
 
+    pub fn splices_mut(&mut self, side: crate::Side) -> &mut Vec<Splice> {
+        match side {
+            crate::Side::Left => &mut self.left_splices,
+            crate::Side::Right => &mut self.right_splices,
+        }
+    }
+
+    /// 这一侧有没有「整段替换」——有的话单行改动得记成替换，行号才对得上。
+    pub fn has_splices(&self, side: crate::Side) -> bool {
+        !self.splices(side).is_empty()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.left.is_empty()
+            && self.right.is_empty()
+            && self.left_splices.is_empty()
+            && self.right_splices.is_empty()
+    }
+
+    /// 待保存的「处」数：单行改动按行算，整段替换按段算。
     pub fn len(&self) -> usize {
-        self.left.len() + self.right.len()
+        self.left.len() + self.right.len() + self.left_splices.len() + self.right_splices.len()
     }
 
     pub fn clear(&mut self) {
         self.left.clear();
         self.right.clear();
+        self.left_splices.clear();
+        self.right_splices.clear();
+    }
+
+    /// 把这一侧的改动套到磁盘原行上：先按行号换单行，再按顺序回放整段替换。
+    pub fn apply_to(&self, side: crate::Side, mut lines: Vec<String>) -> Vec<String> {
+        for (no, text) in self.of(side) {
+            if let Some(slot) = no.checked_sub(1).and_then(|ix| lines.get_mut(ix)) {
+                *slot = text.clone();
+            }
+        }
+        for splice in self.splices(side) {
+            let at = splice.at.min(lines.len());
+            let until = splice.until.clamp(at, lines.len());
+            lines.splice(at..until, splice.lines.iter().cloned());
+        }
+        lines
     }
 }
 
@@ -86,6 +143,29 @@ pub fn patched_bytes(
         return Ok((bytes.to_vec(), 0));
     }
     Ok((join_bytes(bytes, &lines), replaced))
+}
+
+/// 内存版保存：把「单行改动 + 整段替换」一起套进原始字节，返回整份新字节和改了几处。
+pub fn patched_bytes_with(
+    bytes: &[u8],
+    changes: &BTreeMap<usize, String>,
+    splices: &[Splice],
+) -> Result<(Vec<u8>, usize), String> {
+    if changes.is_empty() && splices.is_empty() {
+        return Ok((bytes.to_vec(), 0));
+    }
+    let lines = lines_from_bytes(bytes, Path::new("member"))?;
+    let patched = {
+        let mut over = Overrides::default();
+        over.left = changes.clone();
+        over.left_splices = splices.to_vec();
+        over.apply_to(crate::Side::Left, lines.clone())
+    };
+    if patched == lines {
+        return Ok((bytes.to_vec(), 0));
+    }
+    let count = changes.len().max(splices.len()).max(1);
+    Ok((join_bytes(bytes, &patched), count))
 }
 
 /// 内存版差异段写回：把 `start..end` 换成 `new_lines`，返回整份新字节。
@@ -148,15 +228,20 @@ fn lines_from_bytes(bytes: &[u8], name: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// 行按原换行风格拼回字节；末尾原来有换行就保留。
+/// 行按原换行风格拼回字节；末尾原来有换行就保留，开头有 UTF-8 BOM 也保留。
 fn join_bytes(bytes: &[u8], lines: &[String]) -> Vec<u8> {
     let eol = eol_of(bytes);
     let trailing = bytes.last() == Some(&b'\n');
+    let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
     let mut out = lines.join(eol);
     if trailing && !lines.is_empty() {
         out.push_str(eol);
     }
-    out.into_bytes()
+    let mut out = out.into_bytes();
+    if bom {
+        out.splice(0..0, [0xEF, 0xBB, 0xBF]);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -245,5 +330,57 @@ mod tests {
             spliced_bytes(b"one\ntwo\nthree\n", 1, 2, &same).unwrap().1,
             0
         );
+    }
+
+    /// 整段替换按记录顺序回放：先记靠后的段、再记靠前的段，行号都不会错位；
+    /// 单行改动（对着磁盘行号）在替换之前先套上。
+    #[test]
+    fn splices_replay_in_recorded_order_after_line_changes() {
+        let mut over = Overrides::default();
+        over.left.insert(4, "FOUR".to_string());
+        // 视图 = one two three FOUR five；先把第 4 行整段删掉，再把第 1 行换掉。
+        over.left_splices.push(Splice {
+            at: 3,
+            until: 4,
+            lines: Vec::new(),
+        });
+        over.left_splices.push(Splice {
+            at: 0,
+            until: 1,
+            lines: vec!["ONE".to_string()],
+        });
+        let lines = vec!["one", "two", "three", "four", "five"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            over.apply_to(crate::Side::Left, lines),
+            vec!["ONE", "two", "three", "five"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn patched_bytes_with_applies_splices_and_keeps_bom_and_crlf() {
+        let bytes = b"\xEF\xBB\xBFa\r\nb\r\nc\r\n";
+        let splices = vec![Splice {
+            at: 0,
+            until: 2,
+            lines: vec!["A".to_string(), "B".to_string()],
+        }];
+        let (out, count) = patched_bytes_with(bytes, &BTreeMap::new(), &splices).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(out, b"\xEF\xBB\xBFA\r\nB\r\nc\r\n");
+        // 换回原样就报 0 处，字节不动。
+        let same = vec![Splice {
+            at: 0,
+            until: 2,
+            lines: vec!["a".to_string(), "b".to_string()],
+        }];
+        let (out, count) = patched_bytes_with(bytes, &BTreeMap::new(), &same).unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(out, bytes);
     }
 }

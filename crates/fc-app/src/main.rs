@@ -1479,8 +1479,11 @@ struct Fcmp {
     /// 因为「写回 / 同步 / 复制」触发了重新加载时，加载完成要顶回状态行的那句提示。
     /// 否则 `view.summary()` 会把「写好了，可 Ctrl+Z」当场盖掉（BUG-09 / BUG-11）。
     pending_note: Option<SharedString>,
-    /// 未保存的行改动（键是原始行号），和正在编辑的那一行。
+    /// 未保存的行改动（键是原始行号）与整段替换，和正在编辑的那一行。
     overrides: edit::Overrides,
+    /// 还没 Ctrl+S 的改动可以一步步撤回：每次动 `overrides` 前把旧状态压进来。
+    /// 落了盘就走 `ops` 的撤销栈，这里只兜「内存里的改动」。
+    undo_edits: Vec<edit::Overrides>,
     line_edit: Option<LineEdit>,
     /// 实时重比的防抖轮次：每敲一键 +1，只有最后那一次定时器到点才真重算（BUG-15）。
     live_epoch: usize,
@@ -1831,6 +1834,7 @@ impl Fcmp {
             jump_after_load_line: None,
             pending_note: None,
             overrides: edit::Overrides::default(),
+            undo_edits: Vec::new(),
             line_edit: None,
             live_epoch: 0,
             last_file_click: None,
@@ -5860,9 +5864,8 @@ impl Fcmp {
         let Some(no) = no else {
             return;
         };
-        self.overrides
-            .of_mut(edit.side)
-            .insert(no, edit.text.clone());
+        self.note_edit_undo();
+        self.set_line_text(edit.side, no, edit.text.clone());
         self.refresh_edited(cx);
         self.status = trf(format!(
             "第 {no} 行已改（未保存 {} 行）· Ctrl+S 写回",
@@ -5870,6 +5873,39 @@ impl Fcmp {
         ))
         .into();
         cx.notify();
+    }
+
+    /// 动内存里的改动之前先把旧状态压进撤销栈：Ctrl+Z 能一步步退回（最多 200 步）。
+    fn note_edit_undo(&mut self) {
+        if self.undo_edits.len() >= 200 {
+            self.undo_edits.remove(0);
+        }
+        self.undo_edits.push(self.overrides.clone());
+    }
+
+    /// 记「这一行现在是这个文本」。
+    ///
+    /// 这一侧还没有整段替换时记成单行改动（行号对着磁盘原文件）；已经有了就得记成
+    /// 一行的整段替换 —— 否则回放时行号会和替换后的视图错位。
+    fn set_line_text(&mut self, side: Side, no: usize, text: String) {
+        if self.overrides.has_splices(side) {
+            self.overrides.splices_mut(side).push(edit::Splice {
+                at: no.saturating_sub(1),
+                until: no,
+                lines: vec![text],
+            });
+        } else {
+            self.overrides.of_mut(side).insert(no, text);
+        }
+    }
+
+    /// 记一整段替换：`at..until` 换成 `lines`，只改内存，Ctrl+S 才写盘。
+    fn splice_edit(&mut self, side: Side, at: usize, until: usize, lines: Vec<String>) {
+        self.overrides.splices_mut(side).push(edit::Splice {
+            at,
+            until,
+            lines,
+        });
     }
 
     /// 当前比较规则：忽略空白 / 忽略大小写。界面把「只差空白或大小写」的行
@@ -8216,7 +8252,8 @@ impl Fcmp {
                 (Side::Right, PathBuf::from(self.right_path.trim())),
             ] {
                 let changes = self.overrides.of(side).clone();
-                if changes.is_empty() {
+                let splices = self.overrides.splices(side).to_vec();
+                if changes.is_empty() && splices.is_empty() {
                     continue;
                 }
                 let name = if side == Side::Left {
@@ -8226,7 +8263,7 @@ impl Fcmp {
                 };
                 let wrote = std::fs::read(&path)
                     .map_err(|err| trf(format!("读不了 {}：{err}", path.display())))
-                    .and_then(|bytes| edit::patched_bytes(&bytes, &changes))
+                    .and_then(|bytes| edit::patched_bytes_with(&bytes, &changes, &splices))
                     .and_then(|(bytes, count)| {
                         apply::commit(
                             &mut self.ops,
@@ -8243,6 +8280,7 @@ impl Fcmp {
                 }
             }
             self.overrides.clear();
+            self.undo_edits.clear();
             self.line_edit = None;
             if !failed.is_empty() {
                 self.status = trf(format!("保存失败：{}", failed.join("；"))).into();
@@ -8267,7 +8305,8 @@ impl Fcmp {
         let mut jobs = Vec::new();
         for (side, base) in [(Side::Left, &left), (Side::Right, &right)] {
             let changes = self.overrides.of(side).clone();
-            if changes.is_empty() {
+            let splices = self.overrides.splices(side).to_vec();
+            if changes.is_empty() && splices.is_empty() {
                 continue;
             }
             let name = if side == Side::Left {
@@ -8278,7 +8317,7 @@ impl Fcmp {
             if archive_ops::is_archive(base) {
                 // 归档成员：读出原字节 → 套改动 → 整份写回成员。
                 match archive_ops::read_any_entry(base, &rel)
-                    .and_then(|bytes| edit::patched_bytes(&bytes, &changes))
+                    .and_then(|bytes| edit::patched_bytes_with(&bytes, &changes, &splices))
                 {
                     Ok((_, 0)) => {}
                     Ok((bytes, count)) => {
@@ -8295,7 +8334,7 @@ impl Fcmp {
                 let path = base.join(&rel);
                 let wrote = std::fs::read(&path)
                     .map_err(|err| trf(format!("读不了 {}：{err}", path.display())))
-                    .and_then(|bytes| edit::patched_bytes(&bytes, &changes))
+                    .and_then(|bytes| edit::patched_bytes_with(&bytes, &changes, &splices))
                     .and_then(|(bytes, count)| {
                         apply::commit(
                             &mut self.ops,
@@ -10078,8 +10117,9 @@ impl Fcmp {
             return;
         }
         let count = edits.len();
+        self.note_edit_undo();
         for (no, text) in edits {
-            self.overrides.of_mut(side).insert(no, text);
+            self.set_line_text(side, no, text);
         }
         // 重算之后旧的下标全作废：重算命中表，再跳到「上一次那一行之后」的下一处。
         let anchor = targets.first().copied();
@@ -11900,6 +11940,20 @@ impl Fcmp {
     }
 
     fn undo(&mut self, cx: &mut Context<Self>) {
+        // 内存里的改动优先：同步 / 行内编辑还没 Ctrl+S，撤回的一律是这些。
+        if let Some(prev) = self.undo_edits.pop() {
+            self.overrides = prev;
+            let left = self.overrides.len();
+            self.line_edit = None;
+            self.sync_pending = None;
+            if left == 0 {
+                self.status = tr("已撤销：没有未保存的改动了").into();
+            } else {
+                self.status = trf(format!("已撤销一步，还剩 {left} 处未保存的改动")).into();
+            }
+            self.refresh_edited(cx);
+            return;
+        }
         let keep = self.selected.clone();
         match self.ops.undo() {
             Ok(message) => {
@@ -12827,7 +12881,7 @@ impl Fcmp {
                 let mut heads_up = String::new();
                 if unsaved > 0 {
                     heads_up = trf(format!(
-                        "；未保存的 {unsaved} 处行内改动会先丢掉（同步以磁盘内容为准）"
+                        "；另有 {unsaved} 处未保存的改动会一起叠进去"
                     ));
                 }
                 self.sync_pending = Some(SyncPending {
@@ -12837,7 +12891,7 @@ impl Fcmp {
                     bytes,
                 });
                 self.status = trf(format!(
-                    "再点一次确认：把{target_label}改成与{source_label}一致（{} 处差异 · 1 个文件 · 约 {}{heads_up}；可用 Ctrl+Z 整体撤销）",
+                    "再点一次确认：把{target_label}改成与{source_label}一致（{} 处差异 · 1 个文件 · 约 {}{heads_up}；只改内存，可 Ctrl+Z 撤离）",
                     hunks.len(),
                     apply::human_bytes(bytes)
                 ))
@@ -12961,50 +13015,62 @@ impl Fcmp {
         }
     }
 
-    /// 把算好的一组「(起点, 终点, 新行)」从后往前套进 `path`：只读一次、只落一次盘、
-    /// 只记一步撤销。`unit` 是文案里的「处差异 / 段」，`label` 是撤销栈里的那一步。
+    /// 把算好的一组「(起点, 终点, 新行)」从后往前记进内存里的待保存改动：
+    /// 不碰磁盘，Ctrl+S 才写回，写回之前 Ctrl+Z 能整步撤回。
+    /// `unit` 是文案里的「处差异 / 段」，`label` 只拿来拼提示。
     ///
-    /// 逐段从后往前套进内存里的字节：后面的段先改，前面段的行号就不会被打乱。
-    /// 返回是否真的写了盘。
+    /// 逐段从后往前记：记的顺序就是回放的顺序，后面的段先改，前面段的行号就不会被打乱。
+    /// 返回是否真的记下了改动。
     fn splice_into(
         &mut self,
         target: Side,
-        path: &std::path::Path,
+        _path: &std::path::Path,
         spans: &[(usize, usize, Vec<String>)],
         unit: &str,
         label: String,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mut bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.status = trf(format!("读不了 {}：{err}", path.display())).into();
+        // 目标侧现在长什么样（按行号取，视图里的行就是内存里的行）。
+        let now: Vec<String> = {
+            let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+                self.status = tr("只有文本视图能整段写回").into();
                 cx.notify();
                 return false;
-            }
+            };
+            let mut pairs: Vec<(usize, String)> = diff
+                .lines
+                .iter()
+                .filter_map(|line| {
+                    let no = match target {
+                        Side::Left => line.left_no,
+                        Side::Right => line.right_no,
+                    }?;
+                    Some((no, line.text.clone()))
+                })
+                .collect();
+            pairs.sort_by_key(|(no, _)| *no);
+            pairs.into_iter().map(|(_, text)| text).collect()
         };
         let mut changed = 0usize;
-        for (at, until, new_lines) in spans.iter().rev() {
-            match edit::spliced_bytes(&bytes, *at, *until, new_lines) {
-                Ok((next, moved)) => {
-                    if moved > 0 {
-                        changed += 1;
-                        bytes = next;
-                    }
-                }
-                Err(err) => {
-                    self.status =
-                        trf(format!("同步失败（第 {} {unit}）：{err}", changed + 1)).into();
-                    cx.notify();
-                    return false;
-                }
+        for (at, until, new_lines) in spans {
+            let slice = now
+                .get(*at..(*until).min(now.len()))
+                .map(<[String]>::to_vec)
+                .unwrap_or_default();
+            if &slice != new_lines {
+                changed += 1;
             }
         }
         if changed == 0 {
-            self.status = trf(format!("这一侧这些{unit}已经一样，没有要写的")).into();
+            self.status = trf(format!("这一侧这些{unit}已经一样，没有要改的")).into();
             cx.notify();
             return false;
         }
+        self.note_edit_undo();
+        for (at, until, new_lines) in spans.iter().rev() {
+            self.splice_edit(target, *at, *until, new_lines.clone());
+        }
+        self.line_edit = None;
         let skipped = if changed < spans.len() {
             trf(format!(
                 "（另有 {} {unit}已经一样，跳过）",
@@ -13013,42 +13079,28 @@ impl Fcmp {
         } else {
             String::new()
         };
-        match apply::commit(&mut self.ops, path, bytes, label) {
-            Ok(true) => {
-                self.overrides.clear();
-                self.line_edit = None;
-                let done = trf(format!(
-                    "已把 {changed} {unit}写成{}{skipped}（Ctrl+Z 可整体撤销）",
-                    side_label(target)
-                ));
-                self.status = done.clone().into();
-                // 同步触发的重读同样要留住完成提示（BUG-11）。
-                self.pending_note = Some(done.into());
-                if self.pair {
-                    self.open_files(
-                        PathBuf::from(self.left_path.trim()),
-                        PathBuf::from(self.right_path.trim()),
-                        cx,
-                    );
-                } else if let Some(ix) = self.cursor_index() {
-                    self.open_diff(ix, cx);
-                } else {
-                    self.pending_note = None;
-                    cx.notify();
-                }
-                true
-            }
-            Ok(false) => {
-                self.status = trf(format!("这一侧这些{unit}已经一样，没有要写的")).into();
-                cx.notify();
-                false
-            }
-            Err(err) => {
-                self.status = trf(format!("同步失败：{err}")).into();
-                cx.notify();
-                false
-            }
+        let done = trf(format!(
+            "已把 {changed} {unit}改成{}{skipped} · 未保存，Ctrl+S 才写盘（Ctrl+Z 可撤回）",
+            side_label(target)
+        ));
+        self.status = done.clone().into();
+        // 同步触发的重读同样要留住完成提示（BUG-11）。
+        let _ = label;
+        if self.pair {
+            // 两个文件直接比：改动只在内存里，按内存内容重算这一对。
+            // 绝不能走 open_files——那会清空 overrides 再按磁盘重读，刚同步的内容当场丢。
+            self.pending_note = None;
+            self.refresh_edited(cx);
+            self.status = done.into();
+            cx.notify();
+        } else if let Some(ix) = self.cursor_index() {
+            self.pending_note = Some(done.into());
+            self.open_diff(ix, cx);
+        } else {
+            self.pending_note = None;
+            cx.notify();
         }
+        true
     }
 
     /// 文件视图右键：记下位置与那一行。
@@ -13166,11 +13218,7 @@ impl Fcmp {
             cx.notify();
             return false;
         };
-        let path = if self.pair {
-            base.clone()
-        } else {
-            base.join(&rel)
-        };
+        // 归档成员还是当场写回（成员没有「内存版文件」这一层）；磁盘上的文件只改内存。
         if !self.pair && archive_ops::is_archive(&base) {
             // 归档成员：读出整份 → 换掉这一段 → 整份写回成员。
             let spliced = archive_ops::read_any_entry(&base, &rel)
@@ -13207,67 +13255,55 @@ impl Fcmp {
                 }
             }
         }
-        // 磁盘上的文件：读出整份 → 换掉这一段 → 走统一写回事务（备份 + 撤销一步到位）。
-        let spliced = std::fs::read(&path)
-            .map_err(|err| trf(format!("读不了 {}：{err}", path.display())))
-            .and_then(|bytes| edit::spliced_bytes(&bytes, at, until, &new_lines));
-        match spliced {
-            Ok((_, 0)) => {
-                self.status = trf(format!("{note}：这一侧这一段已经一样，没有写")).into();
-                cx.notify();
-                false
-            }
-            Ok((bytes, changed)) => {
-                match apply::commit(&mut self.ops, &path, bytes, note.clone()) {
-                    Ok(true) => {
-                        let note_line = trf(format!(
-                            "{note}（{changed} 行）· {}（Ctrl+Z 可撤销）",
-                            path.display()
-                        ));
-                        self.status = note_line.clone().into();
-                        if clear {
-                            self.overrides.clear();
-                            self.line_edit = None;
-                        }
-                        // 写回触发的重读：完成提示挂在 `pending_note` 上，等加载完再顶回
-                        // 状态行；目录比较时读完后从刚写过的行继续找下一处差异（UX-01）。
-                        self.sync_pending = None;
-                        self.pending_note = Some(note_line.into());
-                        self.jump_after_load = Some(true);
-                        self.jump_after_load_line = Some(at + 1);
-                        if self.pair {
-                            // 两个文件直接比：重新读这一对，差异当场消失。
-                            let left = PathBuf::from(self.left_path.trim());
-                            let right = PathBuf::from(self.right_path.trim());
-                            self.open_files(left, right, cx);
-                        } else if let Some(ix) = self.cursor_index() {
-                            self.open_diff(ix, cx);
-                        } else {
-                            self.jump_after_load = None;
-                            self.jump_after_load_line = None;
-                            self.pending_note = None;
-                            cx.notify();
-                        }
-                        true
-                    }
-                    Ok(false) => {
-                        self.status = trf(format!("{note}：这一侧这一段已经一样，没有写")).into();
-                        cx.notify();
-                        false
-                    }
-                    Err(err) => {
-                        self.status = trf(format!("{note}失败：{err}")).into();
-                        cx.notify();
-                        false
-                    }
-                }
-            }
-            Err(err) => {
-                self.status = trf(format!("{note}失败：{err}")).into();
-                cx.notify();
-                false
-            }
+        // 磁盘上的文件：只改内存里的这一份（跟行内编辑一套规矩）——不碰盘，
+        // 所以没 Ctrl+S 之前随时可以 Ctrl+Z 撤回。
+        let already = {
+            let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+                return false;
+            };
+            // `at..until` 是目标侧的**行号**（0 基），不是对齐后的行下标。
+            let target_lines: Vec<String> = diff
+                .lines
+                .iter()
+                .filter_map(|line| {
+                    let no = match target {
+                        Side::Left => line.left_no,
+                        Side::Right => line.right_no,
+                    }?;
+                    (no > at && no <= until).then(|| line.text.clone())
+                })
+                .collect();
+            target_lines == new_lines
+        };
+        if already {
+            self.status = trf(format!("{note}：这一侧这一段已经一样，没有改")).into();
+            cx.notify();
+            return false;
         }
+        let changed = new_lines.len().max(until.saturating_sub(at)).max(1);
+        self.note_edit_undo();
+        self.splice_edit(target, at, until, new_lines);
+        if clear {
+            self.line_edit = None;
+        }
+        let note_line = trf(format!("{note}（{changed} 行）· 未保存，Ctrl+S 才写盘"));
+        self.status = note_line.clone().into();
+        self.sync_pending = None;
+        if self.pair {
+            // 两个文件直接比：按内存内容重算这一对，差异当场消失。
+            // 不能走 open_files——它会清掉 overrides 从磁盘重读，改动和撤销栈里的东西一起没了。
+            self.pending_note = None;
+            self.refresh_edited(cx);
+            self.status = note_line.into();
+            cx.notify();
+        } else if let Some(ix) = self.cursor_index() {
+            self.pending_note = Some(note_line.into());
+            self.open_diff(ix, cx);
+        } else {
+            self.pending_note = None;
+            cx.notify();
+        }
+        true
     }
 
     /// 把「只有一侧有内容」的连续差异段从那一侧整段删掉：段首那枚箭头干的就是这件事，
@@ -13373,20 +13409,23 @@ impl Fcmp {
             )
         };
         // 未保存的其它改动跟着挪位，免得写到错行上。
-        let moved: Vec<(usize, String)> = self
-            .overrides
-            .of(side)
-            .range(no + 1..)
-            .map(|(key, value)| (*key, value.clone()))
-            .collect();
-        let map = self.overrides.of_mut(side);
-        for (key, _) in &moved {
-            map.remove(key);
-        }
-        map.remove(&no);
-        for (key, value) in moved {
-            let key = if insert { key + 1 } else { key - 1 };
-            map.insert(key, value);
+        // （这一侧已经有整段替换时不挪：那些单行改动记的是磁盘原行号，本来就不该动。）
+        if !self.overrides.has_splices(side) {
+            let moved: Vec<(usize, String)> = self
+                .overrides
+                .of(side)
+                .range(no + 1..)
+                .map(|(key, value)| (*key, value.clone()))
+                .collect();
+            let map = self.overrides.of_mut(side);
+            for (key, _) in &moved {
+                map.remove(key);
+            }
+            map.remove(&no);
+            for (key, value) in moved {
+                let key = if insert { key + 1 } else { key - 1 };
+                map.insert(key, value);
+            }
         }
 
         let wrote = self.write_span(side, at, until, lines, note, false, cx);
