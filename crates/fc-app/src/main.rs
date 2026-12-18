@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Application, Bounds, ClipboardItem, Context, FocusHandle, Focusable,
+    AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Focusable,
     FontWeight as Weight, KeyDownEvent, Keystroke, MouseButton, Pixels, ScrollStrategy,
     SharedString, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
     WindowControlArea, WindowOptions, div, img, px, size, uniform_list,
@@ -2888,7 +2888,7 @@ impl Fcmp {
             .gap_1()
             .w(px(190.0))
             .min_w(px(90.0))
-            .flex_shrink()
+            .flex_shrink(1.0)
             .px_2()
             .py_0p5()
             .rounded_md()
@@ -2934,7 +2934,7 @@ impl Fcmp {
                                 this.filtering = true;
                                 this.rebuild_rows();
                                 this.persist();
-                                window.focus(&this.focus);
+                                window.focus(&this.focus, cx);
                                 cx.notify();
                             }),
                         ),
@@ -2950,7 +2950,7 @@ impl Fcmp {
                     let end = rule_line_span(&this.filter_text, line).1;
                     this.filter_cursor = rule_line_col(&this.filter_text, end);
                     this.filter_anchor = None;
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     cx.notify();
                 }),
             )
@@ -3142,7 +3142,7 @@ impl Fcmp {
                                 this.filter_cursor = (ix, col);
                                 this.filter_drag = true;
                             }
-                            window.focus(&this.focus);
+                            window.focus(&this.focus, cx);
                             cx.notify();
                         }),
                     )
@@ -3233,7 +3233,7 @@ impl Fcmp {
                                     this.filtering = true;
                                     this.rebuild_rows();
                                     this.persist();
-                                    window.focus(&this.focus);
+                                    window.focus(&this.focus, cx);
                                     cx.notify();
                                 }),
                             ),
@@ -3379,7 +3379,7 @@ impl Fcmp {
                                             this.filter_anchor = None;
                                             this.filtering = true;
                                             this.rebuild_rows();
-                                            window.focus(&this.focus);
+                                            window.focus(&this.focus, cx);
                                             cx.notify();
                                         }),
                                     ),
@@ -3647,7 +3647,7 @@ impl Fcmp {
                         };
                         form.cursors[field.min(3)] = rule_line_col(&text, text.len());
                     }
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     cx.notify();
                 }),
             )
@@ -3730,7 +3730,7 @@ impl Fcmp {
                                     form.field = 3;
                                     form.cursors[3] = (ix, at);
                                 }
-                                window.focus(&this.focus);
+                                window.focus(&this.focus, cx);
                                 cx.notify();
                             }
                         }),
@@ -3772,7 +3772,7 @@ impl Fcmp {
                                         form.field = 3;
                                         form.cursors[3] = (ix.min(kept.len() - 1), 0);
                                     }
-                                    window.focus(&this.focus);
+                                    window.focus(&this.focus, cx);
                                     cx.notify();
                                 }),
                             ),
@@ -3827,7 +3827,7 @@ impl Fcmp {
                                         form.field = 3;
                                         form.cursors[3] = (line, 0);
                                     }
-                                    window.focus(&this.focus);
+                                    window.focus(&this.focus, cx);
                                     cx.notify();
                                 }),
                             ),
@@ -3889,7 +3889,7 @@ impl Fcmp {
                 cx.listener(move |this, _event, window, cx| {
                     this.table_field = ix;
                     this.table_open = true;
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     cx.notify();
                 }),
             );
@@ -3909,7 +3909,7 @@ impl Fcmp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, window, cx| {
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     cx.notify();
                 }),
             )
@@ -14390,7 +14390,7 @@ impl Fcmp {
                         Side::Right => Side::Left,
                     });
                     self.path_all = true;
-                    window.focus(&self.focus);
+                    window.focus(&self.focus, cx);
                     cx.notify();
                 }
             }
@@ -14939,7 +14939,7 @@ impl Fcmp {
                                     this.editing = Some(side);
                                     this.path_all = true;
                                     this.filtering = false;
-                                    window.focus(&this.focus);
+                                    window.focus(&this.focus, cx);
                                     cx.notify();
                                 }),
                             ),
@@ -15771,7 +15771,7 @@ impl Fcmp {
                             MouseButton::Left,
                             cx.listener(|this, _event, window, cx| {
                                 this.open_table_settings(cx);
-                                window.focus(&this.focus);
+                                window.focus(&this.focus, cx);
                                 cx.notify();
                             }),
                         ),
@@ -17819,7 +17819,7 @@ impl Fcmp {
                     items
                 }),
             )
-            .track_scroll(self.tree_scroll.clone())
+            .track_scroll(&self.tree_scroll)
             .w_full()
             .h_full()
             .into_any_element()
@@ -18031,7 +18031,7 @@ impl Fcmp {
                                             items
                                         }),
                                     )
-                                    .track_scroll(self.line_scroll.clone())
+                                    .track_scroll(&self.line_scroll)
                                     .flex_1()
                                     .min_h_0()
                                     .min_w_0()
@@ -20271,7 +20271,7 @@ impl Fcmp {
                 items
             }),
         )
-        .track_scroll(self.grid_scroll.clone())
+        .track_scroll(&self.grid_scroll)
         .flex_1()
         .min_h_0();
         // 横向滚动条：列总宽超出半栏才有。点一下按位置跳，Shift+滚轮也能滚。
@@ -20992,11 +20992,12 @@ fn main() {
         return;
     }
 
-    Application::new()
+    // 与 MarkDocs / DbGlass 统一到 gpui 0.3.0：应用入口由平台 crate 提供。
+    gpui_platform::application()
         .with_assets(icons::Icons)
         .run(|cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
-            cx.on_window_closed(|cx| {
+            cx.on_window_closed(|cx, _window_id| {
                 if cx.windows().is_empty() {
                     cx.quit();
                 }
@@ -21017,11 +21018,12 @@ fn main() {
                 },
                 |window, cx| {
                     let app = cx.new(Fcmp::new);
-                    window.focus(&app.read(cx).focus);
+                    let focus = app.read(cx).focus.clone();
+                    window.focus(&focus, cx);
                     app
                 },
             )
-            .expect("open the fcmp window");
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
 }

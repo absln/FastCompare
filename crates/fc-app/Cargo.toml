@@ -10,7 +10,9 @@ path = "src/main.rs"
 
 [dependencies]
 fc-core = { path = "../fc-core" }
-gpui = "0.2.2"
+# 与 MarkDocs、DbGlass 统一：crates.io 官方 gpui 0.3.0 + Rust 1.100.1
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
 rfd = { version = "0.18", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
