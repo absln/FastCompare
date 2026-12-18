@@ -40,10 +40,10 @@ use std::sync::{Arc, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Focusable,
-    FontWeight as Weight, KeyDownEvent, Keystroke, MouseButton, Pixels, ScrollStrategy,
-    SharedString, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
-    WindowControlArea, WindowOptions, div, img, px, size, uniform_list,
+    AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, FontWeight as Weight,
+    KeyDownEvent, Keystroke, MouseButton, Pixels, ScrollStrategy, SharedString, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, div, img, px,
+    size, uniform_list,
 };
 use highlight::{Lang, changed_mask, pieces};
 use i18n::{tr, trf, trs};
