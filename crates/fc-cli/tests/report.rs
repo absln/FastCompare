@@ -181,9 +181,10 @@ fn table_json_report_keeps_keys_and_tolerance() {
     assert_eq!(sheet["within_tolerance"], 2);
     let rows = sheet["rows"].as_array().unwrap();
     assert!(rows.iter().any(|row| row["key"] == "2"), "{text}");
-    assert!(rows
-        .iter()
-        .any(|row| row["cells"][0]["column"] == "name" && row["cells"][0]["right"] == "BB"));
+    assert!(
+        rows.iter()
+            .any(|row| row["cells"][0]["column"] == "name" && row["cells"][0]["right"] == "BB")
+    );
 }
 
 #[test]
@@ -415,4 +416,26 @@ fn struct_html_ignores_class_order_and_style_spacing() {
         "class 顺序与样式空格不该算差异：{}",
         String::from_utf8_lossy(&out.stdout)
     );
+}
+
+#[test]
+fn dir_report_treats_bom_and_crlf_pairs_as_the_same_content() {
+    let dir = tmpdir("dir-text-equiv");
+    let left = dir.join("L");
+    let right = dir.join("R");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    fs::write(left.join("crlf.txt"), "a\r\nb\r\n").unwrap();
+    fs::write(right.join("crlf.txt"), "a\nb\n").unwrap();
+    fs::write(left.join("bom.txt"), "hello\n").unwrap();
+    fs::write(right.join("bom.txt"), "\u{feff}hello\n").unwrap();
+    // 只差末尾换行：文本视图也不认作相同，这里仍然算差异。
+    fs::write(left.join("eof.txt"), "hello").unwrap();
+    fs::write(right.join("eof.txt"), "hello\n").unwrap();
+
+    let text = run(&["--dir", left.to_str().unwrap(), right.to_str().unwrap()]);
+    assert!(text.contains("= crlf.txt"), "{text}");
+    assert!(text.contains("= bom.txt"), "{text}");
+    assert!(text.contains("~ eof.txt"), "{text}");
+    assert!(text.contains("2 same, 1 different"), "{text}");
 }

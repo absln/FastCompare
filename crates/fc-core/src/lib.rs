@@ -38,22 +38,24 @@ use std::path::Path;
 
 use serde::Serialize;
 
-pub use align::{align_lines, Align, LineTag as AlignTag};
+pub use align::{Align, LineTag as AlignTag, align_lines};
 pub use binary::BinarySummary;
-pub use crcache::{file_sha256, CrcCache};
+pub use crcache::{CrcCache, file_sha256};
 pub use diff::{DiffOptions, Hunk, Stats, Tag, WsPolicy};
-pub use dircmp::{DirNode, DirPage, DirProgress, DirSession, ScanSnapshot, ScanStore};
+pub use dircmp::{
+    DirNode, DirPage, DirProgress, DirSession, ScanSnapshot, ScanStore, text_equivalent,
+};
 pub use dirdiff::{
-    compare_dirs, ContentMode, DirEntry, DirOptions, DirReport, DirStats, Status as DirStatus,
+    ContentMode, DirEntry, DirOptions, DirReport, DirStats, Status as DirStatus, compare_dirs,
 };
 pub use error::{Error, Result};
 pub use hexdiff::{DiffRuns, HexCell, HexRow, HexSummary};
-pub use image_info::{is_image, ImageInfo};
-pub use inline::{inline_segments, Segment};
-pub use office::{docx_lines, docx_text, xlsx_diff, CellDelta, CellKind, MergeDelta, SheetDiff};
-pub use ops::{copy as copy_entry, delete as delete_entry, move_entry, OpResult};
-pub use preview::{preview, Preview};
-pub use streamdiff::{diff_scans, LineReader, Pair, Scan};
+pub use image_info::{ImageInfo, is_image};
+pub use inline::{Segment, inline_segments};
+pub use office::{CellDelta, CellKind, MergeDelta, SheetDiff, docx_lines, docx_text, xlsx_diff};
+pub use ops::{OpResult, copy as copy_entry, delete as delete_entry, move_entry};
+pub use preview::{Preview, preview};
+pub use streamdiff::{LineReader, Pair, Scan, diff_scans};
 pub use textfile::{Eol, TextFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

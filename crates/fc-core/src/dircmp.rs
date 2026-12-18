@@ -1586,6 +1586,15 @@ impl TextProbe {
     }
 }
 
+/// 给不走 `DirSession` 的入口（命令行 `--dir`、外部脚本）用的一对文件判等：
+/// 按文本口径算（跳 UTF-8 BOM、CRLF 折成 LF、孤立 CR 也算换行），二进制 / 超大文件
+/// 一律判不同。跟界面里「智能 / 二进制」档的结论保持一致，避免同一对文件
+/// 界面上算相同、命令行却报 `~`。
+pub fn text_equivalent(left: &Path, right: &Path) -> bool {
+    let cancel = AtomicBool::new(false);
+    text_same(left, right, &cancel).unwrap_or(false)
+}
+
 fn read_chunk(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {

@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
-use fc_core::diff::{diff_files, DiffOptions, DiffResult, Tag, WsPolicy};
+use fc_core::diff::{DiffOptions, DiffResult, Tag, WsPolicy, diff_files};
 use fc_core::hexdiff::{self, HexCell};
 use fc_core::streamdiff::{self, LineReader, Pair, Scan};
-use fc_core::{binary, DirStatus, Error, FileInfo, FinalNewline, Mode, TextFile, TextReport};
+use fc_core::{DirStatus, Error, FileInfo, FinalNewline, Mode, TextFile, TextReport, binary};
 #[derive(Parser, Debug)]
 #[command(
     name = "fcmp",
@@ -707,11 +707,7 @@ fn print_summary(diff: &DiffResult, ending: FinalNewline) {
 }
 
 fn yes_no(has: bool) -> &'static str {
-    if has {
-        "有"
-    } else {
-        "无"
-    }
+    if has { "有" } else { "无" }
 }
 
 // ---- HTML / CSV 输出 -------------------------------------------------------
@@ -1618,7 +1614,28 @@ fn load_tables(
 }
 
 fn dir_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let report = fc_core::compare_dirs(&cli.left, &cli.right, &fc_core::DirOptions::plain())?;
+    let mut report = fc_core::compare_dirs(&cli.left, &cli.right, &fc_core::DirOptions::plain())?;
+    // 大小不同 ≠ 内容不同：同一份文本一侧带 UTF-8 BOM、或 CRLF 与 LF 混用，字节数会差几个。
+    // 这里对「大小不等」的差异对按文本口径再复核一遍（跟界面二进制 / 智能档同一把尺子），
+    // 相同就归到 Same，免得命令行报 `~` 而界面里这行根本不进「仅差异」。
+    for entry in &mut report.entries {
+        if entry.is_dir || entry.status != DirStatus::Different {
+            continue;
+        }
+        let (Some(left_size), Some(right_size)) = (entry.left_size, entry.right_size) else {
+            continue;
+        };
+        if left_size == right_size {
+            continue;
+        }
+        let left = cli.left.join(&entry.rel);
+        let right = cli.right.join(&entry.rel);
+        if fc_core::text_equivalent(&left, &right) {
+            entry.status = DirStatus::Same;
+            report.stats.different = report.stats.different.saturating_sub(1);
+            report.stats.same += 1;
+        }
+    }
 
     match cli.format() {
         ReportArg::Json => println!("{}", serde_json::to_string_pretty(&report)?),
