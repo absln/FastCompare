@@ -1,0 +1,10 @@
+name: probe
+
+# 临时探针：只用来确认「新增的工作流能不能在这个仓库里注册」，验完即删。
+on: workflow_dispatch
+
+jobs:
+  hello:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hello
