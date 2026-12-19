@@ -37,9 +37,28 @@ __pycache__/
 
 /// 历史默认清单里出现过的名字：用来判断盘上那套「是不是工具自己发的」。
 const PRESET_NAMES: [&str; 22] = [
-    ".git", ".vs", ".idea", "wwwroot", "bin", "obj", "target", "node_modules", "dist", "build",
-    "out", "output", "logs", "artifacts", "tests", ".workbuddy", ".ruff_cache", "__pycache__",
-    ".pytest_cache", ".mypy_cache", "coverage", ".next",
+    ".git",
+    ".vs",
+    ".idea",
+    "wwwroot",
+    "bin",
+    "obj",
+    "target",
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    "output",
+    "logs",
+    "artifacts",
+    "tests",
+    ".workbuddy",
+    ".ruff_cache",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    "coverage",
+    ".next",
 ];
 
 /// 把老写法 `!bin` 迁成 `bin`：逐行去掉行首的一个 `!`（后面还有内容才动）。

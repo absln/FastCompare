@@ -1156,8 +1156,8 @@ impl DirSession {
                 let r = self.right.get(&rel);
                 for (name, a, b) in union(&l, &r).into_iter() {
                     let child_rel = join_rel(&rel, name);
-                    let is_dir =
-                        a.map(|v| v.is_dir).unwrap_or(false) || b.map(|v| v.is_dir).unwrap_or(false);
+                    let is_dir = a.map(|v| v.is_dir).unwrap_or(false)
+                        || b.map(|v| v.is_dir).unwrap_or(false);
                     if !self.skip.keeps(&child_rel, is_dir) || hidden.contains(&child_rel) {
                         continue;
                     }
@@ -1626,7 +1626,10 @@ pub(crate) fn smart_same(left: &Path, right: &Path, cancel: &AtomicBool) -> Opti
     }
 
     if office::is_docx(left) && office::is_docx(right) {
-        let (a, b) = (office::docx_text(left).ok()?, office::docx_text(right).ok()?);
+        let (a, b) = (
+            office::docx_text(left).ok()?,
+            office::docx_text(right).ok()?,
+        );
         return Some(a == b);
     }
     if office::is_xlsx(left) && office::is_xlsx(right) {

@@ -257,7 +257,10 @@ static EN: &[(&str, &str)] = &[
     ("删除左侧这份（可撤销）", "Delete left copy (undoable)"),
     ("回收站", "Recycle Bin"),
     ("按内容复核这一对", "Verify this pair by content"),
-    ("比较内容（这一对，逐字节）", "Compare contents (this pair, byte by byte)"),
+    (
+        "比较内容（这一对，逐字节）",
+        "Compare contents (this pair, byte by byte)",
+    ),
     (
         "比较内容（这个文件夹，逐字节）",
         "Compare contents (this folder, byte by byte)",
@@ -1315,10 +1318,7 @@ static EN: &[(&str, &str)] = &[
         "正在下载并校验新版本",
         "Downloading and verifying the new build",
     ),
-    (
-        "已装好，正在重启…",
-        "Installed, restarting…",
-    ),
+    ("已装好，正在重启…", "Installed, restarting…"),
 ];
 
 /// 带变量的中文句子 → 英文句子骨架（整句里 `{}` 是变量位，英文里用 `{0}`、`{1}`…）。
@@ -2212,7 +2212,10 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ("当前版本 {}", "Version {}"),
     ("已是最新（{}）", "Up to date ({})"),
     ("已是最新版本 {}", "Up to date: {}"),
-    ("有新版本 {}（当前 {}）", "New version {} available (current {})"),
+    (
+        "有新版本 {}（当前 {}）",
+        "New version {} available (current {})",
+    ),
     (
         "有新版本 {}：到主页点「下载并安装」",
         "New version {} is available — click Download and install on Home",

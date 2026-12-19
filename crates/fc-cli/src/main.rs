@@ -1616,11 +1616,7 @@ fn load_tables(
 fn dir_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     // 跟界面的默认规则一致：智能档 —— Word 比正文、Excel 比单元格、文本折 BOM/CRLF，
     // 其余逐字节。目录扫描只把「疑似差异」挑出来，结论由这条规则定。
-    let mut report = fc_core::compare_dirs(
-        &cli.left,
-        &cli.right,
-        &fc_core::DirOptions::smart(),
-    )?;
+    let mut report = fc_core::compare_dirs(&cli.left, &cli.right, &fc_core::DirOptions::smart())?;
     // 大小不同 ≠ 内容不同：同一份文本一侧带 UTF-8 BOM、或 CRLF 与 LF 混用，字节数会差几个。
     // 归档等没有本地路径的来源走不到智能档，这里按文本口径再复核一遍兜底。
     for entry in &mut report.entries {

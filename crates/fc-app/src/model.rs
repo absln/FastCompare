@@ -415,12 +415,7 @@ pub fn filtered_sections(
 
 /// 一段被折叠的相同行：没展开就是一条 `Gap`；展开过就先给一条「收起」把手，
 /// 再铺出已经要了的那几行，后面还剩就压一条 `More` 让人接着展开。
-fn push_gap(
-    out: &mut Vec<SectionRow>,
-    start: usize,
-    len: usize,
-    expanded: &HashMap<usize, usize>,
-) {
+fn push_gap(out: &mut Vec<SectionRow>, start: usize, len: usize, expanded: &HashMap<usize, usize>) {
     if len == 0 {
         return;
     }
@@ -966,12 +961,15 @@ mod tests {
 
         let rows = filtered_sections(&lines, |line| line.kind.is_change(), &HashMap::new());
 
-        assert_eq!(rows, vec![
-            SectionRow::Gap { start: 0, len: 3 },
-            SectionRow::Line(3),
-            SectionRow::Line(4),
-            SectionRow::Gap { start: 5, len: 5 },
-        ]);
+        assert_eq!(
+            rows,
+            vec![
+                SectionRow::Gap { start: 0, len: 3 },
+                SectionRow::Line(3),
+                SectionRow::Line(4),
+                SectionRow::Gap { start: 5, len: 5 },
+            ]
+        );
     }
 
     #[test]
@@ -1007,17 +1005,14 @@ mod tests {
 
     #[test]
     fn only_same_filter_folds_the_changed_runs_too() {
-        let lines = vec![
-            line(LineKind::Added, "new"),
-            line(LineKind::Same, "same"),
-        ];
+        let lines = vec![line(LineKind::Added, "new"), line(LineKind::Same, "same")];
 
         let rows = filtered_sections(&lines, |line| !line.kind.is_change(), &HashMap::new());
 
-        assert_eq!(rows, vec![
-            SectionRow::Gap { start: 0, len: 1 },
-            SectionRow::Line(1),
-        ]);
+        assert_eq!(
+            rows,
+            vec![SectionRow::Gap { start: 0, len: 1 }, SectionRow::Line(1),]
+        );
     }
 
     #[test]

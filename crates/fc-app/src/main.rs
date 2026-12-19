@@ -523,7 +523,9 @@ impl CompareRule {
     /// 下拉里补一句人话，说清这一档会付出多少代价。
     fn hint(self) -> &'static str {
         match self {
-            CompareRule::Smart => trs("Word 比正文、Excel 比单元格、文本折换行符，其余逐字节 · 推荐"),
+            CompareRule::Smart => {
+                trs("Word 比正文、Excel 比单元格、文本折换行符，其余逐字节 · 推荐")
+            }
             CompareRule::Fast => trs("只比大小与时间，不读盘 · 最快，可能误判"),
             CompareRule::Checksum => trs("逐字节比并缓存 CRC32 · 重扫不再读盘"),
             CompareRule::Strong => trs("SHA-256 逐文件 · 最稳，最慢"),
@@ -2984,7 +2986,8 @@ impl Fcmp {
     /// 路径框的选区（字符区间，起 < 止）；没有选区就是 `None`。
     fn path_sel(&self) -> Option<(usize, usize)> {
         let anchor = self.path_anchor?;
-        (anchor != self.path_caret).then(|| (anchor.min(self.path_caret), anchor.max(self.path_caret)))
+        (anchor != self.path_caret)
+            .then(|| (anchor.min(self.path_caret), anchor.max(self.path_caret)))
     }
 
     /// 正在编辑的那一栏的字符数。
@@ -3108,11 +3111,12 @@ impl Fcmp {
             underline: None,
             strikethrough: None,
         }];
-        let layout = window.text_system().layout_line(&visible, px(12.0), &runs, None);
+        let layout = window
+            .text_system()
+            .layout_line(&visible, px(12.0), &runs, None);
         let at = layout.closest_index_for_x(rel).min(visible.len());
         shift + visible[..at].chars().count()
     }
-
 
     fn rebuild_rows(&mut self) {
         match self.session.as_mut() {
@@ -6065,11 +6069,9 @@ impl Fcmp {
 
     /// 记一整段替换：`at..until` 换成 `lines`，只改内存，Ctrl+S 才写盘。
     fn splice_edit(&mut self, side: Side, at: usize, until: usize, lines: Vec<String>) {
-        self.overrides.splices_mut(side).push(edit::Splice {
-            at,
-            until,
-            lines,
-        });
+        self.overrides
+            .splices_mut(side)
+            .push(edit::Splice { at, until, lines });
     }
 
     /// 网格里读某一侧的当前内容：有未保存的格子改动就用内存那份，否则读原文。
@@ -6127,14 +6129,8 @@ impl Fcmp {
         let opts = self.diff_opts();
         let lb = self.grid_bytes[0].clone();
         let rb = self.grid_bytes[1].clone();
-        let view = fileview::table_grid_sides(
-            &left,
-            &right,
-            lb.as_deref(),
-            rb.as_deref(),
-            &mode,
-            &opts,
-        );
+        let view =
+            fileview::table_grid_sides(&left, &right, lb.as_deref(), rb.as_deref(), &mode, &opts);
         let (pos, col) = self.grid_cursor;
         self.install_view(view);
         self.grid_cursor = (pos, col);
@@ -7208,7 +7204,9 @@ impl Fcmp {
         let bytes = match self.grid_bytes_of(side).map(<[u8]>::to_vec) {
             Some(bytes) => Ok(bytes),
             None if archive => archive_ops::read_any_entry(&base, &rel),
-            None => std::fs::read(&path).map_err(|err| trf(format!("读不了 {}：{err}", path.display()))),
+            None => {
+                std::fs::read(&path).map_err(|err| trf(format!("读不了 {}：{err}", path.display())))
+            }
         };
         let bytes = match bytes {
             Ok(bytes) => bytes,
@@ -7226,9 +7224,7 @@ impl Fcmp {
                 // 只改内存：格子改动进 `grid_bytes`，不碰盘，Ctrl+S 才写回，Ctrl+Z 可撤。
                 self.note_grid_undo();
                 self.set_grid_bytes(side, new_bytes);
-                let note_line = trf(format!(
-                    "{note} · 未保存，Ctrl+S 才写盘（Ctrl+Z 可撤回）"
-                ));
+                let note_line = trf(format!("{note} · 未保存，Ctrl+S 才写盘（Ctrl+Z 可撤回）"));
                 self.status = note_line.clone().into();
                 self.sync_pending = None;
                 self.pending_note = None;
@@ -7463,7 +7459,15 @@ impl Fcmp {
                 cx,
             );
         } else {
-            self.commit_grid_bytes(target, &base, &rel, new_text.into_bytes(), note, (pos, col), cx);
+            self.commit_grid_bytes(
+                target,
+                &base,
+                &rel,
+                new_text.into_bytes(),
+                note,
+                (pos, col),
+                cx,
+            );
         }
     }
 
@@ -11089,19 +11093,21 @@ impl Fcmp {
             .text_color(rgb(DIM))
             .cursor_pointer()
             .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(FG)))
-            .child(SharedString::from(if self.line_filter == LineFilter::Same {
-                trf(format!(
-                    "▴ 收起下面这 {len} 行有差异（第 {}–{} 行）",
-                    start + 1,
-                    start + len
-                ))
-            } else {
-                trf(format!(
-                    "▴ 收起下面这 {len} 行相同（第 {}–{} 行）",
-                    start + 1,
-                    start + len
-                ))
-            }))
+            .child(SharedString::from(
+                if self.line_filter == LineFilter::Same {
+                    trf(format!(
+                        "▴ 收起下面这 {len} 行有差异（第 {}–{} 行）",
+                        start + 1,
+                        start + len
+                    ))
+                } else {
+                    trf(format!(
+                        "▴ 收起下面这 {len} 行相同（第 {}–{} 行）",
+                        start + 1,
+                        start + len
+                    ))
+                },
+            ))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _event, _window, cx| this.close_gap(start, cx)),
@@ -11897,9 +11903,7 @@ impl Fcmp {
         };
         let hint: &str = match &prompt.kind {
             PromptKind::CellEdit { .. } => trs("回车写入并重新比较 · Esc 取消 · 空内容＝清空格子"),
-            PromptKind::TabName => {
-                trs("回车确定 · Esc 取消 · 留空＝回到默认的「左名 - 右名」")
-            }
+            PromptKind::TabName => trs("回车确定 · Esc 取消 · 留空＝回到默认的「左名 - 右名」"),
             _ => trs("回车确定 · Esc 取消 · 名称不能带 \\ / : * ? \" < > |"),
         };
         let text = SharedString::from(prompt.text.clone());
@@ -12555,7 +12559,10 @@ impl Fcmp {
             .unwrap_or_default();
         let name = rel.to_string();
         if todo.is_empty() {
-            self.status = trf(format!("{name} 下面没有需要复核的文件（要么都已验过，要么两侧没有同名文件）")).into();
+            self.status = trf(format!(
+                "{name} 下面没有需要复核的文件（要么都已验过，要么两侧没有同名文件）"
+            ))
+            .into();
             return cx.notify();
         }
         let total = todo.len();
@@ -13346,9 +13353,7 @@ impl Fcmp {
                 let unsaved = self.overrides.len();
                 let mut heads_up = String::new();
                 if unsaved > 0 {
-                    heads_up = trf(format!(
-                        "；另有 {unsaved} 处未保存的改动会一起叠进去"
-                    ));
+                    heads_up = trf(format!("；另有 {unsaved} 处未保存的改动会一起叠进去"));
                 }
                 self.sync_pending = Some(SyncPending {
                     from,
@@ -15531,178 +15536,178 @@ impl Fcmp {
                     .min_w_0()
                     .items_center()
                     .gap_1()
-                    .child(
-                        {
-                            // 编辑时按字符窗口显示：光标永远留在框里，长路径自己往左让位。
-                            let chars: Vec<char> = value.chars().collect();
-                            let len = chars.len();
-                            let caret = if active { self.path_caret.min(len) } else { len };
-                            let sel = if active { self.path_sel() } else { None };
-                            let slot = if side == Side::Left { 0 } else { 1 };
-                            let cap = PATH_FIELD_CHARS;
-                            let (from, to) = if active {
-                                path_window(len, caret, cap)
-                            } else {
-                                (0, len)
-                            };
-                            self.path_shift.borrow_mut()[slot] = from;
-                            let slice = |a: usize, b: usize| -> String {
-                                chars[a.min(len)..b.min(len)].iter().collect()
-                            };
-                            let text = |s: String| div().child(SharedString::from(s));
-                            let caret_bar = || {
-                                div()
-                                    .w(px(1.5))
-                                    .h(px(13.0))
-                                    .flex_shrink_0()
-                                    .bg(rgb(ACCENT))
-                                    .into_any_element()
-                            };
-                            let mut line = div().flex().items_center().min_w_0();
-                            if active {
-                                match sel {
-                                    Some((a, b)) => {
-                                        let (a, b) = (a.clamp(from, to), b.clamp(from, to));
-                                        if from < a {
-                                            line = line.child(text(slice(from, a)));
-                                        }
-                                        if a < b {
-                                            line = line.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .bg(rgb(ACCENT))
-                                                    .child(SharedString::from(slice(a, b))),
-                                            );
-                                        }
-                                        if b < to {
-                                            line = line.child(text(slice(b, to)));
-                                        }
+                    .child({
+                        // 编辑时按字符窗口显示：光标永远留在框里，长路径自己往左让位。
+                        let chars: Vec<char> = value.chars().collect();
+                        let len = chars.len();
+                        let caret = if active {
+                            self.path_caret.min(len)
+                        } else {
+                            len
+                        };
+                        let sel = if active { self.path_sel() } else { None };
+                        let slot = if side == Side::Left { 0 } else { 1 };
+                        let cap = PATH_FIELD_CHARS;
+                        let (from, to) = if active {
+                            path_window(len, caret, cap)
+                        } else {
+                            (0, len)
+                        };
+                        self.path_shift.borrow_mut()[slot] = from;
+                        let slice = |a: usize, b: usize| -> String {
+                            chars[a.min(len)..b.min(len)].iter().collect()
+                        };
+                        let text = |s: String| div().child(SharedString::from(s));
+                        let caret_bar = || {
+                            div()
+                                .w(px(1.5))
+                                .h(px(13.0))
+                                .flex_shrink_0()
+                                .bg(rgb(ACCENT))
+                                .into_any_element()
+                        };
+                        let mut line = div().flex().items_center().min_w_0();
+                        if active {
+                            match sel {
+                                Some((a, b)) => {
+                                    let (a, b) = (a.clamp(from, to), b.clamp(from, to));
+                                    if from < a {
+                                        line = line.child(text(slice(from, a)));
                                     }
-                                    None => {
-                                        if from < caret {
-                                            line = line.child(text(slice(from, caret)));
-                                        }
-                                        line = line.child(caret_bar());
-                                        if caret < to {
-                                            line = line.child(text(slice(caret, to)));
-                                        }
+                                    if a < b {
+                                        line = line.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .bg(rgb(ACCENT))
+                                                .child(SharedString::from(slice(a, b))),
+                                        );
+                                    }
+                                    if b < to {
+                                        line = line.child(text(slice(b, to)));
                                     }
                                 }
-                            } else if empty {
-                                line = line.child(
-                                    div()
-                                        .text_color(rgb(DIM))
-                                        .child(SharedString::from(shown.clone())),
-                                );
-                            } else {
-                                line = line.child(SharedString::from(shown.clone()));
+                                None => {
+                                    if from < caret {
+                                        line = line.child(text(slice(from, caret)));
+                                    }
+                                    line = line.child(caret_bar());
+                                    if caret < to {
+                                        line = line.child(text(slice(caret, to)));
+                                    }
+                                }
                             }
-                            let store = self.path_bounds.clone();
-                            div()
-                                .id(if side == Side::Left {
-                                    "left-field"
-                                } else {
-                                    "right-field"
-                                })
-                                // 自适应宽度：左右两组各占半栏，两框永远一样宽；
-                                // 不编辑时按尾部截断，编辑时按字符窗口横向滚动。
-                                .flex_1()
-                                .min_w_0()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(rgb(if active {
-                                    ACCENT
-                                } else if focused {
-                                    0x3d5f8f
-                                } else {
-                                    BORDER
-                                }))
-                                .bg(rgb(if active { FIELD_ACTIVE } else { FIELD }))
-                                .text_sm()
-                                .text_color(rgb(color))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .when(!active, |el| el.text_ellipsis())
-                                .cursor_text()
-                                .relative()
-                                .child(line)
-                                // 渲染时记下这个框的位置：点进去才能把光标落到点中的字符上。
-                                .child(
-                                    gpui::canvas(
-                                        move |bounds, _window, _cx| {
-                                            store.borrow_mut()[slot] = Some(bounds);
-                                        },
-                                        |_, _, _, _| {},
-                                    )
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .w_full()
-                                    .h_full(),
+                        } else if empty {
+                            line = line.child(
+                                div()
+                                    .text_color(rgb(DIM))
+                                    .child(SharedString::from(shown.clone())),
+                            );
+                        } else {
+                            line = line.child(SharedString::from(shown.clone()));
+                        }
+                        let store = self.path_bounds.clone();
+                        div()
+                            .id(if side == Side::Left {
+                                "left-field"
+                            } else {
+                                "right-field"
+                            })
+                            // 自适应宽度：左右两组各占半栏，两框永远一样宽；
+                            // 不编辑时按尾部截断，编辑时按字符窗口横向滚动。
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(if active {
+                                ACCENT
+                            } else if focused {
+                                0x3d5f8f
+                            } else {
+                                BORDER
+                            }))
+                            .bg(rgb(if active { FIELD_ACTIVE } else { FIELD }))
+                            .text_sm()
+                            .text_color(rgb(color))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .when(!active, |el| el.text_ellipsis())
+                            .cursor_text()
+                            .relative()
+                            .child(line)
+                            // 渲染时记下这个框的位置：点进去才能把光标落到点中的字符上。
+                            .child(
+                                gpui::canvas(
+                                    move |bounds, _window, _cx| {
+                                        store.borrow_mut()[slot] = Some(bounds);
+                                    },
+                                    |_, _, _, _| {},
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(
-                                        move |this, event: &gpui::MouseDownEvent, window, cx| {
-                                            cx.stop_propagation();
-                                            let was_active = this.editing == Some(side);
-                                            if !was_active {
-                                                let current = this.path_ref(side).clone();
-                                                this.path_backup = Some((side, current));
-                                                this.editing = Some(side);
-                                            }
-                                            this.filtering = false;
-                                            let col = this.path_col_at(window, side, event.position.x);
-                                            let len = this.path_ref(side).chars().count();
-                                            if event.click_count >= 2 {
-                                                // 双击＝整条选中（复制 / 粘贴整段路径）。
-                                                this.path_select_all();
-                                                this.path_drag = false;
-                                            } else if event.modifiers.shift
-                                                && was_active
-                                                && this.path_anchor.is_some()
-                                            {
-                                                this.path_caret = col.min(len);
-                                                this.path_drag = true;
-                                            } else {
-                                                // 单击落光标（不再是「整条选中」），按住可以划选。
-                                                this.path_caret = col.min(len);
-                                                this.path_anchor = Some(this.path_caret);
-                                                this.path_drag = true;
-                                            }
-                                            window.focus(&this.focus, cx);
-                                            cx.notify();
-                                        },
-                                    ),
-                                )
-                                .on_mouse_move(cx.listener(
-                                    move |this, event: &gpui::MouseMoveEvent, window, cx| {
-                                        if !this.path_drag || this.editing != Some(side) {
-                                            return;
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w_full()
+                                .h_full(),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(
+                                    move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        let was_active = this.editing == Some(side);
+                                        if !was_active {
+                                            let current = this.path_ref(side).clone();
+                                            this.path_backup = Some((side, current));
+                                            this.editing = Some(side);
                                         }
+                                        this.filtering = false;
                                         let col = this.path_col_at(window, side, event.position.x);
-                                        if this.path_caret == col {
-                                            return;
+                                        let len = this.path_ref(side).chars().count();
+                                        if event.click_count >= 2 {
+                                            // 双击＝整条选中（复制 / 粘贴整段路径）。
+                                            this.path_select_all();
+                                            this.path_drag = false;
+                                        } else if event.modifiers.shift
+                                            && was_active
+                                            && this.path_anchor.is_some()
+                                        {
+                                            this.path_caret = col.min(len);
+                                            this.path_drag = true;
+                                        } else {
+                                            // 单击落光标（不再是「整条选中」），按住可以划选。
+                                            this.path_caret = col.min(len);
+                                            this.path_anchor = Some(this.path_caret);
+                                            this.path_drag = true;
                                         }
-                                        this.path_caret = col;
+                                        window.focus(&this.focus, cx);
                                         cx.notify();
                                     },
-                                ))
-                                .on_mouse_up(
-                                    MouseButton::Left,
-                                    cx.listener(
-                                        |this, _event: &gpui::MouseUpEvent, _window, cx| {
-                                            if this.path_drag {
-                                                this.path_drag = false;
-                                                cx.notify();
-                                            }
-                                        },
-                                    ),
-                                )
-                        },
-                    )
+                                ),
+                            )
+                            .on_mouse_move(cx.listener(
+                                move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                                    if !this.path_drag || this.editing != Some(side) {
+                                        return;
+                                    }
+                                    let col = this.path_col_at(window, side, event.position.x);
+                                    if this.path_caret == col {
+                                        return;
+                                    }
+                                    this.path_caret = col;
+                                    cx.notify();
+                                },
+                            ))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _event: &gpui::MouseUpEvent, _window, cx| {
+                                    if this.path_drag {
+                                        this.path_drag = false;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                    })
                     .child(glyph_button(
                         "icons/up.svg",
                         if side == Side::Left {
@@ -16871,20 +16876,14 @@ impl Fcmp {
                 match found {
                     Ok(Some(version)) => {
                         this.update.status = update::Status::Available(version.clone());
-                        this.status = trf(format!(
-                            "有新版本 {}：到主页点「下载并安装」",
-                            version
-                        ))
-                        .into();
+                        this.status =
+                            trf(format!("有新版本 {}：到主页点「下载并安装」", version)).into();
                     }
                     Ok(None) => {
                         this.update.status = update::Status::UpToDate;
                         if manual {
-                            this.status = trf(format!(
-                                "已是最新版本 {}",
-                                update::APP_VERSION
-                            ))
-                            .into();
+                            this.status =
+                                trf(format!("已是最新版本 {}", update::APP_VERSION)).into();
                         }
                     }
                     Err(error) => {
@@ -17014,9 +17013,7 @@ impl Fcmp {
             update::Status::Installed(version) => {
                 SharedString::from(trf(format!("已更新到 {version}，正在重启")))
             }
-            update::Status::Failed(error) => SharedString::from(trf(format!(
-                "更新失败：{error}"
-            ))),
+            update::Status::Failed(error) => SharedString::from(trf(format!("更新失败：{error}"))),
             update::Status::Idle => {
                 SharedString::from(trf(format!("当前版本 {}", update::APP_VERSION)))
             }
@@ -18395,7 +18392,10 @@ impl Fcmp {
                         ));
                     }
                 } else if both_sides {
-                    items.push(item(trs("比较内容（这一对，逐字节）"), MenuAction::VerifyContent));
+                    items.push(item(
+                        trs("比较内容（这一对，逐字节）"),
+                        MenuAction::VerifyContent,
+                    ));
                 }
             }
             items.push(sep());
@@ -19737,12 +19737,7 @@ fn glyph_button(
             gpui::rgba(0x00000000)
         })
         .text_color(rgb(color))
-        .tooltip(move |_window, cx| {
-            cx.new(|_| Hint {
-                text: tip.clone(),
-            })
-            .into()
-        })
+        .tooltip(move |_window, cx| cx.new(|_| Hint { text: tip.clone() }).into())
         .child(
             gpui::svg()
                 .path(icon)

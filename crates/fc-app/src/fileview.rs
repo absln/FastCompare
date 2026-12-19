@@ -372,8 +372,8 @@ pub fn table_grid_sides(
     mode: &TableMode,
     opts: &fc_core::DiffOptions,
 ) -> FileView {
-    let load = |input: &SideInput, bytes: Option<&[u8]>, index: usize, prefer: Option<&str>| {
-        match bytes {
+    let load =
+        |input: &SideInput, bytes: Option<&[u8]>, index: usize, prefer: Option<&str>| match bytes {
             Some(bytes) => load_table_bytes(input, bytes, index, prefer),
             None => match input {
                 SideInput::Local(path) => load_table(path, index, prefer),
@@ -381,8 +381,7 @@ pub fn table_grid_sides(
                     .bytes()
                     .and_then(|bytes| load_table_bytes(input, &bytes, index, prefer)),
             },
-        }
-    };
+        };
     let Some((left_table, left_sheet, _)) = load(left, left_bytes, mode.sheet, None) else {
         return FileView::Note(
             trs("表格读取失败（不是 UTF-8 文本，或工作簿读不出来）").to_string(),
@@ -1298,7 +1297,8 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_side_still_shows_something() {        let left = temp("only.txt", b"hello\n");
+    fn a_missing_side_still_shows_something() {
+        let left = temp("only.txt", b"hello\n");
         let right = std::env::temp_dir().join("fcmp-view-does-not-exist.txt");
         let _ = std::fs::remove_file(&right);
         let view = build(

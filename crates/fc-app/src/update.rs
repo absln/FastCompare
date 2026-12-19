@@ -91,9 +91,8 @@ pub fn check() -> Result<Option<String>, String> {
     });
     match manifest {
         Ok(found) => Ok(found),
-        Err(manifest_error) => check_github_api().map_err(|api_error| {
-            format!("清单源：{manifest_error}；GitHub API：{api_error}")
-        }),
+        Err(manifest_error) => check_github_api()
+            .map_err(|api_error| format!("清单源：{manifest_error}；GitHub API：{api_error}")),
     }
 }
 
@@ -142,7 +141,9 @@ fn check_github_api() -> Result<Option<String>, String> {
 ///
 /// `progress` 每读到一块就回调一次 `(已下载字节, 总字节)`；总长未知时第二项是 `None`。
 /// 装完 exe 已经被替换，调用方接着调 [`relaunch`]。
-pub fn install(progress: impl Fn(u64, Option<u64>) + Send + Sync + 'static) -> Result<String, String> {
+pub fn install(
+    progress: impl Fn(u64, Option<u64>) + Send + Sync + 'static,
+) -> Result<String, String> {
     let mut builder = self_update::backends::manifest::Update::configure();
     builder
         .manifest_url(MANIFEST_URL)

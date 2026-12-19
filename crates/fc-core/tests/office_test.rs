@@ -749,9 +749,11 @@ fn smart_dir_compare_reads_docx_by_text() {
     let right = temp.path().join("right");
     std::fs::create_dir_all(&left).unwrap();
     std::fs::create_dir_all(&right).unwrap();
-    let body = r#"<w:document><w:body><w:p><w:r><w:t>正文没动</w:t></w:r></w:p></w:body></w:document>"#;
+    let body =
+        r#"<w:document><w:body><w:p><w:r><w:t>正文没动</w:t></w:r></w:p></w:body></w:document>"#;
     for (side, author) in [(&left, "alice"), (&right, "bob")] {
-        let core = format!("<cp:coreProperties><dc:creator>{author}</dc:creator></cp:coreProperties>");
+        let core =
+            format!("<cp:coreProperties><dc:creator>{author}</dc:creator></cp:coreProperties>");
         write_zip(
             &side.join("memo.docx"),
             &[

@@ -97,7 +97,10 @@ impl Patterns {
 
 impl Rule {
     fn hits(&self, rel: &str) -> bool {
-        let path: Vec<&str> = rel.split(['/', '\\']).filter(|seg| !seg.is_empty()).collect();
+        let path: Vec<&str> = rel
+            .split(['/', '\\'])
+            .filter(|seg| !seg.is_empty())
+            .collect();
         if self.anchored {
             return match_from(&self.segments, &path, 0) == Some(path.len());
         }

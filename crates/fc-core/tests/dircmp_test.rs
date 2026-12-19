@@ -458,7 +458,11 @@ fn files_under_lists_only_the_shared_files_of_that_subtree() {
     assert!(!all.contains(&"gone/deep/a.txt".to_string()));
 
     // 只看 sub 这一棵。
-    let sub: Vec<String> = s.files_under("sub").into_iter().map(|(rel, _)| rel).collect();
+    let sub: Vec<String> = s
+        .files_under("sub")
+        .into_iter()
+        .map(|(rel, _)| rel)
+        .collect();
     assert_eq!(sub, vec!["sub/one.txt".to_string()]);
 }
 
@@ -491,9 +495,17 @@ fn rechecking_a_whole_folder_writes_every_pair_in_one_pass() {
         .collect();
     s.set_contents(&verdicts);
 
-    assert_eq!(s.content_of("proj/a.md"), Some(false), "CRLF 与 LF 是按字节不同");
+    assert_eq!(
+        s.content_of("proj/a.md"),
+        Some(false),
+        "CRLF 与 LF 是按字节不同"
+    );
     assert_eq!(s.content_of("proj/b.md"), Some(false));
-    assert_eq!(s.dir_status_of("proj"), Status::Different, "还有 b.md 不一样");
+    assert_eq!(
+        s.dir_status_of("proj"),
+        Status::Different,
+        "还有 b.md 不一样"
+    );
 
     // 把 a.md 记成「内容一样」之后，目录结论只看 b.md，依旧是差异；b 也记成一样才整棵变同。
     s.set_contents(&[("proj/a.md".to_string(), true)]);
@@ -765,12 +777,18 @@ fn smart_mode_leaves_pptx_to_a_plain_byte_compare() {
     write_office(
         &left.join("deck.pptx"),
         true,
-        &[("[Content_Types].xml", "<Types/>"), ("ppt/presentation.xml", deck)],
+        &[
+            ("[Content_Types].xml", "<Types/>"),
+            ("ppt/presentation.xml", deck),
+        ],
     );
     write_office(
         &right.join("deck.pptx"),
         false,
-        &[("[Content_Types].xml", "<Types/>"), ("ppt/presentation.xml", deck)],
+        &[
+            ("[Content_Types].xml", "<Types/>"),
+            ("ppt/presentation.xml", deck),
+        ],
     );
 
     let scan = |content| {
