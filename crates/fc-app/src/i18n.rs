@@ -1299,6 +1299,26 @@ static EN: &[(&str, &str)] = &[
         "xlsx 网格里不能直接敲值：Ctrl+R / Ctrl+L 把对面这一格搬过来（公式与格式一起），Ctrl+Shift+R/L 整表逐格同步，Ctrl+G 看原文",
         "Values can't be typed straight into the xlsx grid: Ctrl+R / Ctrl+L bring the other side's cell over (formula and formatting too), Ctrl+Shift+R/L syncs the whole sheet cell by cell, Ctrl+G shows the source",
     ),
+    // ---- 版本与自动更新（UX-52）----
+    ("版本", "Version"),
+    ("检查更新", "Check for updates"),
+    ("检查中…", "Checking…"),
+    ("正在检查更新…", "Checking for updates…"),
+    (
+        "正在问 GitHub 有没有新版",
+        "Asking GitHub whether a newer build exists",
+    ),
+    ("下载并安装", "Download and install"),
+    ("下载中…", "Downloading…"),
+    ("正在下载新版本…", "Downloading the new build…"),
+    (
+        "正在下载并校验新版本",
+        "Downloading and verifying the new build",
+    ),
+    (
+        "已装好，正在重启…",
+        "Installed, restarting…",
+    ),
 ];
 
 /// 带变量的中文句子 → 英文句子骨架（整句里 `{}` 是变量位，英文里用 `{0}`、`{1}`…）。
@@ -2188,6 +2208,20 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     (" · 首处差异 0x{}", " · first difference at 0x{}"),
     ("读取失败：{}", "Read failed: {}"),
     ("表格读取失败：{}", "Table read failed: {}"),
+    // ---- 版本与自动更新（UX-52）----
+    ("当前版本 {}", "Version {}"),
+    ("已是最新（{}）", "Up to date ({})"),
+    ("已是最新版本 {}", "Up to date: {}"),
+    ("有新版本 {}（当前 {}）", "New version {} available (current {})"),
+    (
+        "有新版本 {}：到主页点「下载并安装」",
+        "New version {} is available — click Download and install on Home",
+    ),
+    ("下载中 {}%", "Downloading {}%"),
+    ("检查更新失败：{}", "Update check failed: {}"),
+    ("更新失败：{}", "Update failed: {}"),
+    ("已更新到 {}，正在重启", "Updated to {}, restarting"),
+    ("已更新到 {}，正在重启…", "Updated to {}, restarting…"),
 ];
 
 #[cfg(test)]

@@ -33,6 +33,7 @@ mod pattern;
 mod shellmenu;
 mod store;
 mod theme;
+mod update;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -1759,6 +1760,8 @@ struct Fcmp {
     incoming: Option<std::sync::mpsc::Receiver<Vec<String>>>,
     /// 资源管理器右键菜单当前是否装着（写注册表比较慢，缓存下来）。
     menu_installed: bool,
+    /// 检查更新 / 下载安装的状态（UX-52）：启动时静默查一次，主页那一行显示结果。
+    update: update::State,
 }
 
 impl Focusable for Fcmp {
@@ -1992,6 +1995,7 @@ impl Fcmp {
             incoming: None,
             menu_installed: false,
             drop_side: None,
+            update: update::State::default(),
         };
         // 会话列表和上次的路径一起读进来。
         app.saved = store::load();
@@ -2206,6 +2210,9 @@ impl Fcmp {
         }
         app.sync_tab();
         app.start_watch(cx);
+        // 启动后静默查一次新版（UX-52）：网络不通、仓库里还没有 release 都不打扰用户，
+        // 只在主页那一行留下「已是最新」或「有新版本」。
+        app.start_update_check(false, cx);
         app
     }
 
@@ -16834,6 +16841,252 @@ impl Fcmp {
             .into_any_element()
     }
 
+    /// 检查更新（UX-52）：后台读清单，结果回填 `self.update`。
+    ///
+    /// `manual` 为真（用户点了按钮）时，进度和失败都写进状态行；启动时那次静默检查
+    /// 只在主页留个结果，网络不通 / 仓库还没发过 release 都不该在启动时弹红字。
+    fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update.status.is_busy()
+            || matches!(self.update.status, update::Status::Installed(_))
+        {
+            return;
+        }
+        self.update.status = update::Status::Checking;
+        self.update.percent = None;
+        self.update.serial = self.update.serial.wrapping_add(1);
+        let serial = self.update.serial;
+        if manual {
+            self.status = tr("正在检查更新…").into();
+        }
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async { update::check() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // 期间又点过一次：这次的结果已经过期，扔掉。
+                if this.update.serial != serial {
+                    return;
+                }
+                match found {
+                    Ok(Some(version)) => {
+                        this.update.status = update::Status::Available(version.clone());
+                        this.status = trf(format!(
+                            "有新版本 {}：到主页点「下载并安装」",
+                            version
+                        ))
+                        .into();
+                    }
+                    Ok(None) => {
+                        this.update.status = update::Status::UpToDate;
+                        if manual {
+                            this.status = trf(format!(
+                                "已是最新版本 {}",
+                                update::APP_VERSION
+                            ))
+                            .into();
+                        }
+                    }
+                    Err(error) => {
+                        this.update.status = if manual {
+                            update::Status::Failed(error.clone())
+                        } else {
+                            update::Status::Idle
+                        };
+                        if manual {
+                            this.status = trf(format!("检查更新失败：{error}")).into();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 下载并安装新版，装完重启到新版本（UX-52）。
+    ///
+    /// 安装本身是阻塞的，扔到后台执行器；下载进度用两个原子量从回调里带出来，
+    /// 另一个任务每 200 ms 读一次，避免每读一块就重画一帧。
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        if self.update.status.is_busy()
+            || matches!(self.update.status, update::Status::Installed(_))
+        {
+            return;
+        }
+        self.update.status = update::Status::Downloading;
+        self.update.percent = None;
+        self.status = tr("正在下载新版本…").into();
+        cx.notify();
+
+        let done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let total = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        // 进度轮询：状态离开「下载中」就退出。
+        let (done_tick, total_tick) = (done.clone(), total.clone());
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let downloaded = done_tick.load(std::sync::atomic::Ordering::Relaxed);
+                let size = total_tick.load(std::sync::atomic::Ordering::Relaxed);
+                let percent =
+                    update::percent_of(downloaded, if size > 0 { Some(size) } else { None });
+                let running = this
+                    .update(cx, |this, cx| {
+                        if this.update.percent != percent {
+                            this.update.percent = percent;
+                            cx.notify();
+                        }
+                        matches!(this.update.status, update::Status::Downloading)
+                    })
+                    .unwrap_or(false);
+                if !running {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let (done_install, total_install) = (done, total);
+        cx.spawn(async move |this, cx| {
+            let installed = cx
+                .background_executor()
+                .spawn(async move {
+                    update::install(move |downloaded, size| {
+                        done_install.store(downloaded, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(size) = size {
+                            total_install.store(size, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    })
+                })
+                .await;
+            match installed {
+                Ok(version) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.update.status = update::Status::Installed(version.clone());
+                        this.update.percent = None;
+                        this.status = trf(format!("已更新到 {version}，正在重启…")).into();
+                        cx.notify();
+                    });
+                    // exe 已经被换掉了：交给新进程，自己退出单实例。
+                    update::relaunch();
+                }
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.update.status = update::Status::Failed(error.clone());
+                        this.update.percent = None;
+                        this.status = trf(format!("更新失败：{error}")).into();
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 主页「版本与更新」那一行：当前版本、一句状态，右边一个按钮（UX-52）。
+    fn update_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let status = self.update.status.clone();
+        let label: SharedString = match &status {
+            update::Status::Checking => tr("检查中…").into(),
+            update::Status::Downloading => match self.update.percent {
+                Some(percent) => SharedString::from(trf(format!("下载中 {percent}%"))),
+                None => tr("下载中…").into(),
+            },
+            update::Status::Available(_) => tr("下载并安装").into(),
+            update::Status::Installed(_) => tr("已装好，正在重启…").into(),
+            _ => tr("检查更新").into(),
+        };
+        let busy = status.is_busy() || matches!(status, update::Status::Installed(_));
+        let hint: SharedString = match &status {
+            update::Status::Checking => tr("正在问 GitHub 有没有新版").into(),
+            update::Status::UpToDate => {
+                SharedString::from(trf(format!("已是最新（{}）", update::APP_VERSION)))
+            }
+            update::Status::Available(version) => SharedString::from(trf(format!(
+                "有新版本 {}（当前 {}）",
+                version,
+                update::APP_VERSION
+            ))),
+            update::Status::Downloading => tr("正在下载并校验新版本").into(),
+            update::Status::Installed(version) => {
+                SharedString::from(trf(format!("已更新到 {version}，正在重启")))
+            }
+            update::Status::Failed(error) => SharedString::from(trf(format!(
+                "更新失败：{error}"
+            ))),
+            update::Status::Idle => {
+                SharedString::from(trf(format!("当前版本 {}", update::APP_VERSION)))
+            }
+        };
+        let available = status.is_available();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(64.0))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(tr("版本")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(rgb(if available { ACCENT } else { DIM }))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(hint),
+            )
+            .child(
+                div()
+                    .id("home-update")
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if available { ACCENT } else { BORDER }))
+                    .text_xs()
+                    .text_color(rgb(if busy {
+                        DIM
+                    } else if available {
+                        ACCENT
+                    } else {
+                        FG
+                    }))
+                    .when(!busy, |el| {
+                        el.cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x1f232b)).border_color(rgb(ACCENT)))
+                    })
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            if this.update.status.is_busy()
+                                || matches!(this.update.status, update::Status::Installed(_))
+                            {
+                                return;
+                            }
+                            if this.update.status.is_available() {
+                                this.install_update(cx);
+                            } else {
+                                this.start_update_check(true, cx);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn home_view(&self, cx: &mut Context<Self>) -> AnyElement {
         // 一张「新建比较」卡片：点一下就走对应动作。
         let card = |id: &'static str,
@@ -17397,6 +17650,9 @@ impl Fcmp {
                                             ),
                                     ),
                             )
+                            // 版本与更新（UX-52）：点一下问 GitHub 有没有新版，有就地下下载安装。
+                            .child(div().h(px(1.0)).w_full().bg(rgb(BORDER)).my_1())
+                            .child(self.update_row(cx))
                             // 快捷键：和上面几项同一个设置区，点键位就能改。
                             .child(div().h(px(1.0)).w_full().bg(rgb(BORDER)).my_1())
                             .child(div().text_xs().text_color(rgb(DIM)).child(tr(

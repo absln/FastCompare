@@ -1,0 +1,218 @@
+//! 检查更新与自替换安装（对着 GitHub Releases 的静态清单 `latest.json`）。
+//!
+//! 走 `self_update` 的 **manifest** 后端：清单里列着每个平台那一个压缩包的下载地址与
+//! sha256，比 GitHub 的 REST API 省事——不占每小时 60 次的匿名配额，也就不会因为反复
+//! 检查被限流。`latest.json` 由 `.github/workflows/release.yml` 在打 tag 时生成，和
+//! 压缩包一起挂在同一个 release 下，地址固定为
+//! `https://github.com/<owner>/<repo>/releases/latest/download/latest.json`。
+//!
+//! 清单里没有 `latest.json` 的老版本（或仓库里还没发过 release）会回落到 GitHub 的
+//! REST API；两条都失败才报错。检查只读清单，安装才会下载压缩包、校验 sha256、把
+//! 正在跑的 exe 就地换掉，然后由 [`relaunch`] 起一个新进程接管。
+//!
+//! 资产名里必须带 [`PLATFORM`]（发布流水线切成 `FastCompare-<版本>-windows-x64.zip`），
+//! `self_update` 靠这个子串挑包。
+
+use std::time::Duration;
+
+/// 检查更新用的仓库。发布流水线（`.github/workflows/release.yml`）必须和这里一致。
+pub const REPO_OWNER: &str = "absln";
+pub const REPO_NAME: &str = "FastCompare";
+
+/// 静态清单地址（`releases/latest/download/...` 是一次重定向，不是 REST API）。
+pub const MANIFEST_URL: &str =
+    "https://github.com/absln/FastCompare/releases/latest/download/latest.json";
+
+/// 压缩包里可执行文件的名字（`self_update` 用它在包里找文件，Windows 会补 `.exe`）。
+const BIN_NAME: &str = "FastCompare";
+
+/// 这次构建的版本号，拿它和清单里的版本比。发布 tag 必须与 `Cargo.toml` 一致，
+/// 否则装上去的版本号和程序自己报的对不上，下次检查又会「发现更新」。
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 本机要下载哪个包：名字里带这个子串的资产就是它。
+pub const PLATFORM: &str = if cfg!(target_arch = "x86_64") {
+    "windows-x64"
+} else {
+    "windows-arm64"
+};
+
+/// 一次清单请求最多等多久：超时就当这条源失败，接着试下一条。
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 检查 / 安装的状态，主页那一行按它换文案和按钮。
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub enum Status {
+    /// 还没查过（或者静默检查失败后回到了这里）。
+    #[default]
+    Idle,
+    Checking,
+    /// 已经是最新。
+    UpToDate,
+    /// 有新版本，里面是它的版本号。
+    Available(String),
+    Downloading,
+    /// 已经装好，进程正要重启到新版本。
+    Installed(String),
+    /// 出错信息，主页原样显示。
+    Failed(String),
+}
+
+impl Status {
+    /// 有新版本等着装。
+    pub fn is_available(&self) -> bool {
+        matches!(self, Status::Available(_))
+    }
+
+    /// 正在查 / 正在装：这时再点按钮不再发第二次请求。
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Status::Checking | Status::Downloading)
+    }
+}
+
+/// 主页要画的那点状态。
+#[derive(Clone, Default)]
+pub struct State {
+    pub status: Status,
+    /// 下载进度百分比（服务器没给 `Content-Length` 时是 `None`）。
+    pub percent: Option<u32>,
+    /// 每次检查 +1：跑完发现过程中又发起过一次，就把这次的结果丢掉（只认最新的）。
+    pub serial: u64,
+}
+
+/// 查最新版本：比当前新就返回它的版本号，否则 `None`。
+///
+/// 阻塞式，调用方把它丢到后台线程 / 后台执行器上跑。
+pub fn check() -> Result<Option<String>, String> {
+    let manifest = check_manifest().and_then(|found| match found {
+        Some(version) => Ok(Some(version)),
+        // 清单读到了但没有更新的版本，这就是结论，不必再问 API。
+        None => Ok(None),
+    });
+    match manifest {
+        Ok(found) => Ok(found),
+        Err(manifest_error) => check_github_api().map_err(|api_error| {
+            format!("清单源：{manifest_error}；GitHub API：{api_error}")
+        }),
+    }
+}
+
+/// 一条静态清单：有更新的版本就返回它的版本号。
+fn check_manifest() -> Result<Option<String>, String> {
+    let updater = self_update::backends::manifest::Update::configure()
+        .manifest_url(MANIFEST_URL)
+        .bin_name(BIN_NAME)
+        .target(PLATFORM)
+        .current_version(APP_VERSION)
+        .timeout(TIMEOUT)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let releases = updater
+        .get_latest_release()
+        .map_err(|error| error.to_string())?;
+    if !releases
+        .is_update_available()
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(None);
+    }
+    releases
+        .latest()
+        .map(|release| Some(release.version().to_string()))
+        .ok_or_else(|| "清单里没有比当前更新的版本".to_string())
+}
+
+/// 没有清单时的回落：GitHub 的 REST API（匿名约 60 次/小时，只留给还没有清单的仓库）。
+fn check_github_api() -> Result<Option<String>, String> {
+    let updater = self_update::backends::github::Update::configure()
+        .repo_owner(REPO_OWNER)
+        .repo_name(REPO_NAME)
+        .bin_name(BIN_NAME)
+        .target(PLATFORM)
+        .current_version(APP_VERSION)
+        .build()
+        .map_err(|error| error.to_string())?;
+    updater
+        .is_update_available()
+        .map(|release| release.map(|release| release.version().to_string()))
+        .map_err(|error| error.to_string())
+}
+
+/// 下载并安装最新版本，返回装上的版本号。
+///
+/// `progress` 每读到一块就回调一次 `(已下载字节, 总字节)`；总长未知时第二项是 `None`。
+/// 装完 exe 已经被替换，调用方接着调 [`relaunch`]。
+pub fn install(progress: impl Fn(u64, Option<u64>) + Send + Sync + 'static) -> Result<String, String> {
+    let mut builder = self_update::backends::manifest::Update::configure();
+    builder
+        .manifest_url(MANIFEST_URL)
+        .bin_name(BIN_NAME)
+        .target(PLATFORM)
+        .current_version(APP_VERSION)
+        // 清单里有 sha256：下载被截断或换了包会在这儿失败，而不是装上去再崩。
+        .verify_release_digest(true)
+        // GUI 进程：不许往 stdio 打东西，也不许等 stdin。
+        .no_confirm(true)
+        .show_output(false)
+        .show_download_progress(false)
+        .progress_callback(progress);
+    let updater = builder.build().map_err(|error| error.to_string())?;
+    let status = updater.update().map_err(|error| error.to_string())?;
+    Ok(status.version().to_string())
+}
+
+/// 起一个新进程接管，然后退出自己。
+///
+/// `FCMP_RESTARTED` 让单实例检查放行：新进程启动时老进程可能还没退干净。
+pub fn relaunch() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .env("FCMP_RESTARTED", "1")
+            .spawn();
+    }
+    std::process::exit(0);
+}
+
+/// 下载进度换算成百分比：服务器给了正的总长才算得出来。
+pub fn percent_of(downloaded: u64, total: Option<u64>) -> Option<u32> {
+    match total {
+        Some(total) if total > 0 => {
+            Some(((downloaded.min(total) as f64 / total as f64) * 100.0).round() as u32)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_needs_a_known_total() {
+        assert_eq!(percent_of(0, Some(200)), Some(0));
+        assert_eq!(percent_of(50, Some(200)), Some(25));
+        assert_eq!(percent_of(200, Some(200)), Some(100));
+        // 超了（有的 CDN 报的总长偏小）就按 100% 算，别显示 123%。
+        assert_eq!(percent_of(300, Some(200)), Some(100));
+        assert_eq!(percent_of(10, None), None);
+        assert_eq!(percent_of(10, Some(0)), None);
+    }
+
+    #[test]
+    fn asset_names_carry_the_platform_tag() {
+        // 发布流水线切出来的名字必须能被子串匹配到，否则 self_update 找不到包。
+        let asset = format!("FastCompare-{APP_VERSION}-{PLATFORM}.zip");
+        assert!(asset.contains(PLATFORM));
+        assert_eq!(PLATFORM, "windows-x64");
+    }
+
+    #[test]
+    fn status_tells_busy_and_available_apart() {
+        assert!(Status::Checking.is_busy());
+        assert!(Status::Downloading.is_busy());
+        assert!(!Status::Idle.is_busy());
+        assert!(Status::Available("1.2.3".into()).is_available());
+        assert!(!Status::UpToDate.is_available());
+        assert!(!Status::Installed("1.2.3".into()).is_available());
+    }
+}

@@ -1,16 +1,6 @@
-# Rust
 target/
-**/target/
-
-# frontend
 node_modules/
-**/node_modules/
 dist/
-**/dist/
-
-# tooling output
-*.log
-bench-out/
-
-# 协作工具的本地记忆与缓存，不进仓库
 .workbuddy/
+stage/
+tools/release/node_modules/
