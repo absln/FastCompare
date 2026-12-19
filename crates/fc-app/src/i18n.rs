@@ -1522,8 +1522,16 @@ static EN_PATTERNS: &[(&str, &str)] = &[
         "⋯ rows {}–{} are identical ({} rows), click to expand",
     ),
     (
+        "⋯ 第 {}–{} 行有差异（{} 行），点击展开",
+        "⋯ rows {}–{} differ ({} rows), click to expand",
+    ),
+    (
         "▴ 收起下面这 {} 行相同（第 {}–{} 行）",
         "▴ collapse the {} identical rows below (rows {}–{})",
+    ),
+    (
+        "▴ 收起下面这 {} 行有差异（第 {}–{} 行）",
+        "▴ collapse the {} differing rows below (rows {}–{})",
     ),
     (
         "▾ 再展开 {} 行（还剩 {} 行）",

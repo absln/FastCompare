@@ -9357,13 +9357,17 @@ impl Fcmp {
         let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
             return Vec::new();
         };
+        // 「仅差异 / 仅相同」：命中的行照原样铺出来，被筛掉的连续行折成一条
+        // 「⋯ N 行相同，点击展开」（UX-47）——以前是直接扔掉，一大段相同内容连
+        // 个痕迹都不留，看着像文件被截断了。展开状态和分段视图共用 `open_gaps`。
         let rows: Vec<SectionRow> = if self.line_filter != LineFilter::All {
-            diff.lines
-                .iter()
-                .enumerate()
-                .filter(|(_, line)| self.line_filter.matches(line.kind, self.ignore_minor))
-                .map(|(ix, _)| SectionRow::Line(ix))
-                .collect()
+            let filter = self.line_filter;
+            let ignore_minor = self.ignore_minor;
+            model::filtered_sections(
+                &diff.lines,
+                |line| filter.matches(line.kind, ignore_minor),
+                &self.open_gaps,
+            )
         } else if !self.sections_on {
             (0..diff.lines.len()).map(SectionRow::Line).collect()
         } else {
@@ -10962,6 +10966,24 @@ impl Fcmp {
         }
     }
 
+    /// 折叠条上的那句话：默认「行相同」；「仅相同」筛掉的是差异行，
+    /// 再写「相同」就自相矛盾了（UX-47）。
+    fn gap_text(&self, start: usize, len: usize) -> String {
+        if self.line_filter == LineFilter::Same {
+            trf(format!(
+                "⋯ 第 {}–{} 行有差异（{len} 行），点击展开",
+                start + 1,
+                start + len
+            ))
+        } else {
+            trf(format!(
+                "⋯ 第 {}–{} 行相同（{len} 行），点击展开",
+                start + 1,
+                start + len
+            ))
+        }
+    }
+
     /// 折叠掉的一串相同行：一条窄条，点一下原地展开。带上行号区间，不用点开就知道是哪段。
     fn gap_row(&self, start: usize, len: usize, cx: &mut Context<Self>) -> AnyElement {
         div()
@@ -10979,11 +11001,7 @@ impl Fcmp {
             .text_color(rgb(DIM))
             .cursor_pointer()
             .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(FG)))
-            .child(SharedString::from(trf(format!(
-                "⋯ 第 {}–{} 行相同（{len} 行），点击展开",
-                start + 1,
-                start + len
-            ))))
+            .child(SharedString::from(self.gap_text(start, len)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _event, _window, cx| this.open_gap(start, cx)),
@@ -11008,11 +11026,19 @@ impl Fcmp {
             .text_color(rgb(DIM))
             .cursor_pointer()
             .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(FG)))
-            .child(SharedString::from(trf(format!(
-                "▴ 收起下面这 {len} 行相同（第 {}–{} 行）",
-                start + 1,
-                start + len
-            ))))
+            .child(SharedString::from(if self.line_filter == LineFilter::Same {
+                trf(format!(
+                    "▴ 收起下面这 {len} 行有差异（第 {}–{} 行）",
+                    start + 1,
+                    start + len
+                ))
+            } else {
+                trf(format!(
+                    "▴ 收起下面这 {len} 行相同（第 {}–{} 行）",
+                    start + 1,
+                    start + len
+                ))
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _event, _window, cx| this.close_gap(start, cx)),

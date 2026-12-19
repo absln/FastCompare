@@ -379,8 +379,54 @@ pub fn sections(
             ix += 1;
         }
         let len = ix - start;
-        if let Some(shown) = expanded.get(&start).copied() {
-            // 段首先给一条「收起」把手：展开一大段之后还能原地收回去。
+        push_gap(&mut out, start, len, expanded);
+    }
+    out
+}
+
+/// 「仅差异 / 仅相同」这类行筛选下的分段（UX-47）：命中的行照原样铺出来，
+/// 被筛掉的连续行折成一条「⋯ N 行相同，点击展开」，点开就地把它们铺回来。
+///
+/// 以前这两种筛选是把不命中的行**直接扔掉**，一段几十行的相同内容在屏幕上
+/// 连个痕迹都没有，看着像文件被截断了；折叠成一条窄条既保住了「只看差异」的
+/// 干净，又能顺着上下文往下读。
+pub fn filtered_sections(
+    lines: &[DiffLine],
+    keep_line: impl Fn(&DiffLine) -> bool,
+    expanded: &HashMap<usize, usize>,
+) -> Vec<SectionRow> {
+    let keep: Vec<bool> = lines.iter().map(&keep_line).collect();
+    let mut out = Vec::new();
+    let mut ix = 0;
+    while ix < lines.len() {
+        if keep[ix] {
+            out.push(SectionRow::Line(ix));
+            ix += 1;
+            continue;
+        }
+        let start = ix;
+        while ix < lines.len() && !keep[ix] {
+            ix += 1;
+        }
+        push_gap(&mut out, start, ix - start, expanded);
+    }
+    out
+}
+
+/// 一段被折叠的相同行：没展开就是一条 `Gap`；展开过就先给一条「收起」把手，
+/// 再铺出已经要了的那几行，后面还剩就压一条 `More` 让人接着展开。
+fn push_gap(
+    out: &mut Vec<SectionRow>,
+    start: usize,
+    len: usize,
+    expanded: &HashMap<usize, usize>,
+) {
+    if len == 0 {
+        return;
+    }
+    match expanded.get(&start).copied() {
+        // 段首先给一条「收起」把手：展开一大段之后还能原地收回去。
+        Some(shown) => {
             out.push(SectionRow::Fold { start, len });
             let shown = shown.min(len);
             for at in start..start + shown {
@@ -394,11 +440,9 @@ pub fn sections(
                     total: len,
                 });
             }
-        } else {
-            out.push(SectionRow::Gap { start, len });
         }
+        None => out.push(SectionRow::Gap { start, len }),
     }
-    out
 }
 
 /// Line-by-line view of two files: unchanged lines line up, removed lines sit on
@@ -907,6 +951,73 @@ mod tests {
                 .iter()
                 .any(|row| matches!(row, SectionRow::More { .. }))
         );
+    }
+
+    #[test]
+    fn only_differences_folds_the_filtered_runs_instead_of_dropping_them() {
+        // 「仅差异」：命中的行铺出来，被筛掉的相同行留一条可展开的窄条（UX-47）。
+        let mut lines: Vec<DiffLine> = (0..3)
+            .map(|ix| line(LineKind::Same, &format!("s{ix}")))
+            .collect();
+        lines.push(line(LineKind::Removed, "old"));
+        lines.push(line(LineKind::Added, "new"));
+        lines.extend((0..4).map(|ix| line(LineKind::Same, &format!("t{ix}"))));
+        lines.push(line(LineKind::Minor, "  m"));
+
+        let rows = filtered_sections(&lines, |line| line.kind.is_change(), &HashMap::new());
+
+        assert_eq!(rows, vec![
+            SectionRow::Gap { start: 0, len: 3 },
+            SectionRow::Line(3),
+            SectionRow::Line(4),
+            SectionRow::Gap { start: 5, len: 5 },
+        ]);
+    }
+
+    #[test]
+    fn a_filtered_run_opens_and_closes_like_a_section_gap() {
+        let mut lines: Vec<DiffLine> = (0..4)
+            .map(|ix| line(LineKind::Same, &format!("s{ix}")))
+            .collect();
+        lines.push(line(LineKind::Added, "new"));
+        let mut expanded = HashMap::new();
+        expanded.insert(0, usize::MAX);
+
+        let rows = filtered_sections(&lines, |line| line.kind.is_change(), &expanded);
+
+        // 展开过就先给「收起」把手，再铺出这几行；筛选没动的那行照常在。
+        assert_eq!(rows.first(), Some(&SectionRow::Fold { start: 0, len: 4 }));
+        assert_eq!(rows.get(1), Some(&SectionRow::Line(0)));
+        assert_eq!(rows.get(4), Some(&SectionRow::Line(3)));
+        assert_eq!(rows.last(), Some(&SectionRow::Line(4)));
+    }
+
+    #[test]
+    fn no_line_passes_the_filter_leaves_one_fold_over_the_whole_file() {
+        // 两份文件完全一样时切到「仅差异」：不留一片空白，而是整篇折成一条
+        // 「第 1–N 行相同」，点开就能看（以前是直接空列表）。
+        let lines: Vec<DiffLine> = (0..12)
+            .map(|ix| line(LineKind::Same, &format!("s{ix}")))
+            .collect();
+
+        let rows = filtered_sections(&lines, |line| line.kind.is_change(), &HashMap::new());
+
+        assert_eq!(rows, vec![SectionRow::Gap { start: 0, len: 12 }]);
+    }
+
+    #[test]
+    fn only_same_filter_folds_the_changed_runs_too() {
+        let lines = vec![
+            line(LineKind::Added, "new"),
+            line(LineKind::Same, "same"),
+        ];
+
+        let rows = filtered_sections(&lines, |line| !line.kind.is_change(), &HashMap::new());
+
+        assert_eq!(rows, vec![
+            SectionRow::Gap { start: 0, len: 1 },
+            SectionRow::Line(1),
+        ]);
     }
 
     #[test]
