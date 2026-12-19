@@ -16953,12 +16953,12 @@ impl Fcmp {
             let installed = cx
                 .background_executor()
                 .spawn(async move {
-                    update::install(move |downloaded, size| {
+                    update::install(std::sync::Arc::new(move |downloaded, size| {
                         done_install.store(downloaded, std::sync::atomic::Ordering::Relaxed);
                         if let Some(size) = size {
                             total_install.store(size, std::sync::atomic::Ordering::Relaxed);
                         }
-                    })
+                    }))
                 })
                 .await;
             match installed {

@@ -104,6 +104,17 @@ node tools/release/make-manifest.mjs `
     --out 'dist/latest.json'
 if ($LASTEXITCODE -ne 0) { throw "make-manifest 失败（$LASTEXITCODE）" }
 
+# 同一份清单再出一版，下载地址换成 gitee.com：国内网络连不上 github.com，
+# 客户端先读 Gitee 那份（见 update.rs 的 MANIFEST_URLS），版本与 sha256 完全一致。
+Write-Step '生成 dist/latest-gitee.json'
+node tools/release/make-manifest.mjs `
+    --dir dist `
+    --tag $tag `
+    --version $Version `
+    --base-url "https://gitee.com/absln/fastcompare/releases/download/$tag/" `
+    --out 'dist/latest-gitee.json'
+if ($LASTEXITCODE -ne 0) { throw "make-manifest(gitee) 失败（$LASTEXITCODE）" }
+
 $lines = @(
     "FastCompare $Version（Windows x64 免安装）",
     "构建：$built",

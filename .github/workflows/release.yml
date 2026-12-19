@@ -46,6 +46,7 @@ jobs:
           path: |
             dist/*.zip
             dist/latest.json
+            dist/latest-gitee.json
           if-no-files-found: error
 
   release:
@@ -77,6 +78,23 @@ jobs:
           files: |
             dist/*.zip
             dist/latest.json
+            dist/latest-gitee.json
           generate_release_notes: true
           draft: false
           prerelease: false
+
+      # 客户端先读 Gitee 的清单（默认分支根上的 plain file），所以每次发版都把它提交回去。
+      # 只同步这一个文件：别的产物都在 dist/ 里，不该进仓库。
+      - name: Publish latest-gitee.json to the default branch
+        run: |
+          set -euo pipefail
+          git config user.name  'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          cp dist/latest-gitee.json latest-gitee.json
+          git add latest-gitee.json
+          if git diff --cached --quiet; then
+            echo 'latest-gitee.json unchanged'
+          else
+            git commit -m "chore: update latest-gitee.json for ${GITHUB_REF_NAME}"
+            git push origin "HEAD:${{ github.event.repository.default_branch }}"
+          fi

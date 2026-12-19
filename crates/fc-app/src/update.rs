@@ -23,6 +23,17 @@ pub const REPO_NAME: &str = "FastCompare";
 pub const MANIFEST_URL: &str =
     "https://github.com/absln/FastCompare/releases/latest/download/latest.json";
 
+/// Gitee 镜像的清单：`gitee.com/absln/fastcompare` 的默认分支根上那份。
+/// 国内网络下 `github.com`、`raw.githubusercontent.com` 经常整段超时，这条是唯一能通的，
+/// 所以放在 [`MANIFEST_URLS`] 的最前面。
+pub const GITEE_MANIFEST_URL: &str =
+    "https://gitee.com/absln/fastcompare/raw/master/latest-gitee.json";
+
+/// 依次尝试的清单：先 Gitee，再 GitHub。发布流水线会把两份清单都产出来
+/// （`latest.json` 用 github.com 的资产地址，`latest-gitee.json` 用 gitee.com 的），
+/// 所以清单里的下载地址天然就在同一个域上，不用再换域重试。
+pub const MANIFEST_URLS: [&str; 2] = [GITEE_MANIFEST_URL, MANIFEST_URL];
+
 /// 压缩包里可执行文件的名字（`self_update` 用它在包里找文件，Windows 会补 `.exe`）。
 const BIN_NAME: &str = "FastCompare";
 
@@ -84,22 +95,26 @@ pub struct State {
 ///
 /// 阻塞式，调用方把它丢到后台线程 / 后台执行器上跑。
 pub fn check() -> Result<Option<String>, String> {
-    let manifest = check_manifest().and_then(|found| match found {
-        Some(version) => Ok(Some(version)),
-        // 清单读到了但没有更新的版本，这就是结论，不必再问 API。
-        None => Ok(None),
-    });
-    match manifest {
+    // 逐个源试；只要有一个源给出了结论（有新版本 / 已是最新）就停下。
+    // 全挂的时候把每个源的错因都拼出来，用户能看出是「Gitee 404」还是「GitHub 超时」。
+    let mut errors: Vec<String> = Vec::new();
+    for url in MANIFEST_URLS {
+        match check_manifest(url) {
+            Ok(found) => return Ok(found),
+            Err(error) => errors.push(format!("{error}（{url}）")),
+        }
+    }
+    // 两份清单都读不到，最后再问一次 GitHub 的 REST API：老仓库（还没产清单）只有这条路。
+    match check_github_api() {
         Ok(found) => Ok(found),
-        Err(manifest_error) => check_github_api()
-            .map_err(|api_error| format!("清单源：{manifest_error}；GitHub API：{api_error}")),
+        Err(api_error) => Err(format!("清单源：{}；GitHub API：{api_error}", errors.join("；"))),
     }
 }
 
 /// 一条静态清单：有更新的版本就返回它的版本号。
-fn check_manifest() -> Result<Option<String>, String> {
+fn check_manifest(manifest_url: &str) -> Result<Option<String>, String> {
     let updater = self_update::backends::manifest::Update::configure()
-        .manifest_url(MANIFEST_URL)
+        .manifest_url(manifest_url)
         .bin_name(BIN_NAME)
         .target(PLATFORM)
         .current_version(APP_VERSION)
@@ -142,24 +157,40 @@ fn check_github_api() -> Result<Option<String>, String> {
 /// `progress` 每读到一块就回调一次 `(已下载字节, 总字节)`；总长未知时第二项是 `None`。
 /// 装完 exe 已经被替换，调用方接着调 [`relaunch`]。
 pub fn install(
-    progress: impl Fn(u64, Option<u64>) + Send + Sync + 'static,
+    progress: std::sync::Arc<dyn Fn(u64, Option<u64>) + Send + Sync>,
 ) -> Result<String, String> {
-    let mut builder = self_update::backends::manifest::Update::configure();
-    builder
-        .manifest_url(MANIFEST_URL)
-        .bin_name(BIN_NAME)
-        .target(PLATFORM)
-        .current_version(APP_VERSION)
-        // 清单里有 sha256：下载被截断或换了包会在这儿失败，而不是装上去再崩。
-        .verify_release_digest(true)
-        // GUI 进程：不许往 stdio 打东西，也不许等 stdin。
-        .no_confirm(true)
-        .show_output(false)
-        .show_download_progress(false)
-        .progress_callback(progress);
-    let updater = builder.build().map_err(|error| error.to_string())?;
-    let status = updater.update().map_err(|error| error.to_string())?;
-    Ok(status.version().to_string())
+    // 两个源挨个试：某个源的包下不下来（被墙、资产没传完）就换另一个，而不是直接报错。
+    let mut errors: Vec<String> = Vec::new();
+    for manifest_url in MANIFEST_URLS {
+        let mut builder = self_update::backends::manifest::Update::configure();
+        builder
+            .manifest_url(manifest_url)
+            .bin_name(BIN_NAME)
+            .target(PLATFORM)
+            .current_version(APP_VERSION)
+            // 清单里有 sha256：下载被截断或换了包会在这儿失败，而不是装上去再崩。
+            .verify_release_digest(true)
+            // GUI 进程：不许往 stdio 打东西，也不许等 stdin。
+            .no_confirm(true)
+            .show_output(false)
+            .show_download_progress(false)
+            .progress_callback({
+                let progress = progress.clone();
+                move |downloaded, total| progress(downloaded, total)
+            });
+        let updater = match builder.build() {
+            Ok(updater) => updater,
+            Err(error) => {
+                errors.push(format!("{error}（{manifest_url}）"));
+                continue;
+            }
+        };
+        match updater.update() {
+            Ok(status) => return Ok(status.version().to_string()),
+            Err(error) => errors.push(format!("{error}（{manifest_url}）")),
+        }
+    }
+    Err(format!("所有源都装不上：{}", errors.join("；")))
 }
 
 /// 起一个新进程接管，然后退出自己。
