@@ -1,0 +1,15 @@
+name: probe-pkg
+
+on: workflow_dispatch
+
+jobs:
+  a:
+    runs-on: windows-latest
+    steps:
+      - name: Package
+        shell: pwsh
+        run: |
+          $ver = ($env:GITHUB_REF_NAME -replace '^v', '')
+          $built = "$(Get-Date -Format 'yyyy-MM-dd') · 分支 $($env:GITHUB_REF_NAME) · 提交 $($env:GITHUB_SHA.Substring(0,7))"
+          $readme = Get-Content 'docs/使用说明.txt' -Raw -Encoding utf8
+          $readme.Replace('{{BUILD}}', $built) | Set-Content "x.txt" -Encoding utf8 -NoNewline:$false
