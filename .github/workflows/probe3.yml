@@ -1,0 +1,12 @@
+name: probe3
+
+on: workflow_dispatch
+
+jobs:
+  a:
+    runs-on: windows-latest
+    steps:
+      - run: |
+          echo a
+          echo b
+

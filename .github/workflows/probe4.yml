@@ -1,0 +1,13 @@
+name: probe4
+
+on: workflow_dispatch
+
+jobs:
+  a:
+    runs-on: windows-latest
+    steps:
+      - shell: pwsh
+        run: |
+          $x = 1
+          Write-Host $x
+
