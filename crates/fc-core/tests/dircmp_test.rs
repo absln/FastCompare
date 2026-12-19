@@ -796,6 +796,77 @@ fn smart_mode_leaves_pptx_to_a_plain_byte_compare() {
     assert_eq!(scan(ContentMode::Smart), Status::Same);
 }
 
+/// UX-48：同一份文本、只是换行符一侧是 CRLF 一侧是 LF，字节数和修改时间都对不上。
+/// 扫描阶段只能把这对挂成疑似（不同）；确认阶段按规则读一遍就判相同，它所在的目录
+/// 也跟着相同 —— 用户口径是「内容相同就不该还挂在仅差异里，大小和日期只是快速线索」。
+#[test]
+fn a_text_pair_that_only_differs_in_line_endings_settles_as_same() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    fs::create_dir_all(left.join("docs")).unwrap();
+    fs::create_dir_all(right.join("docs")).unwrap();
+    fs::write(
+        left.join("docs").join("README.md"),
+        "# 标题\r\n第一段\r\n第二段\r\n",
+    )
+    .unwrap();
+    fs::write(
+        right.join("docs").join("README.md"),
+        "# 标题\n第一段\n第二段\n",
+    )
+    .unwrap();
+    // 修改时间也拉开：元数据上处处不像，只有内容是一样的。
+    let old = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let new = UNIX_EPOCH + Duration::from_secs(1_700_090_000);
+    fs::File::options()
+        .write(true)
+        .open(left.join("docs").join("README.md"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(right.join("docs").join("README.md"))
+        .unwrap()
+        .set_modified(new)
+        .unwrap();
+
+    // 界面的真实走法：先按层扫出清单（`open_depth` 不读内容），再跑门控确认。
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut s = dircmp::open_depth(
+        &left,
+        &right,
+        DirOptions::smart(),
+        DEFAULT_LIMIT,
+        2,
+        cancel.clone(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let page = s.children("docs", 0, 10).unwrap();
+    assert_eq!(
+        by_name(&page, "README.md").status,
+        Status::Different,
+        "扫描只按大小 + 时间筛疑似：字节数不同，先挂差异"
+    );
+
+    s.verify_contents(&cancel, &mut |_| {}, None);
+    s.reindex();
+    let page = s.children("docs", 0, 10).unwrap();
+    assert_eq!(
+        by_name(&page, "README.md").status,
+        Status::Same,
+        "按规则读一遍：只差 CRLF / LF，内容相同"
+    );
+    assert_eq!(s.content_of("docs/README.md"), Some(true));
+    assert_eq!(
+        by_name(&root(&mut s), "docs").status,
+        Status::Same,
+        "子项内容全同，目录也跟着相同"
+    );
+}
+
 /// 扫描只筛疑似、内容比较再确认不同：元数据（大小 + 修改时间）一模一样的一对，
 /// 扫描阶段一个字节都不读、先当相同；确认阶段（`verify_contents_forced`）按规则
 /// 读一遍，才把「其实不一样」这件事实说出口。

@@ -4418,16 +4418,22 @@ impl Fcmp {
                 // 这一层没有比上一层多出任何条目 → 已经到底了。
                 let bottom = prev_total == Some(total) || depth >= 64;
                 prev_total = Some(total);
-                // 内容比较不随层跑：`open_depth` 收尾时已经按规则复核过一遍（它自己
-                // 就在后台线程上）。剩下的「大小 + 时间都一样、按快捷方式放过去」的文件，
-                // 在这一层的最后再逐对确认一次 —— 先出快清单，再确认不同。
+                // 内容比较不随层跑，全部留到这一层的最后一次性做完。
+                //
+                // 只复核**疑似**：大小不同、或者修改时间对不上的那一对，按当前规则读内容
+                // 定论；大小与修改时间都一样的对直接沿用元数据结论，一个字节都不读。
+                // 早先这里是 `verify_contents_forced`（不认元数据捷径，每对都读一遍），
+                // 在 50 万项的树上等于把半棵树读一遍——几十秒起步，界面跟着发木，而且
+                // 往往还没走到用户正看的那一屏，行上就一直挂着扫描阶段的「不同」
+                // （README 这种「同一份文本、只是 CRLF/LF 差几十字节」的对就是这么被误报的）。
+                // 真要逐对抠，右键「比较内容」还能把一棵子树按强制口径复核一遍。
                 if bottom && content.reads_content() {
                     // 先按当前过滤规则把清单收窄，再交给界面（第一屏就已经是过滤后的样子）。
                     session.set_exclusions(scan_skip.clone());
                     if let Ok(mut slot) = stage_pair.lock() {
                         *slot = Some(session.clone());
                     }
-                    session.verify_contents_forced(&cancel_right, &mut sink, Some(&crc));
+                    session.verify_contents(&cancel_right, &mut sink, Some(&crc));
                     session.reindex();
                     debug_event(&format!(
                         "confirm-done: 逐对比了 {} 个文件，不同 {}",
