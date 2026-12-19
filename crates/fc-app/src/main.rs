@@ -5208,13 +5208,24 @@ impl Fcmp {
                 }
                 this.busy = false;
                 let summary = trf(view.summary_with(this.ignore_minor));
+                // 两边真的逐行一样（没被忽略规则抹掉的差异）：这对文件在目录里就是「相同」。
+                // 文件对标签是从目录行的双击开出来的，比完得把结论回填给来源目录标签 ——
+                // 不然后面切回目录，那一行还挂着扫描阶段的「不同」（UX-49）。
+                let identical = view_is_identical(&view)
+                    && !this.ignore_ws
+                    && !this.ignore_case
+                    && !this.ignore_minor;
                 // 这次加载是「写完之后的重读」时，状态行要留住那句写回提示，
                 // 不能被「左 12 行 / 右 12 行，3 处差异」冲掉。
-                this.status = match this.pending_note.take() {
-                    Some(note) => note,
+                let kept = this.pending_note.take();
+                this.status = match &kept {
+                    Some(note) => note.clone(),
                     None => summary.into(),
                 };
                 this.install_view(view);
+                if identical {
+                    this.note_file_same(kept.is_none(), cx);
+                }
                 this.kick_sheet_counts(cx);
                 this.debug_after_load(cx);
                 this.x_shift = 0.0;
