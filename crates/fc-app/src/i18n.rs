@@ -736,6 +736,13 @@ static EN: &[(&str, &str)] = &[
         "This side is already known to have rows above",
     ),
     ("上一层", "Up one level"),
+    // 悬停提示里的键位名（UX-50）。
+    ("空格", "Space"),
+    ("把这个选区写到左侧", "Write this selection to the left"),
+    ("把这个选区写到右侧", "Write this selection to the right"),
+    ("保存修改", "Save changes"),
+    ("上一处差异", "Previous difference"),
+    ("下一处差异", "Next difference"),
     ("上一处差异（Shift+F7）", "Previous difference (Shift+F7)"),
     ("上一个", "Previous"),
     (
@@ -1296,6 +1303,8 @@ static EN: &[(&str, &str)] = &[
 
 /// 带变量的中文句子 → 英文句子骨架（整句里 `{}` 是变量位，英文里用 `{0}`、`{1}`…）。
 static EN_PATTERNS: &[(&str, &str)] = &[
+    // 悬停提示的外壳：动作名（键位）。动作名由调用方自己翻，这里只补括号（UX-50）。
+    ("{}（{}）", "{} ({})"),
     (" · 二进制校验 {} 个文件", " · binary-checked {} files"),
     (
         " · 按格式比对 {} 个文件（Word 比正文、Excel 比单元格）",

@@ -458,6 +458,26 @@ fn default_key(id: &str) -> &'static str {
         .unwrap_or("")
 }
 
+/// 存盘的键位串（`ctrl+shift+f7`）→ 悬停提示里给人看的 `Ctrl+Shift+F7`。
+fn pretty_key(combo: &str) -> String {
+    combo
+        .split('+')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part {
+            "ctrl" => "Ctrl".to_string(),
+            "shift" => "Shift".to_string(),
+            "alt" => "Alt".to_string(),
+            "up" => "↑".to_string(),
+            "down" => "↓".to_string(),
+            "left" => "←".to_string(),
+            "right" => "→".to_string(),
+            "space" => trs("空格").to_string(),
+            other => other.to_uppercase(),
+        })
+        .collect::<Vec<String>>()
+        .join("+")
+}
+
 /// 目录比较规则：BC 那套「快速 / 内容 / 校验」口径，收成四档。
 /// 决定扫描时读不读内容、读到什么程度；选过的档位记住，下次开新目录照旧。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2393,6 +2413,8 @@ impl Fcmp {
             });
             self.active = self.tabs.len() - 1;
             self.reset_compare();
+            // 新标签是空白的：名字也清掉，别把上一个会话的名字带过来（UX-50）。
+            self.tab_name.clear();
             // 新比较一律从默认规则起步（过滤框预置构建产物），别把上一对的规则带过来。
             self.apply_rules(&default_rules());
         }
@@ -2430,6 +2452,17 @@ impl Fcmp {
             .get(id)
             .cloned()
             .unwrap_or_else(|| default_key(id).to_string())
+    }
+
+    /// 悬停提示：动作名 + 当前键位，「重新比较（F5）」这样。首页把键位改掉了，
+    /// 提示跟着改成新键位，不用维护两份文案（UX-50）。
+    fn tip(&self, label: &str, action: &str) -> String {
+        let key = pretty_key(&self.binding(action));
+        if key.is_empty() {
+            label.to_string()
+        } else {
+            trf(format!("{label}（{key}）"))
+        }
     }
 
     /// 这个键位串对应哪个动作（首页把两个动作改成同一个键位时，按表里靠前的那个走）。
@@ -2875,6 +2908,7 @@ impl Fcmp {
             self.home = true;
             self.active = 0;
             self.reset_compare();
+            self.tab_name.clear();
             self.pending_expanded.clear();
             self.left_path.clear();
             self.right_path.clear();
@@ -2909,6 +2943,8 @@ impl Fcmp {
         });
         self.active = self.tabs.len() - 1;
         self.reset_compare();
+        // 空白标签没有会话名：清掉上一个的名字，标签才回到默认（UX-50）。
+        self.tab_name.clear();
         // 新标签也从默认规则起步：过滤框预置构建产物，忽略选项回到默认。
         self.apply_rules(&default_rules());
         self.pending_expanded.clear();
@@ -4993,6 +5029,9 @@ impl Fcmp {
         });
         self.active = self.tabs.len() - 1;
         self.reset_compare();
+        // 文件对标签是「这一份文件」，不是目录会话：名字清掉，标签照路径显示
+        // 「左文件 - 右文件」，别顶着来源目录的会话名（UX-50）。
+        self.tab_name.clear();
         self.home = false;
         self.left_path = left_text;
         self.right_path = right_text;
@@ -12679,6 +12718,8 @@ impl Fcmp {
                     });
                     self.active = self.tabs.len() - 1;
                     self.reset_compare();
+                    // 新开的这一对文件没有会话名：标签照路径显示（UX-50）。
+                    self.tab_name.clear();
                     self.left_path = left;
                     self.right_path = right;
                     self.preselect = None;
@@ -12725,6 +12766,8 @@ impl Fcmp {
                 });
                 self.active = self.tabs.len() - 1;
                 self.reset_compare();
+                // 空格开的这一对文件同样没有会话名：标签照路径显示（UX-50）。
+                self.tab_name.clear();
                 self.left_path = left;
                 self.right_path = text;
                 self.preselect = None;
@@ -15918,7 +15961,7 @@ impl Fcmp {
             .child(glyph_button(
                 "icons/refresh.svg",
                 "dir-refresh",
-                trs("重新比较"),
+                self.tip(trs("重新比较"), "refresh"),
                 false,
                 self.session.is_some(),
                 |this, cx| this.start_scan(cx),
@@ -16041,7 +16084,7 @@ impl Fcmp {
             .child(glyph_button(
                 "icons/undo.svg",
                 "op-undo",
-                trs("撤销"),
+                self.tip(trs("撤销"), "undo"),
                 false,
                 self.ops.can_undo(),
                 |this, cx| this.undo(cx),
@@ -16050,7 +16093,7 @@ impl Fcmp {
             .child(glyph_button(
                 "icons/redo.svg",
                 "op-redo",
-                trs("重做"),
+                self.tip(trs("重做"), "redo"),
                 false,
                 self.ops.can_redo(),
                 |this, cx| this.redo(cx),
@@ -16160,7 +16203,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/prev.svg",
                     "prev-diff",
-                    trs("上一处差异（Shift+F7）"),
+                    self.tip(trs("上一处差异"), "prev_diff"),
                     false,
                     true,
                     |this, cx| this.jump_line(false, cx),
@@ -16169,7 +16212,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/next.svg",
                     "next-diff",
-                    trs("下一处差异（F7）"),
+                    self.tip(trs("下一处差异"), "next_diff"),
                     false,
                     true,
                     |this, cx| this.jump_line(true, cx),
@@ -16583,7 +16626,7 @@ impl Fcmp {
                 bar = bar.child(glyph_button(
                     "icons/copy-right.svg",
                     "copy-whole-right",
-                    trs("整份复制到右侧"),
+                    self.tip(trs("整份复制到右侧"), "adopt_right"),
                     false,
                     true,
                     |this, cx| this.copy_whole(true, cx),
@@ -16594,7 +16637,7 @@ impl Fcmp {
                 bar = bar.child(glyph_button(
                     "icons/copy-left.svg",
                     "copy-whole-left",
-                    trs("整份复制到左侧"),
+                    self.tip(trs("整份复制到左侧"), "adopt_left"),
                     false,
                     true,
                     |this, cx| this.copy_whole(false, cx),
@@ -16647,7 +16690,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/refresh.svg",
                     "file-refresh",
-                    trs("重新读取"),
+                    self.tip(trs("重新读取"), "refresh"),
                     false,
                     true,
                     |this, cx| this.refresh_file(cx),
@@ -16683,7 +16726,7 @@ impl Fcmp {
                 .child(glyph_button(
                     "icons/save.svg",
                     "save-edits",
-                    trs("保存修改（Ctrl+S）"),
+                    self.tip(trs("保存修改"), "save"),
                     false,
                     true,
                     |this, cx| this.save_edits(cx),
@@ -19409,12 +19452,13 @@ impl Render for Hint {
 fn glyph_button(
     icon: &'static str,
     id: &'static str,
-    tip: &'static str,
+    tip: impl Into<SharedString>,
     active: bool,
     enabled: bool,
     action: impl Fn(&mut Fcmp, &mut Context<Fcmp>) + 'static,
     cx: &mut Context<Fcmp>,
 ) -> AnyElement {
+    let tip: SharedString = tip.into();
     let color = if !enabled {
         0x4a505a
     } else if active {
@@ -19437,7 +19481,12 @@ fn glyph_button(
             gpui::rgba(0x00000000)
         })
         .text_color(rgb(color))
-        .tooltip(move |_window, cx| cx.new(|_| Hint { text: tip.into() }).into())
+        .tooltip(move |_window, cx| {
+            cx.new(|_| Hint {
+                text: tip.clone(),
+            })
+            .into()
+        })
         .child(
             gpui::svg()
                 .path(icon)
@@ -20132,7 +20181,9 @@ impl Fcmp {
         // 把这一段写到哪边（左栏 `→` 送右、右栏 `←` 送左）。早先两枚都挤在行尾，
         // 眼睛得先跑到最右边才找得到；放在行首，读这行文字时顺手就点。
         // 段首可能落在左栏（删掉的行）也可能落在右栏（新增的行），两边都要认。
-        let chip_ix = if matches!(self.file, Some(FileView::Note(_))) {
+        // 选了一段行的时候，段首那几枚箭头先让位：屏幕上只留选区浮动条那一套
+        // 「往哪边写」的入口，不用在两处箭头之间挑（UX-50）。清掉选区（Esc）它们就回来。
+        let chip_ix = if self.sel.is_some() || matches!(self.file, Some(FileView::Note(_))) {
             None
         } else if let Some(FileView::Lines { diff, .. }) = self.file.as_ref() {
             [left_ix, right_ix]
@@ -20432,8 +20483,10 @@ impl Fcmp {
                     .bg(rgb(0xc9a227)),
             );
         }
-        // 选区行动条（UX-23）：贴着选区首行右侧浮着，不占列表一行高度；只画在
+        // 选区行动条（UX-23）：贴着选区首行浮着，不占列表一行高度；只画在
         // 头一行，滚动、换选区时它跟着那一行走。
+        // UX-50：锚在选区**左边**（行首留白边上），选完眼睛就在行首，不用横跨
+        // 整行跑到右边去够；这里同时把段首箭头藏掉，屏幕上只有这一对箭头。
         if self.sel.is_some_and(|(a, b)| pos == a.min(b)) {
             let pill = |label: &'static str, side: Side, cx: &mut Context<Self>| {
                 div()
@@ -20448,6 +20501,24 @@ impl Fcmp {
                     .text_color(rgb(FG))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(0x2a2f38)))
+                    .tooltip({
+                        let tip = self.tip(
+                            match side {
+                                Side::Left => trs("把这个选区写到左侧"),
+                                Side::Right => trs("把这个选区写到右侧"),
+                            },
+                            match side {
+                                Side::Left => "adopt_left",
+                                Side::Right => "adopt_right",
+                            },
+                        );
+                        move |_window, cx| {
+                            cx.new(|_| Hint {
+                                text: tip.clone().into(),
+                            })
+                            .into()
+                        }
+                    })
                     .child(label)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -20461,7 +20532,7 @@ impl Fcmp {
             row = row.child(
                 div()
                     .absolute()
-                    .right(px(6.0))
+                    .left(px(9.0))
                     .top_0()
                     .bottom_0()
                     .flex()
@@ -22860,5 +22931,38 @@ mod tests {
         assert_eq!(rule_line_sel(text, Some((0, 2)), (2, 4), 2), Some((0, 4)));
         // 反向划（从后往前）得到同一段。
         assert_eq!(rule_sel_span(text, Some((2, 4)), (0, 2)), Some(span));
+    }
+
+    /// 悬停提示里的键位：存盘写 `ctrl+shift+f7`，给人看的得是 `Ctrl+Shift+F7`（UX-50）。
+    #[test]
+    fn pretty_key_reads_like_a_keyboard_shortcut() {
+        assert_eq!(pretty_key("ctrl+shift+f7"), "Ctrl+Shift+F7");
+        assert_eq!(pretty_key("ctrl+s"), "Ctrl+S");
+        assert_eq!(pretty_key("f5"), "F5");
+        assert_eq!(pretty_key("shift+f7"), "Shift+F7");
+        assert_eq!(pretty_key(""), "");
+    }
+
+    /// 文件对标签的名字：没改过名就照路径显示「左文件 - 右文件」，不顶着来源目录的
+    /// 会话名；改过名的照名字显示（UX-50）。
+    #[test]
+    fn a_file_pair_tab_is_named_after_its_files() {
+        let pair = Tab {
+            left: r"D:\dev\a\README.md".to_string(),
+            right: r"E:\dev\a\README.md".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(pair.title(), "README.md - README.md");
+        let renamed = Tab {
+            name: "dev".to_string(),
+            ..pair.clone()
+        };
+        assert_eq!(renamed.title(), "dev");
+        // 只有一侧有文件时就是那一个名字，别拼出「 - 」。
+        let half = Tab {
+            left: r"D:\dev\a\doc.txt".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(half.title(), "doc.txt");
     }
 }
