@@ -18,6 +18,12 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # GPUI 的 HLSL 着色器要在构建期调 Windows SDK 的 fxc.exe，runner 上它不在 PATH 里。
+      # clippy 和 release build 都要编 GPUI，所以这一步必须排在它们前面。
+      - name: Locate fxc.exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/ci/locate-fxc.ps1
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
