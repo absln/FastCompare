@@ -49,7 +49,9 @@ if ($dirty) {
 if (-not $SkipBuild) {
     Write-Step '编译 release'
     Get-Process FastCompare -ErrorAction SilentlyContinue | Stop-Process -Force
-    cargo build --offline --release -p fcmp-gpui -p fcmp
+    # 本机是离线缓存编的；CI 上没有 vendor 目录，必须放它去拉 crate。
+    $offline = if ($env:CI) { @() } else { @('--offline') }
+    cargo build @offline --release -p fcmp-gpui -p fcmp
     if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（$LASTEXITCODE）" }
 }
 
