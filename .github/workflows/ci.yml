@@ -26,10 +26,18 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      # 不写 toolchain 版本：读仓库根的 rust-toolchain.toml（三个仓库同一版 1.100.1）
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          components: rustfmt, clippy
+      # 工具链版本只在 rust-toolchain.toml 里写（三仓同一版），这里现读现装。
+      # 不用 dtolnay/rust-toolchain@master：那个可变引用哪天上游一改，三个仓库会一起红。
+      - name: Install Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\{0,1\}\([^"]*\)"\{0,1\}.*/\1/p' rust-toolchain.toml | head -n1)
+          echo "toolchain = ${channel:-stable}"
+          rustup toolchain install "${channel:-stable}" --profile minimal --no-self-update
+          rustup default "${channel:-stable}"
+          rustup component add rustfmt clippy
+          rustc --version && cargo --version
       - uses: Swatinem/rust-cache@v2
       # GPUI 的 HLSL 着色器要在构建期调 Windows SDK 的 fxc.exe，runner 上它不在 PATH 里。
       # clippy 和 release build 都要编 GPUI，所以这一步必须排在它们前面。
