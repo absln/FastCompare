@@ -1533,6 +1533,8 @@ struct Fcmp {
     /// 手动指定的着色语言；`None` 表示按扩展名自动判定。
     lang_override: Option<Lang>,
     lang_menu: Option<(f32, f32)>,
+    /// 标题栏「主题样式」下拉的弹出位置（窗口坐标），`None` 表示收着。
+    theme_menu: Option<(f32, f32)>,
     /// 跨文件跳差异时记下方向：文件读完后自动滚到首处（或末处）差异。
     jump_after_load: Option<bool>,
     /// 写回后重读时，从「刚写过的这一行」往后找下一处（UX-01）。
@@ -1903,6 +1905,7 @@ impl Fcmp {
             filter_menu: None,
             lang_override: None,
             lang_menu: None,
+            theme_menu: None,
             jump_after_load: None,
             jump_after_load_line: None,
             pending_note: None,
@@ -2445,15 +2448,11 @@ impl Fcmp {
         self.start_scan(cx);
     }
 
-    /// 顶栏「明色 / 暗色」：整窗颜色跟着换，选择记进会话文件。
+    /// 顶栏 / 标题栏的「明色 · 暗色」快捷键：在两者之间翻，选择记进会话文件。
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         let light = !theme::is_light();
         theme::set_light(light);
-        self.saved.theme = if light {
-            "light".to_string()
-        } else {
-            String::new()
-        };
+        self.saved.theme = if light { "light" } else { "dark" }.to_string();
         self.status = if light {
             tr("已切到明色主题")
         } else {
@@ -2462,6 +2461,41 @@ impl Fcmp {
         .into();
         self.persist();
         cx.notify();
+    }
+
+    /// 主题选择：`system` / `light` / `dark`。老会话文件里空串是「暗色」。
+    fn theme_setting(&self) -> &'static str {
+        match self.saved.theme.as_str() {
+            "light" => "light",
+            "system" => "system",
+            _ => "dark",
+        }
+    }
+
+    /// 换主题：写进会话文件后立刻重画。`system` 不在这里定明暗，
+    /// 交给 `render` 每帧按窗口外观校准（系统换主题能当场跟上）。
+    fn set_theme_setting(&mut self, value: &'static str, cx: &mut Context<Self>) {
+        self.saved.theme = value.to_string();
+        if value != "system" {
+            theme::set_light(value == "light");
+        }
+        self.status = match value {
+            "system" => tr("主题：跟随系统"),
+            "light" => tr("已切到明色主题"),
+            _ => tr("已切回暗色主题"),
+        }
+        .into();
+        self.persist();
+        cx.notify();
+    }
+
+    /// 主题样式按钮的图标：跟随系统是半明半暗，明色是太阳，暗色是月亮。
+    fn theme_glyph(&self) -> &'static str {
+        match self.theme_setting() {
+            "light" => "☀",
+            "system" => "◐",
+            _ => "☾",
+        }
     }
 
     /// 某个动作现在用的键位：首页改过就用改过的，没改过用默认。
@@ -14241,6 +14275,13 @@ impl Fcmp {
             }
             return;
         }
+        if self.theme_menu.is_some() {
+            if keystroke.key == "escape" {
+                self.theme_menu = None;
+                cx.notify();
+            }
+            return;
+        }
 
         // 输入弹窗（新建文件夹 / 重命名）：按键全归它。
         if self.prompt.is_some() {
@@ -17013,105 +17054,6 @@ impl Fcmp {
         .detach();
     }
 
-    /// 主页「版本与更新」那一行：当前版本、一句状态，右边一个按钮（UX-52）。
-    fn update_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let status = self.update.status.clone();
-        let label: SharedString = match &status {
-            update::Status::Checking => tr("检查中…").into(),
-            update::Status::Downloading => match self.update.percent {
-                Some(percent) => SharedString::from(trf(format!("下载中 {percent}%"))),
-                None => tr("下载中…").into(),
-            },
-            update::Status::Available(_) => tr("下载并安装").into(),
-            update::Status::Installed(_) => tr("已装好，正在重启…").into(),
-            _ => tr("检查更新").into(),
-        };
-        let busy = status.is_busy() || matches!(status, update::Status::Installed(_));
-        let hint: SharedString = match &status {
-            update::Status::Checking => tr("正在问 GitHub 有没有新版").into(),
-            update::Status::UpToDate => {
-                SharedString::from(trf(format!("已是最新（{}）", update::APP_VERSION)))
-            }
-            update::Status::Available(version) => SharedString::from(trf(format!(
-                "有新版本 {}（当前 {}）",
-                version,
-                update::APP_VERSION
-            ))),
-            update::Status::Downloading => tr("正在下载并校验新版本").into(),
-            update::Status::Installed(version) => {
-                SharedString::from(trf(format!("已更新到 {version}，正在重启")))
-            }
-            update::Status::Failed(error) => SharedString::from(trf(format!("更新失败：{error}"))),
-            update::Status::Idle => {
-                SharedString::from(trf(format!("当前版本 {}", update::APP_VERSION)))
-            }
-        };
-        let available = status.is_available();
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .w(px(64.0))
-                    .flex_shrink_0()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(tr("版本")),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(rgb(if available { ACCENT } else { DIM }))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(hint),
-            )
-            .child(
-                div()
-                    .id("home-update")
-                    .flex_shrink_0()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if available { ACCENT } else { BORDER }))
-                    .text_xs()
-                    .text_color(rgb(if busy {
-                        DIM
-                    } else if available {
-                        ACCENT
-                    } else {
-                        FG
-                    }))
-                    .when(!busy, |el| {
-                        el.cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x1f232b)).border_color(rgb(ACCENT)))
-                    })
-                    .child(label)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            if this.update.status.is_busy()
-                                || matches!(this.update.status, update::Status::Installed(_))
-                            {
-                                return;
-                            }
-                            if this.update.status.is_available() {
-                                this.install_update(cx);
-                            } else {
-                                this.start_update_check(true, cx);
-                            }
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .into_any_element()
-    }
-
     fn home_view(&self, cx: &mut Context<Self>) -> AnyElement {
         // 一张「新建比较」卡片：点一下就走对应动作。
         let card = |id: &'static str,
@@ -17437,254 +17379,10 @@ impl Fcmp {
                         cx,
                     ))
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .mt_2()
-                            .p_3()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(PANEL))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(DIM))
-                                    .child(tr("外观与系统集成")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .w(px(64.0))
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(rgb(DIM))
-                                            .child(tr("主题")),
-                                    )
-                                    .child(div().flex_1())
-                                    .child(
-                                        div()
-                                            .id("home-theme-toggle")
-                                            .flex_shrink_0()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(rgb(BORDER))
-                                            .text_xs()
-                                            .text_color(rgb(FG))
-                                            .cursor_pointer()
-                                            .hover(|style| {
-                                                style.bg(rgb(0x1f232b)).border_color(rgb(ACCENT))
-                                            })
-                                            .child(SharedString::from(if theme::is_light() {
-                                                tr("明色")
-                                            } else {
-                                                tr("暗色")
-                                            }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _event, _window, cx| {
-                                                    this.toggle_theme(cx)
-                                                }),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .w(px(64.0))
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(rgb(DIM))
-                                            .child(tr(trs("语言"))),
-                                    )
-                                    .child(div().flex_1())
-                                    .children(i18n::Lang::all().into_iter().map(|lang| {
-                                        let on = i18n::lang() == lang;
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "home-lang-{}",
-                                                lang.key()
-                                            )))
-                                            .flex_shrink_0()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(rgb(if on { ACCENT } else { BORDER }))
-                                            .text_xs()
-                                            .text_color(rgb(if on { FG } else { DIM }))
-                                            .cursor_pointer()
-                                            .hover(|style| {
-                                                style.bg(rgb(0x1f232b)).border_color(rgb(ACCENT))
-                                            })
-                                            .child(SharedString::from(lang.label()))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _event, _window, cx| {
-                                                    i18n::set_lang(lang);
-                                                    this.persist();
-                                                    cx.notify();
-                                                }),
-                                            )
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .w(px(64.0))
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(rgb(DIM))
-                                            .child(tr("右键菜单")),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .text_color(rgb(DIM))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(if self.menu_installed {
-                                                SharedString::from(trf(format!(
-                                                    "{}已可用",
-                                                    shellmenu::platform_label()
-                                                )))
-                                            } else {
-                                                SharedString::from(trf(format!(
-                                                    "{}比较",
-                                                    shellmenu::platform_label()
-                                                )))
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("home-shell-menu")
-                                            .flex_shrink_0()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(rgb(if self.menu_installed {
-                                                ACCENT
-                                            } else {
-                                                BORDER
-                                            }))
-                                            .text_xs()
-                                            .text_color(rgb(if self.menu_installed {
-                                                FG
-                                            } else {
-                                                DIM
-                                            }))
-                                            .cursor_pointer()
-                                            .hover(|style| {
-                                                style.bg(rgb(0x1f232b)).text_color(rgb(FG))
-                                            })
-                                            .child(SharedString::from(if self.menu_installed {
-                                                tr("移除 ✓")
-                                            } else {
-                                                tr("安装")
-                                            }))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _event, _window, cx| {
-                                                    this.toggle_menu(cx)
-                                                }),
-                                            ),
-                                    ),
-                            )
-                            // 默认比较规则：新开一对目录按这一档走；目录工具栏里也能随时切。
-                            .child(div().h(px(1.0)).w_full().bg(rgb(BORDER)).my_1())
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .w(px(64.0))
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(rgb(DIM))
-                                            .child(tr("比较规则")),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .text_color(rgb(DIM))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .child(self.rule.hint()),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("home-rule")
-                                            .flex_shrink_0()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(rgb(BORDER))
-                                            .text_xs()
-                                            .text_color(rgb(FG))
-                                            .cursor_pointer()
-                                            .hover(|style| {
-                                                style.bg(rgb(0x1f232b)).border_color(rgb(ACCENT))
-                                            })
-                                            .child(SharedString::from(format!(
-                                                "{} ▸",
-                                                self.rule.label()
-                                            )))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _event, _window, cx| {
-                                                    let at = CompareRule::ALL
-                                                        .iter()
-                                                        .position(|rule| *rule == this.rule)
-                                                        .unwrap_or(0);
-                                                    let next = CompareRule::ALL
-                                                        [(at + 1) % CompareRule::ALL.len()];
-                                                    this.rule = next;
-                                                    this.content = next.content();
-                                                    this.status = trf(format!(
-                                                        "默认比较规则：{} —— {}",
-                                                        next.label(),
-                                                        next.hint()
-                                                    ))
-                                                    .into();
-                                                    this.persist();
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                    ),
-                            )
-                            // 版本与更新（UX-52）：点一下问 GitHub 有没有新版，有就地下下载安装。
-                            .child(div().h(px(1.0)).w_full().bg(rgb(BORDER)).my_1())
-                            .child(self.update_row(cx))
-                            // 快捷键：和上面几项同一个设置区，点键位就能改。
-                            .child(div().h(px(1.0)).w_full().bg(rgb(BORDER)).my_1())
-                            .child(div().text_xs().text_color(rgb(DIM)).child(tr(
-                                "快捷键（点一下键位，再按新键；Backspace 恢复默认，Esc 取消）",
-                            )))
-                            .child(self.key_rows(cx)),
-                    ),
+                        div().mt_2().text_xs().text_color(rgb(DIM)).child(tr(
+                            "语言、主题样式、快捷键、系统集成、检查更新都在标题栏右上角的 ⚙ 里（Ctrl+,）。",
+                        )),
+                    )
             )
             .child(
                 div()
@@ -17973,6 +17671,36 @@ impl Fcmp {
                                     .text_color(rgb(DIM))
                                     .child(SharedString::from(tr(trs("快速比较")))),
                             ),
+                    ),
+            )
+            // 主题样式：点开是三选（跟随系统 / 明色 / 暗色），图标跟着当前选择走。
+            .child(
+                div()
+                    .id("title-theme")
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .w(px(40.0))
+                    .h_full()
+                    .text_sm()
+                    .text_color(rgb(if self.theme_menu.is_some() {
+                        ACCENT
+                    } else {
+                        DIM
+                    }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(FG)))
+                    .child(self.theme_glyph())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                            this.theme_menu =
+                                Some((f32::from(event.position.x), f32::from(event.position.y)));
+                            this.lang_menu = None;
+                            this.filter_menu = None;
+                            cx.notify();
+                        }),
                     ),
             )
             // 设置：在三个窗口按钮左边。属于客户区，套 `window_control_area` 会吞掉点击。
@@ -18785,6 +18513,76 @@ impl Fcmp {
                     .w(px(190.0))
                     .max_h(px((viewport.1 - 8.0).max(120.0)))
                     .overflow_y_scroll()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .shadow_lg()
+                    .children(items),
+            )
+            .into_any_element()
+    }
+
+    /// 标题栏「主题样式」下拉：跟随系统 / 明色 / 暗色，当前项打勾。
+    fn theme_menu_overlay(&self, viewport: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
+        let Some((x, y)) = self.theme_menu else {
+            return div().into_any_element();
+        };
+        let now = self.theme_setting();
+        let mut items: Vec<AnyElement> = Vec::with_capacity(3);
+        for (value, label) in [
+            ("system", trs("跟随系统")),
+            ("light", trs("明色")),
+            ("dark", trs("暗色")),
+        ] {
+            let active = now == value;
+            items.push(
+                div()
+                    .id(SharedString::from(format!("theme-{value}")))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_1()
+                    .text_sm()
+                    .text_color(rgb(if active { ACCENT } else { FG }))
+                    .when(active, |style| style.bg(rgb(FIELD_ACTIVE)))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child(label)
+                    .child(if active { "✓" } else { "" })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.theme_menu = None;
+                            this.set_theme_setting(value, cx);
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        // 标题栏在最上面，所以菜单只会往下弹；左边对齐到按钮的左沿。
+        const W: f32 = 152.0;
+        let (mx, my) = place_menu(x - W + 16.0, y + 14.0, W, 8.0 + 3.0 * 28.0, viewport);
+        div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.theme_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("theme-menu-body")
+                    .absolute()
+                    .left(px(mx))
+                    .top(px(my))
+                    .w(px(W))
                     .py_1()
                     .rounded_md()
                     .border_1()
@@ -21910,6 +21708,17 @@ impl Render for Fcmp {
             let size = window.viewport_size();
             (f32::from(size.width), f32::from(size.height))
         };
+        // 「跟随系统」：每帧按窗口外观校准一次。系统在设置里换主题，这边下一次重画就跟上；
+        // 选的是明色 / 暗色时不动（那是用户的显式选择）。
+        if self.theme_setting() == "system" {
+            let light = !matches!(
+                window.appearance(),
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            );
+            if theme::is_light() != light {
+                theme::set_light(light);
+            }
+        }
         // `FCMP_DEBUG_PICK=dir|archive`：进界面自动开一次选择对话框，用来脚本化验收
         // 「点取消不退出」（往对话框发 IDCANCEL 即可，见 docs/GPUI-界面.md）。
         if let Ok(spec) = std::env::var("FCMP_DEBUG_PICK") {
@@ -22098,6 +21907,9 @@ impl Render for Fcmp {
         }
         if self.lang_menu.is_some() {
             root = root.child(self.lang_menu_overlay(viewport, cx));
+        }
+        if self.theme_menu.is_some() {
+            root = root.child(self.theme_menu_overlay(viewport, cx));
         }
         if self.show_sessions {
             root = root.child(self.sessions_panel(cx));

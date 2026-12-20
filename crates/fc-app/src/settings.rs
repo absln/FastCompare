@@ -1,38 +1,40 @@
 //! 设置对话框：和 DbGlass / MarkDocs 长一个样——点标题栏的 `⚙`，中间弹出一块，
 //! 左边分类、右边内容，底部只有「关闭」。每一项都是改完立刻生效，没有「应用 / 取消」。
 //!
-//! 为什么不再散着放：语言在首页、主题在顶栏、检查更新在主页脚注、快捷键在 F1 帮助里，
-//! 想改一样东西得先想起来它在哪。现在统一从这一个入口进，四页装完。
+//! 四页装完全部开关：通用（语言 / 主题样式 / 默认比较规则）、快捷键（键位就地点改）、
+//! 操作系统集成（资源管理器右键菜单）、关于（版本信息 + 检查更新与更新源）。
+//! 首页不再摆这些开关——一个入口、一处生效，改东西不用先想起来它在哪一页。
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, div, px, relative, rgb};
+use gpui::{AnyElement, Context, SharedString, div, px, relative, rgb};
 
 use crate::i18n::{Lang, tr, trf, trs};
-use crate::{ACCENT, BORDER, DIM, FG, FIELD, Fcmp, PANEL, theme, update};
+use crate::update;
+use crate::{ACCENT, BORDER, CompareRule, DIM, FG, FIELD, Fcmp, PANEL, shellmenu};
 
 /// 设置窗左侧的分类
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum SettingsTab {
     #[default]
     General,
-    Update,
     Shortcuts,
+    Integration,
     About,
 }
 
 impl SettingsTab {
     const ALL: [SettingsTab; 4] = [
         SettingsTab::General,
-        SettingsTab::Update,
         SettingsTab::Shortcuts,
+        SettingsTab::Integration,
         SettingsTab::About,
     ];
 
     fn title(self) -> &'static str {
         match self {
-            SettingsTab::General => trs("常规"),
-            SettingsTab::Update => trs("更新"),
+            SettingsTab::General => trs("通用"),
             SettingsTab::Shortcuts => trs("快捷键"),
+            SettingsTab::Integration => trs("操作系统集成"),
             SettingsTab::About => trs("关于"),
         }
     }
@@ -40,8 +42,8 @@ impl SettingsTab {
     fn id(self) -> &'static str {
         match self {
             SettingsTab::General => "cfg-nav-general",
-            SettingsTab::Update => "cfg-nav-update",
             SettingsTab::Shortcuts => "cfg-nav-shortcuts",
+            SettingsTab::Integration => "cfg-nav-integration",
             SettingsTab::About => "cfg-nav-about",
         }
     }
@@ -90,9 +92,9 @@ impl Fcmp {
 
         let body = match tab {
             SettingsTab::General => self.cfg_general(cx),
-            SettingsTab::Update => self.cfg_update(cx),
             SettingsTab::Shortcuts => self.cfg_shortcuts(cx),
-            SettingsTab::About => Self::cfg_about(),
+            SettingsTab::Integration => self.cfg_integration(cx),
+            SettingsTab::About => self.cfg_about(cx),
         };
 
         let panel = div()
@@ -204,7 +206,7 @@ impl Fcmp {
             .into_any_element()
     }
 
-    /// 常规：界面语言 + 明暗主题
+    /// 通用：界面语言 + 主题样式 + 默认比较规则
     fn cfg_general(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let current = crate::i18n::lang();
         let lang_buttons = div()
@@ -233,45 +235,160 @@ impl Fcmp {
                     }))
             }));
 
-        let light = theme::is_light();
-        let theme_buttons = div()
-            .flex()
-            .flex_row()
-            .gap_1()
-            .child(cfg_choice(
-                "cfg-theme-dark",
-                trs("暗色"),
-                !light,
-                cx,
-                |this, cx| {
-                    if theme::is_light() {
-                        this.toggle_theme(cx);
-                    }
-                },
-            ))
-            .child(cfg_choice(
-                "cfg-theme-light",
-                trs("明色"),
-                light,
-                cx,
-                |this, cx| {
-                    if !theme::is_light() {
-                        this.toggle_theme(cx);
-                    }
-                },
-            ));
+        // 主题样式：跟随系统 / 明色 / 暗色。跟随系统时每帧按窗口外观校准一次，
+        // 系统在设置里换主题，这边下一次重画就跟上。
+        let now = self.theme_setting();
+        let mut theme_buttons = div().flex().flex_row().gap_1();
+        for (value, label) in [
+            ("system", trs("跟随系统")),
+            ("light", trs("明色")),
+            ("dark", trs("暗色")),
+        ] {
+            let on = now == value;
+            theme_buttons = theme_buttons.child(
+                div()
+                    .id(gpui::SharedString::from(format!("cfg-theme-{value}")))
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if on { ACCENT } else { BORDER }))
+                    .text_sm()
+                    .text_color(rgb(if on { FG } else { DIM }))
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(rgb(ACCENT)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.set_theme_setting(value, cx);
+                    })),
+            );
+        }
+
+        // 默认比较规则：新开的一对路径按这一档走，目录工具栏里随时能改单个会话。
+        let rule = self.rule;
+        let rule_button = div()
+            .id("cfg-rule")
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_sm()
+            .text_color(rgb(FG))
+            .cursor_pointer()
+            .hover(|style| style.border_color(rgb(ACCENT)))
+            .child(SharedString::from(format!("{} ▸", rule.label())))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                let at = CompareRule::ALL
+                    .iter()
+                    .position(|rule| *rule == this.rule)
+                    .unwrap_or(0);
+                let next = CompareRule::ALL[(at + 1) % CompareRule::ALL.len()];
+                this.rule = next;
+                this.content = next.content();
+                this.status =
+                    trf(format!("默认比较规则：{} —— {}", next.label(), next.hint())).into();
+                this.persist();
+                cx.notify();
+            }));
 
         div()
             .flex()
             .flex_col()
             .gap_4()
             .child(cfg_row(trs("界面语言"), lang_buttons))
-            .child(cfg_row(trs("主题"), theme_buttons))
+            .child(cfg_row(trs("主题样式"), theme_buttons))
+            .child(cfg_row(trs("默认比较规则"), rule_button))
+            .child(div().text_xs().text_color(rgb(DIM)).child(rule.hint()))
             .into_any_element()
     }
 
-    /// 更新：版本、更新源、检查 / 安装
-    fn cfg_update(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// 快捷键：键位就在这一页改（点一下再按新组合键），另有完整键位表
+    fn cfg_shortcuts(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(tr("点一下键位，再按新键；Backspace 恢复默认，Esc 取消。")),
+            )
+            .child(self.key_rows(cx))
+            .child(div().flex().flex_row().gap_2().child(cfg_button(
+                "cfg-keys-open",
+                trs("打开完整键位表"),
+                true,
+                cx,
+                |this, cx| {
+                    this.show_settings = false;
+                    this.help_open = true;
+                    cx.notify();
+                },
+            )))
+            .into_any_element()
+    }
+
+    /// 操作系统集成：资源管理器 / 文件管理器里的两个右键动词
+    fn cfg_integration(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let installed = self.menu_installed;
+        let state = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(if installed { ACCENT } else { DIM }))
+                    .child(if installed {
+                        trs("已安装")
+                    } else {
+                        trs("未安装")
+                    }),
+            )
+            .child(cfg_button(
+                "cfg-shell-toggle",
+                if installed {
+                    trs("从系统移除")
+                } else {
+                    trs("安装到系统")
+                },
+                true,
+                cx,
+                |this, cx| this.toggle_menu(cx),
+            ));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(cfg_row(
+                trf(format!("{}菜单", shellmenu::platform_label())),
+                state,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(trf(format!(
+                        "装好后对一项点「{}」，再对另一项点「{}」，两个路径就开成一个会话。",
+                        shellmenu::PICK_LEGEND,
+                        shellmenu::WITH_LEGEND
+                    )))
+                    .child(tr("只写当前用户：Windows 进 HKCU，Linux 进 ~/.local/share，macOS 进 ~/Library/Services，都不需要管理员权限。"))
+                    .child(tr(
+                        "卸载只删这两条动词，不动文件关联，也不碰注册表里别的东西。",
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// 关于：版本信息 + 检查更新（更新源支持 Gitee / GitHub）
+    fn cfg_about(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let pref = update::source_pref();
         let mut seg = div().flex().flex_row().gap_1();
         for (value, label) in [
@@ -355,59 +472,6 @@ impl Fcmp {
         div()
             .flex()
             .flex_col()
-            .gap_4()
-            .child(cfg_row(
-                trs("当前版本"),
-                div()
-                    .text_sm()
-                    .text_color(rgb(FG))
-                    .child(update::APP_VERSION.to_string()),
-            ))
-            .child(cfg_row(trs("更新源"), seg))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(DIM))
-                    .child(trf(format!("{text}"))),
-            )
-            .child(actions)
-            .into_any_element()
-    }
-
-    /// 快捷键：键位改在首页那一栏，这里只负责把用户指过去
-    fn cfg_shortcuts(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(div().text_sm().text_color(rgb(FG)).child(tr(
-                "键位一栏在首页右半边：点一下再按新组合键就能改，改过的会记进会话文件。",
-            )))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(DIM))
-                    .child(tr("想一次看全所有键位，打开完整键位表（F1）。")),
-            )
-            .child(div().flex().flex_row().gap_2().child(cfg_button(
-                "cfg-keys-open",
-                trs("打开完整键位表"),
-                true,
-                cx,
-                |this, cx| {
-                    this.show_settings = false;
-                    this.help_open = true;
-                    cx.notify();
-                },
-            )))
-            .into_any_element()
-    }
-
-    /// 关于
-    fn cfg_about() -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
             .gap_3()
             .child(
                 div()
@@ -440,6 +504,18 @@ impl Fcmp {
                     .text_color(rgb(ACCENT))
                     .child("github.com/absln/FastCompare · gitee.com/absln/fastcompare"),
             ))
+            .child(div().h(px(1.0)).w_full().bg(rgb(BORDER)).my_1())
+            .child(cfg_row(trs("更新源"), seg))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(DIM))
+                    .child(trf(format!("{text}"))),
+            )
+            .child(actions)
+            .child(div().text_xs().text_color(rgb(DIM)).child(tr(
+                "清单一律 Gitee 优先、GitHub 兜底；「自动」就是这条路，选单源时失败不回落。",
+            )))
             .into_any_element()
     }
 }
@@ -453,7 +529,8 @@ fn source_label(value: &str) -> String {
 }
 
 /// 一行设置：左边标题，右边控件
-fn cfg_row(label: &'static str, control: impl IntoElement) -> AnyElement {
+fn cfg_row(label: impl Into<SharedString>, control: impl IntoElement) -> AnyElement {
+    let label: SharedString = label.into();
     div()
         .flex()
         .flex_row()
@@ -469,33 +546,6 @@ fn cfg_row(label: &'static str, control: impl IntoElement) -> AnyElement {
                 .child(label),
         )
         .child(control)
-        .into_any_element()
-}
-
-/// 两个互斥选项里的一颗
-fn cfg_choice(
-    id: &'static str,
-    label: &'static str,
-    on: bool,
-    cx: &mut Context<Fcmp>,
-    action: fn(&mut Fcmp, &mut Context<Fcmp>),
-) -> AnyElement {
-    div()
-        .id(id)
-        .px_3()
-        .py_1()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(if on { ACCENT } else { BORDER }))
-        .text_sm()
-        .text_color(rgb(if on { FG } else { DIM }))
-        .cursor_pointer()
-        .hover(|style| style.border_color(rgb(ACCENT)))
-        .child(label)
-        .on_click(cx.listener(move |this, _event, _window, cx| {
-            action(this, cx);
-            cx.notify();
-        }))
         .into_any_element()
 }
 
