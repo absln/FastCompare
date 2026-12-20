@@ -1,6 +1,8 @@
 use std::fs;
 
-use fc_core::ops::{copy, copy_until, create_dir, delete, move_entry, recycle, rename};
+#[cfg(target_os = "windows")]
+use fc_core::ops::recycle;
+use fc_core::ops::{copy, copy_until, create_dir, delete, move_entry, rename};
 
 fn setup() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();

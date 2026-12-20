@@ -157,9 +157,11 @@ pub fn patched_bytes_with(
     }
     let lines = lines_from_bytes(bytes, Path::new("member"))?;
     let patched = {
-        let mut over = Overrides::default();
-        over.left = changes.clone();
-        over.left_splices = splices.to_vec();
+        let over = Overrides {
+            left: changes.clone(),
+            left_splices: splices.to_vec(),
+            ..Overrides::default()
+        };
         over.apply_to(crate::Side::Left, lines.clone())
     };
     if patched == lines {

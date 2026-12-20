@@ -501,12 +501,7 @@ impl Fcmp {
             ))
             .child(div().h(px(1.0)).w_full().bg(rgb(BORDER)).my_1())
             .child(cfg_row(trs("更新源"), seg))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(DIM))
-                    .child(trf(format!("{text}"))),
-            )
+            .child(div().text_sm().text_color(rgb(DIM)).child(trf(text)))
             .child(actions)
             .child(div().text_xs().text_color(rgb(DIM)).child(tr(
                 "清单一律 Gitee 优先、GitHub 兜底；「自动」就是这条路，选单源时失败不回落。",

@@ -7294,10 +7294,10 @@ impl Fcmp {
             Side::Right => Side::Left,
         };
         let Some(FileView::Grid(data)) = self.file.as_ref() else {
-            return Err(tr("网格里才能这样同步").into());
+            return Err(tr("网格里才能这样同步"));
         };
         let Some((tbase, trel, tarchive)) = self.grid_target(target) else {
-            return Err(tr("找不到要写回的文件").into());
+            return Err(tr("找不到要写回的文件"));
         };
         let Some((sbase, srel, sarchive)) = self.grid_target(from) else {
             return Err(tr("找不到对照的那一侧文件").into());
