@@ -409,6 +409,9 @@ pub fn now_secs() -> i64 {
 mod tests {
     use super::*;
 
+    /// 路径分隔符跟平台走，免得断言只在 Windows 成立（Linux 上 `\\` 不是分隔符）
+    const SEP: char = std::path::MAIN_SEPARATOR;
+
     fn session(id: &str, left: &str, right: &str, updated: i64) -> Session {
         Session {
             id: id.to_string(),
@@ -600,7 +603,12 @@ mod tests {
 
     #[test]
     fn title_falls_back_to_folder_names() {
-        let mut item = session("s1", "C:\\work\\left", "C:\\work\\right", 1);
+        // 分隔符跟平台走：这三个断言在 Windows 与 Linux 上是同一件事
+        let (left, right) = (
+            format!("C:{}work{}left", SEP, SEP),
+            format!("C:{}work{}right", SEP, SEP),
+        );
+        let mut item = session("s1", &left, &right, 1);
         assert_eq!(item.title(), "left - right");
         item.name = "发布对比".to_string();
         assert_eq!(item.title(), "发布对比");
@@ -664,9 +672,10 @@ mod tests {
 
     #[test]
     fn touch_pair_adds_once_and_keeps_name_and_pin() {
+        let (left, right) = (format!("C:{}a", SEP), format!("C:{}b", SEP));
         let mut saved = Saved::default();
         assert!(
-            saved.touch_pair("C:\\a", "C:\\b", 10, Rules::default()),
+            saved.touch_pair(&left, &right, 10, Rules::default()),
             "第一次是新建"
         );
         assert_eq!(saved.sessions.len(), 1);
@@ -677,7 +686,7 @@ mod tests {
         saved.toggle_pin(&id);
 
         assert!(
-            !saved.touch_pair("C:\\a", "C:\\b", 99, Rules::default()),
+            !saved.touch_pair(&left, &right, 99, Rules::default()),
             "同一对路径不再新建"
         );
         assert_eq!(saved.sessions.len(), 1);
@@ -687,10 +696,10 @@ mod tests {
         assert_eq!(saved.sessions[0].updated, 99, "只把时间推到现在");
 
         assert!(
-            saved.touch_pair("C:\\a", "C:\\c", 50, Rules::default()),
+            saved.touch_pair(&left, &format!("C:{}c", SEP), 50, Rules::default()),
             "换一侧就是另一条"
         );
         assert_eq!(saved.sessions.len(), 2);
-        assert_eq!(saved.sessions[0].right, "C:\\b", "置顶的仍排最前");
+        assert_eq!(saved.sessions[0].right, right, "置顶的仍排最前");
     }
 }

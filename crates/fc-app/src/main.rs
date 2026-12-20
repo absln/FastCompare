@@ -23058,9 +23058,11 @@ mod tests {
     /// 会话名；改过名的照名字显示（UX-50）。
     #[test]
     fn a_file_pair_tab_is_named_after_its_files() {
+        // 分隔符跟平台走：断言的是「取文件名」，不是 Windows 的反斜杠
+        let sep = std::path::MAIN_SEPARATOR;
         let pair = Tab {
-            left: r"D:\dev\a\README.md".to_string(),
-            right: r"E:\dev\a\README.md".to_string(),
+            left: format!("D:{sep}dev{sep}a{sep}README.md"),
+            right: format!("E:{sep}dev{sep}a{sep}README.md"),
             ..Default::default()
         };
         assert_eq!(pair.title(), "README.md - README.md");
@@ -23071,7 +23073,7 @@ mod tests {
         assert_eq!(renamed.title(), "dev");
         // 只有一侧有文件时就是那一个名字，别拼出「 - 」。
         let half = Tab {
-            left: r"D:\dev\a\doc.txt".to_string(),
+            left: format!("D:{sep}dev{sep}a{sep}doc.txt"),
             ..Default::default()
         };
         assert_eq!(half.title(), "doc.txt");

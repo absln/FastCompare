@@ -353,6 +353,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // 剩余空间查询只有 Windows 有实现（非 Windows 直接跳过检查），这条断言只在 Windows 成立
+    #[cfg(windows)]
     #[test]
     fn not_enough_disk_space_is_reported_before_writing() {
         let path = temp("space.txt", b"a");
