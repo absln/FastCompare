@@ -5,7 +5,7 @@
 //! 想改一样东西得先想起来它在哪。现在统一从这一个入口进，四页装完。
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, div, px, rgb};
+use gpui::{AnyElement, Context, div, px, relative, rgb};
 
 use crate::i18n::{Lang, tr, trf, trs};
 use crate::{ACCENT, BORDER, DIM, FG, Fcmp, FIELD, PANEL, theme, update};
@@ -95,6 +95,9 @@ impl Fcmp {
             .occlude()
             .w(px(780.0))
             .h(px(520.0))
+            // 窗口被拉小的时候整块跟着缩，否则底部「关闭」会被裁掉
+            .max_w(relative(0.94))
+            .max_h(relative(0.92))
             .flex()
             .flex_col()
             .rounded(px(10.0))
