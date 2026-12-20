@@ -762,7 +762,16 @@ pub struct Sheet {
 }
 
 fn sheets(path: &Path) -> std::io::Result<Vec<Sheet>> {
-    sheets_of(open_zip(path)?)
+    sheets_of(open_zip(path)?, false)
+}
+
+/// 比内容用的严格版：计划里的工作表只要有一张读不出来就报错，而不是跳过。
+///
+/// 跳过会把「一格都没读到」变成「两边没差异」—— 那是把「看不懂」谎报成
+/// 「相同」，用户口径里最不能接受的一种错。界面侧的 `sheets` / `sheet_names`
+/// 仍然宽容（少一张表也要能看别的），只有下结论的这条走严格版。
+fn sheets_strict(path: &Path) -> std::io::Result<Vec<Sheet>> {
+    sheets_of(open_zip(path)?, true)
 }
 
 fn open_zip_bytes(bytes: &[u8]) -> std::io::Result<ZipArchive<std::io::Cursor<Vec<u8>>>> {
@@ -770,14 +779,29 @@ fn open_zip_bytes(bytes: &[u8]) -> std::io::Result<ZipArchive<std::io::Cursor<Ve
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))
 }
 
-fn sheets_of<R: Read + Seek>(mut archive: ZipArchive<R>) -> std::io::Result<Vec<Sheet>> {
+fn sheets_of<R: Read + Seek>(
+    mut archive: ZipArchive<R>,
+    strict: bool,
+) -> std::io::Result<Vec<Sheet>> {
     let shared = shared_strings(&mut archive);
     let plan = sheet_plan(&mut archive);
     let styles = styles(&mut archive);
+    if plan.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "工作簿里找不到工作表（workbook.xml / rels 读不动）",
+        ));
+    }
 
     let mut out = Vec::new();
     for (name, target) in plan {
         let Some(xml) = read_entry_opt(&mut archive, &target) else {
+            if strict {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("工作表 {name} 读不出来：{target}"),
+                ));
+            }
             continue;
         };
         let (cells, numbers) = sheet_cells(&xml, &shared, &styles);
@@ -810,7 +834,7 @@ pub fn sheet_tables(path: &Path) -> std::io::Result<Vec<(String, crate::table::T
 
 /// 同一套摊平，只是工作簿来自内存字节（未保存的逐格改动要能就地重新比较）。
 pub fn sheet_tables_bytes(bytes: &[u8]) -> std::io::Result<Vec<(String, crate::table::Table)>> {
-    Ok(tables_of(sheets_of(open_zip_bytes(bytes)?)?))
+    Ok(tables_of(sheets_of(open_zip_bytes(bytes)?, false)?))
 }
 
 fn tables_of(sheets: Vec<Sheet>) -> Vec<(String, crate::table::Table)> {
@@ -1921,8 +1945,8 @@ pub struct SheetDiff {
 
 /// Cell-by-cell comparison, aligned on `Sheet!Address`.
 pub fn xlsx_diff(left: &Path, right: &Path) -> std::io::Result<SheetDiff> {
-    let left_sheets = sheets(left)?;
-    let right_sheets = sheets(right)?;
+    let left_sheets = sheets_strict(left)?;
+    let right_sheets = sheets_strict(right)?;
 
     let mut order: Vec<String> = left_sheets.iter().map(|s| s.name.clone()).collect();
     for sheet in &right_sheets {
@@ -2167,6 +2191,24 @@ pub fn docx_text(path: &Path) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xlsx_diff_errors_instead_of_claiming_no_difference() {
+        // 一个连 workbook.xml 都没有的 zip：判不了就必须报错。
+        // 早先这里是「读不出来的表就跳过」，结果两张都读不出来时
+        // 「一格差异都没有」被当成「内容相同」——看不懂被谎报成相同。
+        let dir = tempfile::TempDir::new().unwrap();
+        let (a, b) = (dir.path().join("a.xlsx"), dir.path().join("b.xlsx"));
+        for path in [&a, &b] {
+            let mut writer = zip::ZipWriter::new(File::create(path).unwrap());
+            writer
+                .start_file("xl/styles.xml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"<styleSheet/>").unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(xlsx_diff(&a, &b).is_err());
+    }
 
     #[test]
     fn paragraphs_ignore_properties_and_expand_breaks() {
