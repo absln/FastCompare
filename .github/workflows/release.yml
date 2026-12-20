@@ -75,9 +75,20 @@ jobs:
         run: ./scripts/ci/locate-fxc.ps1
 
       # 编译 + 打包 + 出清单，和本机 `scripts/release.ps1` 完全同一条路。
+      # 失败时把日志尾巴打成注解：完整日志要登录才能下，注解匿名可读，排障不用猜。
       - name: Build and package
         shell: pwsh
-        run: ./scripts/release.ps1 -Platform ${{ matrix.platform }} -Archive ${{ matrix.archive }}
+        run: |
+          try {
+            ./scripts/release.ps1 -Platform ${{ matrix.platform }} -Archive ${{ matrix.archive }} *>&1 |
+              Tee-Object -FilePath build.log
+            if ($LASTEXITCODE -ne 0) { throw "release.ps1 退出码 $LASTEXITCODE" }
+          } catch {
+            foreach ($line in (Get-Content build.log -Tail 60 -ErrorAction SilentlyContinue)) {
+              Write-Host "::error title=build::$line"
+            }
+            throw
+          }
 
       - name: Upload archive
         uses: actions/upload-artifact@v4
