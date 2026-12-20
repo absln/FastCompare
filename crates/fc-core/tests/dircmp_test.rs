@@ -449,7 +449,7 @@ fn shallow_open_lists_folders_first_and_deep_open_fills_them() {
 #[test]
 fn files_under_lists_only_the_shared_files_of_that_subtree() {
     let (_guard, left, right) = pair();
-    let mut s = open(&left, &right, DirOptions::plain());
+    let s = open(&left, &right, DirOptions::plain());
     // 根下的清单：只算两侧都有的文件，单侧独有和目录都不进来。
     let all: Vec<String> = s.files_under("").into_iter().map(|(rel, _)| rel).collect();
     assert!(all.contains(&"same.txt".to_string()));

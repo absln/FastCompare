@@ -136,34 +136,6 @@ fn match_from(pat: &[String], path: &[&str], si: usize) -> Option<usize> {
     Some(si)
 }
 
-/// 单段通配：`*` 任意字符、`?` 单个字符，其余按字面。
-#[cfg(test)]
-fn segment_match(pat: &str, text: &str) -> bool {
-    let pat: Vec<char> = pat.chars().collect();
-    let text: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star: Option<(usize, usize)> = None;
-    while ti < text.len() {
-        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == text[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < pat.len() && pat[pi] == '*' {
-            star = Some((pi, ti));
-            pi += 1;
-        } else if let Some((sp, st)) = star {
-            pi = sp + 1;
-            ti = st + 1;
-            star = Some((sp, st + 1));
-        } else {
-            return false;
-        }
-    }
-    while pi < pat.len() && pat[pi] == '*' {
-        pi += 1;
-    }
-    pi == pat.len()
-}
-
 /// 同上，但忽略大小写、且常见路径**一次分配都没有**（`keeps` 每个条目都要调它）。
 ///
 /// - 全 ASCII（99% 的路径）走字节 + `eq_ignore_ascii_case`，不建字符数组；

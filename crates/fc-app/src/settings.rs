@@ -421,20 +421,16 @@ impl Fcmp {
             );
         }
 
-        let (text, busy, available) = match &self.update.status {
-            update::Status::Idle => (
-                tr("还没检查过；点「检查更新」看看有没有新版本"),
-                false,
-                false,
-            ),
-            update::Status::Checking => (tr("正在检查更新…"), true, false),
-            update::Status::UpToDate => (
-                trf(format!("已是最新版本 {}", update::APP_VERSION)),
-                false,
-                false,
-            ),
+        // 有新版本时「检查更新」让位给「下载并安装」，这里统一问 Status 要这个判断。
+        let available = self.update.status.is_available();
+        let (text, busy) = match &self.update.status {
+            update::Status::Idle => (tr("还没检查过；点「检查更新」看看有没有新版本"), false),
+            update::Status::Checking => (tr("正在检查更新…"), true),
+            update::Status::UpToDate => {
+                (trf(format!("已是最新版本 {}", update::APP_VERSION)), false)
+            }
             update::Status::Available(version) => {
-                (trf(format!("有新版本 {version} 可以安装")), false, true)
+                (trf(format!("有新版本 {version} 可以安装")), false)
             }
             update::Status::Downloading => (
                 match self.update.percent {
@@ -442,12 +438,11 @@ impl Fcmp {
                     None => tr("正在下载新版本…"),
                 },
                 true,
-                false,
             ),
             update::Status::Installed(version) => {
-                (trf(format!("{version} 已装好，正在重启")), true, false)
+                (trf(format!("{version} 已装好，正在重启")), true)
             }
-            update::Status::Failed(error) => (trf(format!("检查失败：{error}")), false, false),
+            update::Status::Failed(error) => (trf(format!("检查失败：{error}")), false),
         };
 
         let mut actions = div().flex().flex_row().gap_2().child(cfg_button(

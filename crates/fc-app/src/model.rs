@@ -68,12 +68,6 @@ pub struct TreeRow {
     /// 修改时间（毫秒），目录视图的「修改时间」列用。
     pub left_mtime: Option<i64>,
     pub right_mtime: Option<i64>,
-    /// CRC 档算出来的校验值（十六进制显示，没校验过就是空）。
-    pub left_crc: Option<u32>,
-    pub right_crc: Option<u32>,
-    /// SHA 档算出来的摘要前缀（8 位十六进制），和 CRC 共用「摘要」列。
-    pub left_sha: Option<String>,
-    pub right_sha: Option<String>,
     /// A folder that is currently expanded.
     pub open: bool,
     /// Direct children on either side, used as the "N 项" hint.
@@ -108,10 +102,6 @@ fn walk(session: &mut DirSession, expanded: &HashSet<String>, rel: &str, out: &m
             right_size: node.right_size,
             left_mtime: node.left_mtime,
             right_mtime: node.right_mtime,
-            left_crc: node.left_crc,
-            right_crc: node.right_crc,
-            left_sha: node.left_sha,
-            right_sha: node.right_sha,
             open,
             children: node.children,
         });
@@ -163,10 +153,6 @@ fn flat_walk(session: &mut DirSession, dir: &str, out: &mut Vec<TreeRow>) {
                 right_size: node.right_size,
                 left_mtime: node.left_mtime,
                 right_mtime: node.right_mtime,
-                left_crc: node.left_crc,
-                right_crc: node.right_crc,
-                left_sha: node.left_sha,
-                right_sha: node.right_sha,
                 open: false,
                 children: node.children,
             });

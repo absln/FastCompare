@@ -451,10 +451,6 @@ mod tests {
             right_size: right,
             left_mtime: mtime,
             right_mtime: mtime,
-            left_crc: None,
-            right_crc: None,
-            left_sha: None,
-            right_sha: None,
             open: false,
             children: 0,
         }

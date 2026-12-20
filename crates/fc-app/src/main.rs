@@ -22944,10 +22944,6 @@ mod tests {
             right_size: Some(1),
             left_mtime: None,
             right_mtime: None,
-            left_crc: None,
-            right_crc: None,
-            left_sha: None,
-            right_sha: None,
             open: false,
             children: 0,
         }
@@ -22999,10 +22995,6 @@ mod tests {
             right_size: Some(1),
             left_mtime: Some(0),
             right_mtime: Some(0),
-            left_crc: None,
-            right_crc: None,
-            left_sha: None,
-            right_sha: None,
             open: false,
             children: 0,
         }
