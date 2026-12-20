@@ -13,14 +13,14 @@
 //! 每个用例跑三遍取中位数；目录与 CRC 用例会自己在临时目录里造数据，跑完删掉。
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use fc_core::diff::{diff_slices, DiffOptions};
+use fc_core::DirOptions;
+use fc_core::diff::{DiffOptions, diff_slices};
 use fc_core::dircmp;
 use fc_core::dirdiff::ContentMode;
-use fc_core::DirOptions;
 
 /// 一条用例的结果：名称、中位耗时（毫秒）、一句人话说明。
 struct Case {

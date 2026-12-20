@@ -1334,7 +1334,9 @@ mod tests {
         let paths: Vec<&str> = side.rows.iter().map(|row| row.path.as_str()).collect();
         assert_eq!(
             paths,
-            vec!["", ".name", ".price", ".tags", ".tags[0]", ".tags[1]", ".ok"]
+            vec![
+                "", ".name", ".price", ".tags", ".tags[0]", ".tags[1]", ".ok"
+            ]
         );
         // 根是容器行，值列为空，类型列报项数。
         assert_eq!(side.rows[0].kind, "对象 · 4 项");

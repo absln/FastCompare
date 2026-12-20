@@ -8,7 +8,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, div, px, relative, rgb};
 
 use crate::i18n::{Lang, tr, trf, trs};
-use crate::{ACCENT, BORDER, DIM, FG, Fcmp, FIELD, PANEL, theme, update};
+use crate::{ACCENT, BORDER, DIM, FG, FIELD, Fcmp, PANEL, theme, update};
 
 /// 设置窗左侧的分类
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -58,7 +58,13 @@ impl Fcmp {
         let tab = self.settings_tab;
 
         // 左列分类
-        let mut nav = div().flex().flex_col().gap_1().w(px(150.0)).flex_shrink_0().p_3();
+        let mut nav = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(px(150.0))
+            .flex_shrink_0()
+            .p_3();
         for item in SettingsTab::ALL {
             let on = item == tab;
             nav = nav.child(
@@ -201,8 +207,11 @@ impl Fcmp {
     /// 常规：界面语言 + 明暗主题
     fn cfg_general(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let current = crate::i18n::lang();
-        let lang_buttons = div().flex().flex_row().gap_1().children(Lang::all().into_iter().map(
-            |lang| {
+        let lang_buttons = div()
+            .flex()
+            .flex_row()
+            .gap_1()
+            .children(Lang::all().into_iter().map(|lang| {
                 let on = lang == current;
                 div()
                     .id(gpui::SharedString::from(format!("cfg-lang-{}", lang.key())))
@@ -222,24 +231,35 @@ impl Fcmp {
                         this.persist();
                         cx.notify();
                     }))
-            },
-        ));
+            }));
 
         let light = theme::is_light();
         let theme_buttons = div()
             .flex()
             .flex_row()
             .gap_1()
-            .child(cfg_choice("cfg-theme-dark", trs("暗色"), !light, cx, |this, cx| {
-                if theme::is_light() {
-                    this.toggle_theme(cx);
-                }
-            }))
-            .child(cfg_choice("cfg-theme-light", trs("明色"), light, cx, |this, cx| {
-                if !theme::is_light() {
-                    this.toggle_theme(cx);
-                }
-            }));
+            .child(cfg_choice(
+                "cfg-theme-dark",
+                trs("暗色"),
+                !light,
+                cx,
+                |this, cx| {
+                    if theme::is_light() {
+                        this.toggle_theme(cx);
+                    }
+                },
+            ))
+            .child(cfg_choice(
+                "cfg-theme-light",
+                trs("明色"),
+                light,
+                cx,
+                |this, cx| {
+                    if !theme::is_light() {
+                        this.toggle_theme(cx);
+                    }
+                },
+            ));
 
         div()
             .flex()
@@ -285,9 +305,17 @@ impl Fcmp {
         }
 
         let (text, busy, available) = match &self.update.status {
-            update::Status::Idle => (tr("还没检查过；点「检查更新」看看有没有新版本"), false, false),
+            update::Status::Idle => (
+                tr("还没检查过；点「检查更新」看看有没有新版本"),
+                false,
+                false,
+            ),
             update::Status::Checking => (tr("正在检查更新…"), true, false),
-            update::Status::UpToDate => (trf(format!("已是最新版本 {}", update::APP_VERSION)), false, false),
+            update::Status::UpToDate => (
+                trf(format!("已是最新版本 {}", update::APP_VERSION)),
+                false,
+                false,
+            ),
             update::Status::Available(version) => {
                 (trf(format!("有新版本 {version} 可以安装")), false, true)
             }
@@ -299,17 +327,21 @@ impl Fcmp {
                 true,
                 false,
             ),
-            update::Status::Installed(version) => (trf(format!("{version} 已装好，正在重启")), true, false),
+            update::Status::Installed(version) => {
+                (trf(format!("{version} 已装好，正在重启")), true, false)
+            }
             update::Status::Failed(error) => (trf(format!("检查失败：{error}")), false, false),
         };
 
-        let mut actions = div()
-            .flex()
-            .flex_row()
-            .gap_2()
-            .child(cfg_button("cfg-check", trs("检查更新"), !busy && !available, cx, |this, cx| {
+        let mut actions = div().flex().flex_row().gap_2().child(cfg_button(
+            "cfg-check",
+            trs("检查更新"),
+            !busy && !available,
+            cx,
+            |this, cx| {
                 this.start_update_check(true, cx);
-            }));
+            },
+        ));
         if available {
             actions = actions.child(cfg_button(
                 "cfg-install",
@@ -326,7 +358,10 @@ impl Fcmp {
             .gap_4()
             .child(cfg_row(
                 trs("当前版本"),
-                div().text_sm().text_color(rgb(FG)).child(update::APP_VERSION.to_string()),
+                div()
+                    .text_sm()
+                    .text_color(rgb(FG))
+                    .child(update::APP_VERSION.to_string()),
             ))
             .child(cfg_row(trs("更新源"), seg))
             .child(
@@ -345,29 +380,26 @@ impl Fcmp {
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(FG))
-                    .child(tr("键位一栏在首页右半边：点一下再按新组合键就能改，改过的会记进会话文件。")),
-            )
+            .child(div().text_sm().text_color(rgb(FG)).child(tr(
+                "键位一栏在首页右半边：点一下再按新组合键就能改，改过的会记进会话文件。",
+            )))
             .child(
                 div()
                     .text_sm()
                     .text_color(rgb(DIM))
                     .child(tr("想一次看全所有键位，打开完整键位表（F1）。")),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(cfg_button("cfg-keys-open", trs("打开完整键位表"), true, cx, |this, cx| {
-                        this.show_settings = false;
-                        this.help_open = true;
-                        cx.notify();
-                    })),
-            )
+            .child(div().flex().flex_row().gap_2().child(cfg_button(
+                "cfg-keys-open",
+                trs("打开完整键位表"),
+                true,
+                cx,
+                |this, cx| {
+                    this.show_settings = false;
+                    this.help_open = true;
+                    cx.notify();
+                },
+            )))
             .into_any_element()
     }
 
@@ -392,7 +424,10 @@ impl Fcmp {
             )
             .child(cfg_row(
                 trs("版本"),
-                div().text_sm().text_color(rgb(FG)).child(update::APP_VERSION.to_string()),
+                div()
+                    .text_sm()
+                    .text_color(rgb(FG))
+                    .child(update::APP_VERSION.to_string()),
             ))
             .child(cfg_row(
                 trs("许可"),
@@ -426,7 +461,13 @@ fn cfg_row(label: &'static str, control: impl IntoElement) -> AnyElement {
         .justify_between()
         .gap_4()
         .min_h(px(32.0))
-        .child(div().flex_shrink_0().text_sm().text_color(rgb(FG)).child(label))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_sm()
+                .text_color(rgb(FG))
+                .child(label),
+        )
         .child(control)
         .into_any_element()
 }

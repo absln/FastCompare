@@ -17,12 +17,12 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use flate2::Compression;
 use tempfile::{NamedTempFile, TempPath};
 
-use crate::archive::{archive_step, persist_temp, ArchiveProgressFn};
+use crate::archive::{ArchiveProgressFn, archive_step, persist_temp};
 use crate::dirdiff::{ManifestEntry, Source};
 
 const BLOCK: usize = 512;
@@ -163,11 +163,7 @@ fn discard<R: Read>(reader: &mut R, pos: &mut u64, bytes: u64) -> io::Result<()>
 
 fn padding(size: u64) -> u64 {
     let rest = size % BLOCK as u64;
-    if rest == 0 {
-        0
-    } else {
-        BLOCK as u64 - rest
-    }
+    if rest == 0 { 0 } else { BLOCK as u64 - rest }
 }
 
 fn read_payload<R: Read>(reader: &mut R, pos: &mut u64, size: u64) -> io::Result<String> {

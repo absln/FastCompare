@@ -4,9 +4,9 @@
 use std::io::Write;
 use std::path::Path;
 
-use fc_core::diff::{diff_files, DiffOptions, WsPolicy};
-use fc_core::streamdiff::{diff_scans, probe, LineReader, Pair, Probe, Scan};
 use fc_core::TextFile;
+use fc_core::diff::{DiffOptions, WsPolicy, diff_files};
+use fc_core::streamdiff::{LineReader, Pair, Probe, Scan, diff_scans, probe};
 
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
     let path = dir.join(name);

@@ -314,12 +314,16 @@ fn empty_directories_survive_a_zip_rewrite() {
             (entry.name().to_string(), entry.is_dir())
         })
         .collect();
-    assert!(names
-        .iter()
-        .any(|(name, dir)| name.trim_end_matches('/') == "empty" && *dir));
-    assert!(names
-        .iter()
-        .any(|(name, dir)| name.trim_end_matches('/') == "empty/nested" && *dir));
+    assert!(
+        names
+            .iter()
+            .any(|(name, dir)| name.trim_end_matches('/') == "empty" && *dir)
+    );
+    assert!(
+        names
+            .iter()
+            .any(|(name, dir)| name.trim_end_matches('/') == "empty/nested" && *dir)
+    );
 }
 
 #[test]
@@ -340,12 +344,16 @@ fn empty_directories_survive_a_rar_rewrite() {
     .unwrap();
 
     let members = rar_members(&path);
-    assert!(members
-        .iter()
-        .any(|(name, body)| name == "empty" && body.is_none()));
-    assert!(members
-        .iter()
-        .any(|(name, body)| name == "empty/nested" && body.is_none()));
+    assert!(
+        members
+            .iter()
+            .any(|(name, body)| name == "empty" && body.is_none())
+    );
+    assert!(
+        members
+            .iter()
+            .any(|(name, body)| name == "empty/nested" && body.is_none())
+    );
 }
 
 /// A directory member holds no bytes, so reading a `.rar` back as a tree used
@@ -398,12 +406,16 @@ fn empty_directories_survive_a_sevenz_rewrite() {
     .unwrap();
 
     let members = sevenz_members(&path);
-    assert!(members
-        .iter()
-        .any(|(name, body)| name == "empty" && body.is_none()));
-    assert!(members
-        .iter()
-        .any(|(name, body)| name == "empty/nested" && body.is_none()));
+    assert!(
+        members
+            .iter()
+            .any(|(name, body)| name == "empty" && body.is_none())
+    );
+    assert!(
+        members
+            .iter()
+            .any(|(name, body)| name == "empty/nested" && body.is_none())
+    );
 }
 
 /// Rewriting a container must carry forward the directory members it already

@@ -20,11 +20,11 @@ use std::path::{Path, PathBuf};
 use similar::algorithms::Algorithm;
 use similar::capture_diff_slices;
 
+use crate::FileInfo;
 use crate::detect;
-use crate::diff::{hunkify, DiffOptions, DiffResult, Hunk, Stats, Tag, WsPolicy};
+use crate::diff::{DiffOptions, DiffResult, Hunk, Stats, Tag, WsPolicy, hunkify};
 use crate::error::{Error, Result};
 use crate::textfile::Eol;
-use crate::FileInfo;
 
 /// Lines between two recorded byte offsets. Re-reading a window therefore
 /// skips at most this many lines, which is nothing next to the I/O saved.

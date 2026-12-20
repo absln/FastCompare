@@ -356,7 +356,10 @@ mod tests {
         assert!(plist.contains("<key>NSServices</key>"));
         assert!(plist.contains("com.apple.finder"));
         assert!(plist.contains(PICK_LEGEND));
-        let wflow = macos_workflow("/Applications/FastCompare.app/Contents/MacOS/FastCompare", "--left");
+        let wflow = macos_workflow(
+            "/Applications/FastCompare.app/Contents/MacOS/FastCompare",
+            "--left",
+        );
         assert!(wflow.contains("Run Shell Script"));
         assert!(wflow.contains("--left"));
         assert!(wflow.contains("<key>InputUUID</key>"));

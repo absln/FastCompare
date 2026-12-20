@@ -1,10 +1,10 @@
 use std::fs;
 use std::io::Write;
 
-use fc_core::dirdiff::{
-    compare_dirs, compare_sources, open_source, DirOptions, ManifestEntry, Source, Status,
-};
 use fc_core::DirReport;
+use fc_core::dirdiff::{
+    DirOptions, ManifestEntry, Source, Status, compare_dirs, compare_sources, open_source,
+};
 
 fn report(left: &std::path::Path, right: &std::path::Path) -> DirReport {
     compare_dirs(left, right, &DirOptions::plain()).expect("compare should succeed")

@@ -4,9 +4,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use fc_core::archive::{archive_format, update_archive_entries, ArchiveFormat};
+use fc_core::archive::{ArchiveFormat, archive_format, update_archive_entries};
 use fc_core::tarsource;
-use fc_core::{compare_dirs, DirOptions, DirStatus};
+use fc_core::{DirOptions, DirStatus, compare_dirs};
 
 fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("fcmp-tar-{tag}-{}", std::process::id()));
@@ -98,8 +98,8 @@ fn replaces_and_removes_members() {
 
 #[test]
 fn gzip_payload_is_read_through() {
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
 
     let dir = scratch("gz");
     let plain = dir.join("plain.tar");
@@ -131,8 +131,8 @@ fn gzip_payload_is_read_through() {
 
 #[test]
 fn a_plain_gzip_file_is_rejected_with_a_clear_message() {
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
 
     let dir = scratch("notatar");
     let gz = dir.join("single.txt.gz");
@@ -160,9 +160,11 @@ fn long_names_survive_the_round_trip() {
 
     assert_eq!(read_member(&tar, &long), "deep");
     let listed = rels(&tar);
-    assert!(listed
-        .iter()
-        .any(|(rel, is_dir, _)| rel == &long && !is_dir));
+    assert!(
+        listed
+            .iter()
+            .any(|(rel, is_dir, _)| rel == &long && !is_dir)
+    );
 }
 
 #[test]

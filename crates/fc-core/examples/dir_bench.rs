@@ -7,13 +7,13 @@
 //! 输出三行：`open` 多久、展开根一层多久、展开第一个子目录多久；后两项各跑两遍，
 //! 第二遍是「同一层再看一次」——界面每重绘一次就会这么调一次。
 
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use fc_core::DirOptions;
 use fc_core::dircmp;
 use fc_core::dirdiff::ContentMode;
-use fc_core::DirOptions;
 
 fn main() {
     let mut args = std::env::args().skip(1);

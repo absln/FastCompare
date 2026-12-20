@@ -8,12 +8,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use fc_core::dircmp;
 use fc_core::dirdiff::{self, DirOptions};
-use fc_core::fsutil::{for_fs, MAX_DEPTH};
+use fc_core::fsutil::{MAX_DEPTH, for_fs};
 
 /// A single chain `root/d0/d1/.../d{levels-1}` with one file at the bottom.
 /// Built through the verbatim path form so it works past `MAX_PATH`.

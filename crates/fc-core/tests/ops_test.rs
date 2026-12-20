@@ -210,7 +210,7 @@ fn zip_subtree_can_be_replaced_in_one_pass() {
 
 #[test]
 fn archive_writer_detection_covers_zip_rar_and_7z() {
-    use fc_core::archive::{archive_format, ArchiveFormat};
+    use fc_core::archive::{ArchiveFormat, archive_format};
     use std::path::Path;
 
     assert_eq!(archive_format(Path::new("x.zip")), Some(ArchiveFormat::Zip));

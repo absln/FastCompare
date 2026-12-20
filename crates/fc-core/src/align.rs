@@ -13,7 +13,7 @@
 
 use serde::Serialize;
 use similar::algorithms::Algorithm;
-use similar::{capture_diff_slices, DiffOp};
+use similar::{DiffOp, capture_diff_slices};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

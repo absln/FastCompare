@@ -140,7 +140,10 @@ pub fn check() -> Result<Option<String>, String> {
     // 两份清单都读不到，最后再问一次 GitHub 的 REST API：老仓库（还没产清单）只有这条路。
     match check_github_api() {
         Ok(found) => Ok(found),
-        Err(api_error) => Err(format!("清单源：{}；GitHub API：{api_error}", errors.join("；"))),
+        Err(api_error) => Err(format!(
+            "清单源：{}；GitHub API：{api_error}",
+            errors.join("；")
+        )),
     }
 }
 

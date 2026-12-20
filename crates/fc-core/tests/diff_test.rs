@@ -1,6 +1,6 @@
 use std::fs;
 
-use fc_core::diff::{diff_slices, DiffOptions, Tag, WsPolicy};
+use fc_core::diff::{DiffOptions, Tag, WsPolicy, diff_slices};
 use fc_core::{Error, TextFile};
 use tempfile::tempdir;
 
