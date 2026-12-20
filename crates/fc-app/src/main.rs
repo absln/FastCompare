@@ -8040,6 +8040,10 @@ impl Fcmp {
     }
 
     /// 表格改动只留在内存（`grid_bytes`）：不碰盘、可撤销，Ctrl+S 才写回。
+    ///
+    /// 8 个参数确实多，但都是「写哪一侧 / 写到哪 / 写什么 / 写完怎么记账」的直陈；
+    /// 拆成结构体只是把同一批字段搬个家，等真要再加参数时再拆。
+    #[allow(clippy::too_many_arguments)]
     fn commit_grid_bytes(
         &mut self,
         target: Side,
@@ -10049,7 +10053,7 @@ impl Fcmp {
             .enumerate()
             .min_by_key(|(_, band)| gap_to(band))
             .map(|(at, band)| (at, *band))
-            .expect(trs("bands 非空"));
+            .unwrap_or_else(|| panic!("{}", trs("bands 非空")));
         self.line_focus = band.start;
         self.line_scroll
             .scroll_to_item(self.item_ix(band.start), ScrollStrategy::Top);
@@ -10585,7 +10589,7 @@ impl Fcmp {
                 .rev()
                 .copied()
                 .find(|(_, no)| *no < cur)
-                .unwrap_or(*lines.last().expect(trs("非空"))),
+                .unwrap_or_else(|| *lines.last().unwrap_or_else(|| panic!("{}", trs("非空")))),
             (_, None) => lines[0],
         };
         let (target_side, target) = target;
@@ -20380,7 +20384,9 @@ impl Fcmp {
                 };
                 return blank.child(div().flex_1()).into_any_element();
             };
-            let line = entry.expect(trs("上面已经确认这一侧有行")).1;
+            let line = entry
+                .unwrap_or_else(|| panic!("{}", trs("上面已经确认这一侧有行")))
+                .1;
             // 表头行：底色压深一档、字色提亮，数据行保持原样。
             let header = is_header_no(Some(no));
             let (bg, fg) = if header {
