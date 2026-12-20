@@ -1334,12 +1334,11 @@ impl DirSession {
                         } else {
                             Status::Different
                         };
-                        if same {
-                            if let (Some(x), Some(y)) = (a.mtime, b.mtime) {
-                                if (x - y).abs() > MINOR_TOLERANCE_MS {
-                                    minor = true;
-                                }
-                            }
+                        if same
+                            && let (Some(x), Some(y)) = (a.mtime, b.mtime)
+                            && (x - y).abs() > MINOR_TOLERANCE_MS
+                        {
+                            minor = true;
                         }
                     }
                     (Some(_), Some(_)) => {
@@ -1527,15 +1526,14 @@ fn same_and_crc(
         return Some((text_same(left, right, cancel).unwrap_or(false), None));
     }
     // 缓存里两侧都有现成的校验值：一个字节都不读。
-    if let Some(cache) = cache {
-        if let Ok(mut guard) = cache.lock() {
-            if let (Some(a), Some(b)) = (
-                guard.lookup(left, lsize, lmtime),
-                guard.lookup(right, rsize, rmtime),
-            ) {
-                return Some((a == b, Some((a, b))));
-            }
-        }
+    if let Some(cache) = cache
+        && let Ok(mut guard) = cache.lock()
+        && let (Some(a), Some(b)) = (
+            guard.lookup(left, lsize, lmtime),
+            guard.lookup(right, rsize, rmtime),
+        )
+    {
+        return Some((a == b, Some((a, b))));
     }
     let mut a = fs::File::open(left).ok()?;
     let mut b = fs::File::open(right).ok()?;
