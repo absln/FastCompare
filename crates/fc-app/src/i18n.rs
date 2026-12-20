@@ -2267,29 +2267,26 @@ mod tests {
             } else {
                 None
             };
-            match start {
-                Some(mut j) => {
-                    let mut raw = String::new();
-                    while j < chars.len() {
-                        let c = chars[j];
-                        if c == '\\' {
-                            raw.push(c);
-                            if j + 1 < chars.len() {
-                                raw.push(chars[j + 1]);
-                            }
-                            j += 2;
-                            continue;
-                        }
-                        if c == '"' {
-                            break;
-                        }
+            if let Some(mut j) = start {
+                let mut raw = String::new();
+                while j < chars.len() {
+                    let c = chars[j];
+                    if c == '\\' {
                         raw.push(c);
-                        j += 1;
+                        if j + 1 < chars.len() {
+                            raw.push(chars[j + 1]);
+                        }
+                        j += 2;
+                        continue;
                     }
-                    out.push(unescape(&raw));
-                    i = j;
+                    if c == '"' {
+                        break;
+                    }
+                    raw.push(c);
+                    j += 1;
                 }
-                None => {}
+                out.push(unescape(&raw));
+                i = j;
             }
             i += 1;
         }

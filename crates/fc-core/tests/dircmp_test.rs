@@ -761,7 +761,25 @@ fn smart_mode_still_reports_real_word_and_excel_edits() {
     );
     let page = root(&mut s);
     assert_eq!(by_name(&page, "memo.docx").status, Status::Different);
-    assert_eq!(by_name(&page, "plan.xlsx").status, Status::Different);
+    // plan.xlsx 一侧是 42、一侧是 43：判成「相同」说明单元格压根没读到。断言消息里把
+    // xlsx_diff 的账目一起带上 —— 非 Windows 的 CI 日志读不到，只能靠注解里的这行。
+    let xlsx = by_name(&page, "plan.xlsx").status;
+    if xlsx != Status::Different {
+        let detail = fc_core::xlsx_diff(&left.join("plan.xlsx"), &right.join("plan.xlsx"))
+            .map(|diff| {
+                format!(
+                    "sheets={:?} cells={} different={} left_only={} right_only={} truncated={}",
+                    diff.sheets,
+                    diff.cells.len(),
+                    diff.different,
+                    diff.left_only,
+                    diff.right_only,
+                    diff.truncated
+                )
+            })
+            .unwrap_or_else(|err| format!("xlsx_diff 报错：{err}"));
+        panic!("plan.xlsx 判成 {xlsx:?}；{detail}");
+    }
 }
 
 /// pptx 不在「按格式比内容」的范围里：只按字节比。同一个包换个压缩方式就得算差异
