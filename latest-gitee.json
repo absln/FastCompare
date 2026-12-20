@@ -2,13 +2,13 @@
   "schema": 1,
   "releases": [
     {
-      "version": "0.1.2",
-      "date": "2026-12-20T03:33:40Z",
+      "version": "0.1.3",
+      "date": "2026-12-20T05:46:35Z",
       "assets": [
         {
-          "name": "FastCompare-0.1.2-windows-x64.zip",
-          "url": "https://gitee.com/absln/fastcompare/releases/download/v0.1.2/FastCompare-0.1.2-windows-x64.zip",
-          "digest": "sha256:572a16295929af81fe3c761c9c2589c2b4750930a79420fd7a37375d7fbb15c8"
+          "name": "FastCompare-0.1.3-windows-x64.zip",
+          "url": "https://gitee.com/absln/fastcompare/releases/download/v0.1.3/FastCompare-0.1.3-windows-x64.zip",
+          "digest": "sha256:49e3755c5c75c9d8b114b916424300a82f9341ac31573386c9f8c0aa8eb01f04"
         }
       ]
     }
