@@ -49,11 +49,20 @@ jobs:
           fi
       - name: test
         shell: bash
+        # 和 clippy 一个道理：测试挂了也把「哪个用例挂了」发成注解，否则只能看到退出码。
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            cargo test --workspace
-          else
-            cargo test -p fc-core -p fcmp
+          set +e
+          set +o pipefail
+          if [ "$RUNNER_OS" = "Windows" ]; then pkgs="--workspace"; else pkgs="-p fc-core -p fcmp"; fi
+          cargo test $pkgs > test.log 2>&1
+          status=$?
+          echo "test 退出码 $status"
+          if [ "$status" -ne 0 ]; then
+            grep -E "(^test .* FAILED|^failures:|^---- |panicked at|^error)" test.log | head -n 10 | while IFS= read -r line; do
+              echo "::error title=test::${line}"
+            done
+            tail -n 40 test.log
+            exit "$status"
           fi
       # 依赖安全核查：归档/解码类库（zip、sevenz-rust、rar-reader、image 等）是长期
       # 维护面，CVE 会持续冒出来。这一步只做「报告」不阻断合并（continue-on-error），

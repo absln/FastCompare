@@ -7300,7 +7300,7 @@ impl Fcmp {
             return Err(tr("找不到要写回的文件"));
         };
         let Some((sbase, srel, sarchive)) = self.grid_target(from) else {
-            return Err(tr("找不到对照的那一侧文件").into());
+            return Err(tr("找不到对照的那一侧文件"));
         };
         let tname = if trel.is_empty() {
             tbase.clone()
@@ -7324,7 +7324,7 @@ impl Fcmp {
                 right_sheet
             };
             if sheet.trim().is_empty() {
-                return Err(tr("这一侧是分隔符文本，工作表名是空的").into());
+                return Err(tr("这一侧是分隔符文本，工作表名是空的"));
             }
             let mut cells: Vec<(String, String)> = Vec::new();
             let mut bytes = 0u64;
@@ -8927,7 +8927,10 @@ impl Fcmp {
             cx.notify();
             return false;
         }
-        let run = self.archive_run.take().expect(trs("run 刚检查过"));
+        let run = self
+            .archive_run
+            .take()
+            .unwrap_or_else(|| panic!("{}", trs("run 刚检查过")));
         let outcome = run
             .outcome
             .lock()
