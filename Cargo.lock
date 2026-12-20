@@ -1492,7 +1492,7 @@ checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
 
 [[package]]
 name = "fc-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "bincode",
  "chardetng",
@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "fcmp"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "clap",
  "fc-core",
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "fcmp-gpui"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "fc-core",
  "gpui",
