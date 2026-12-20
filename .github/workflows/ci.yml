@@ -1,8 +1,19 @@
 name: ci
 
+# 三款应用（FastCompare / DbGlass / MarkDocs）共用这一份，差异只在下面的 env。
+# 改动请三仓库一起同步：这是"同一套基础架构"的约定之一，契约见 docs/RELEASE.md。
+
 on:
   push:
   pull_request:
+
+env:
+  # ===== 各仓库只改这一段 =====
+  APP: FastCompare
+  EXE: target/release/FastCompare.exe   # release 闸门检查的产物
+  MIN_MB: '5'                           # 产物体积下限，防止图标/资源没编进去
+  LINUX_PKGS: '-p fc-core -p fcmp'      # Linux 腿跑的 crate（GUI 壳要 GTK/objc，跑不了）
+  # ==========================
 
 jobs:
   rust:
@@ -11,10 +22,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS 的 GPUI 壳还要 Objective-C 那套依赖，发布也不出 mac 包，先不收进矩阵
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # 不写 toolchain 版本：读仓库根的 rust-toolchain.toml（三个仓库同一版 1.100.1）
+      - uses: dtolnay/rust-toolchain@master
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -26,17 +39,15 @@ jobs:
         run: ./scripts/ci/locate-fxc.ps1
       - name: fmt
         run: cargo fmt --all -- --check
-      # fc-app 是 GPUI 桌面壳，发布只出 Windows 包；它在 Linux / macOS 上要 GTK、Objective-C
-      # 那套系统库（rfd 的 build script 直接失败），所以非 Windows 只跑引擎与 CLI。
+      # Actions 的完整日志要登录（或 token）才能下载，参数里没有 token 的机器只能看到
+      # 「clippy 失败、退出码 101」。所以把最前面的几条错误转成注解发出去——注解能通过
+      # check-runs API 匿名读到，排障时不用再猜是哪条 lint。
       - name: clippy
         shell: bash
-        # Actions 的完整日志要登录（或 token）才能下载，参数里没有 token 的机器只能看到
-        # 「clippy 失败、退出码 101」。所以这里把最前面的几条错误转成注解发出去——注解能
-        # 通过 check-runs API 匿名读到，排障时不用再猜是哪条 lint。
         run: |
           set +e
           set +o pipefail
-          if [ "$RUNNER_OS" = "Windows" ]; then pkgs="--workspace"; else pkgs="-p fc-core -p fcmp"; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then pkgs="--workspace"; else pkgs="$LINUX_PKGS"; fi
           cargo clippy $pkgs --all-targets --message-format=short -- -D warnings > clippy.log 2>&1
           status=$?
           echo "clippy 退出码 $status，日志 $(wc -l < clippy.log) 行"
@@ -53,7 +64,7 @@ jobs:
         run: |
           set +e
           set +o pipefail
-          if [ "$RUNNER_OS" = "Windows" ]; then pkgs="--workspace"; else pkgs="-p fc-core -p fcmp"; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then pkgs="--workspace"; else pkgs="$LINUX_PKGS"; fi
           cargo test $pkgs > test.log 2>&1
           status=$?
           echo "test 退出码 $status"
@@ -64,9 +75,8 @@ jobs:
             tail -n 40 test.log
             exit "$status"
           fi
-      # 依赖安全核查：归档/解码类库（zip、sevenz-rust、rar-reader、image 等）是长期
-      # 维护面，CVE 会持续冒出来。这一步只做「报告」不阻断合并（continue-on-error），
-      # 免得一条上游 advisory 把所有人的 PR 卡死；发现高危再人工升级并补回归。
+      # 依赖安全核查：只做「报告」不阻断合并（continue-on-error），免得一条上游 advisory
+      # 把所有人的 PR 卡死；发现高危再人工升级并补回归。
       - name: audit
         continue-on-error: true
         run: |
@@ -79,9 +89,9 @@ jobs:
         shell: pwsh
         run: |
           cargo build --release
-          $exe = 'target/release/FastCompare.exe'
+          $exe = $env:EXE
           if (-not (Test-Path $exe)) { throw "release 产物缺失：$exe" }
           $mb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
-          if ($mb -lt 5) { throw "产物体积异常：$mb MB" }
+          if ($mb -lt [double]$env:MIN_MB) { throw "产物体积异常：$mb MB" }
           $sha = (Get-FileHash $exe -Algorithm SHA256).Hash
           Write-Host "release ok：$mb MB  SHA256 $sha"

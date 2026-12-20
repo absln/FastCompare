@@ -1,14 +1,14 @@
 name: release
 
-# 打 tag（v0.1.1 这种）就出包并发 release；手动跑一次只留 artifact，不发布。
+# 打 tag（v0.1.4 这种）就出包并发 release；手动跑一次只留 artifact，不发布。
 #
-# 产物：FastCompare-<ver>-windows-x64.zip（含两个 exe、右键脚本、使用说明）+ latest.json
-# 清单里资产名带 windows-x64，客户端靠这个子串认领自己那一份，sha256 边下边校验。
+# 三款应用（FastCompare / DbGlass / MarkDocs）共用这一套结构：
+#   build  —— 在 runner 上调 scripts/release.ps1，编译 + 打包 + 出清单，产物传 artifact
+#   publish —— 校 tag 与版本一致 → 发 GitHub Release → 把清单提交回默认分支
+# 差异只在下面的 env 和 DB 侧的镜像作业里，契约见 docs/RELEASE.md。
 #
-# 打包逻辑写在 scripts/release.ps1 里（本地同一条命令），workflow 只负责调用与发布，
+# 打包逻辑全在 scripts/release.ps1 里（本地同一条命令），workflow 只负责调用与发布，
 # 这样 YAML 里没有大段 PowerShell，排查起来也只需盯一个脚本。
-#
-# 只做 Windows x64：Linux / macOS 的 GPUI 依赖与桌面集成还没在这条流水线上验过。
 
 on:
   push:
@@ -17,6 +17,12 @@ on:
 
 permissions:
   contents: write
+
+env:
+  # ===== 各仓库只改这一段 =====
+  APP: FastCompare
+  ARTIFACT: fastcompare-windows-x64
+  # ==========================
 
 jobs:
   build:
@@ -42,14 +48,15 @@ jobs:
       - name: Upload archive
         uses: actions/upload-artifact@v4
         with:
-          name: fastcompare-windows-x64
+          name: ${{ env.ARTIFACT }}
           path: |
             dist/*.zip
+            dist/*.sha256
             dist/latest.json
             dist/latest-gitee.json
           if-no-files-found: error
 
-  release:
+  publish:
     name: publish
     needs: build
     # 手动触发只出 artifact：乱发 release 会让所有用户的「检查更新」跳到一个空版本。
@@ -69,7 +76,7 @@ jobs:
       - name: Download archive
         uses: actions/download-artifact@v4
         with:
-          name: fastcompare-windows-x64
+          name: ${{ env.ARTIFACT }}
           path: dist
 
       - name: Create GitHub Release
@@ -77,27 +84,29 @@ jobs:
         with:
           files: |
             dist/*.zip
+            dist/*.sha256
             dist/latest.json
             dist/latest-gitee.json
           generate_release_notes: true
           draft: false
           prerelease: false
 
-      # 客户端先读 Gitee 的清单（默认分支根上的 plain file），所以每次发版都把它提交回去。
-      # 只同步这一个文件：别的产物都在 dist/ 里，不该进仓库。
-      - name: Publish latest-gitee.json to the default branch
+      # 客户端先读默认分支根上的 plain 清单（Gitee raw / jsDelivr 都读这个文件），
+      # 所以每次发版都把它提交回去。只同步这两个文件：别的产物都在 dist/ 里，不该进仓库。
+      - name: Publish manifests to the default branch
         run: |
           set -euo pipefail
           git config user.name  'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
+          cp dist/latest.json latest.json
           cp dist/latest-gitee.json latest-gitee.json
-          git add latest-gitee.json
+          git add latest.json latest-gitee.json
           if git diff --cached --quiet; then
-            echo 'latest-gitee.json unchanged'
+            echo 'manifests unchanged'
           else
-            git commit -m "chore: update latest-gitee.json for ${GITHUB_REF_NAME}"
+            git commit -m "chore: update manifests for ${GITHUB_REF_NAME}"
             branch="${{ github.event.repository.default_branch }}"
-            # 发版期间可能有人往默认分支推（v0.1.2 就撞上了：push 被拒 → release 作业整条标红）。
+            # 发版期间可能有人往默认分支推（v0.1.2 就撞上了：push 被拒 → 作业整条标红）。
             # 先拉回远端再线性追加重试几次，不用 --force。
             for attempt in 1 2 3; do
               git fetch origin "$branch"
@@ -105,6 +114,6 @@ jobs:
               if git push origin "HEAD:$branch"; then exit 0; fi
               sleep $((attempt * 5))
             done
-            echo "推送 latest-gitee.json 失败：默认分支在持续变动" >&2
+            echo "推送清单失败：默认分支在持续变动" >&2
             exit 1
           fi
