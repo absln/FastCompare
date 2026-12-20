@@ -30,6 +30,7 @@ mod instance;
 mod model;
 mod ops;
 mod pattern;
+mod settings;
 mod shellmenu;
 mod store;
 mod theme;
@@ -1601,6 +1602,10 @@ struct Fcmp {
     home: bool,
     /// 会话面板是否打开。
     show_sessions: bool,
+    /// 设置对话框是否打开（标题栏 `⚙`，见 `settings.rs`）。
+    show_settings: bool,
+    /// 设置对话框当前分类。
+    settings_tab: settings::SettingsTab,
     /// 会话面板里正在给当前比较起名字。
     naming: bool,
     /// 会话编辑表单：名字、两侧路径、过滤规则一起改（`None` = 没开）。
@@ -1932,6 +1937,8 @@ impl Fcmp {
             saved: store::Saved::default(),
             home: false,
             show_sessions: false,
+            show_settings: false,
+            settings_tab: settings::SettingsTab::default(),
             naming: false,
             session_form: None,
             name_text: String::new(),
@@ -2001,6 +2008,8 @@ impl Fcmp {
         };
         // 会话列表和上次的路径一起读进来。
         app.saved = store::load();
+        // 更新源偏好只有一处用处（清单的尝试顺序），读盘时顺手装进 `update`
+        update::set_source_pref(&app.saved.update_source);
         // 界面语言：上次的选择；`FCMP_LANG=zh|en` 可临时盖掉（验收 / 脚本用）。
         if let Some(lang) = i18n::Lang::of(&app.saved.lang) {
             i18n::set_lang(lang);
@@ -2808,6 +2817,8 @@ impl Fcmp {
             rule_migrated: true,
             // 界面语言也跟着存：重启后照旧。
             lang: i18n::lang().key().to_string(),
+            // 更新源偏好（设置窗里选的）。
+            update_source: update::source_pref(),
         });
     }
 
@@ -14712,6 +14723,13 @@ impl Fcmp {
             return self.open_rename(None, cx);
         }
 
+        // Esc：设置窗盖在最上层，先关它
+        if keystroke.key == "escape" && self.show_settings {
+            self.show_settings = false;
+            cx.notify();
+            return;
+        }
+
         // Esc：先撤掉选区（选区只是选择，不动文件）。
         if keystroke.key == "escape" && self.sel.is_some() {
             self.sel = None;
@@ -17946,6 +17964,25 @@ impl Fcmp {
                                     .child(SharedString::from(tr(trs("快速比较")))),
                             ),
                     ),
+            )
+            // 设置：在三个窗口按钮左边。属于客户区，套 `window_control_area` 会吞掉点击。
+            .child(
+                div()
+                    .id("title-settings")
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .w(px(40.0))
+                    .h_full()
+                    .text_sm()
+                    .text_color(rgb(DIM))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(FG)))
+                    .child("⚙")
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.open_settings(cx);
+                    })),
             )
             .child(button(
                 "win-min",
@@ -22054,6 +22091,10 @@ impl Render for Fcmp {
         }
         if self.show_sessions {
             root = root.child(self.sessions_panel(cx));
+        }
+        // 设置对话框放最后：盖在所有面板之上
+        if self.show_settings {
+            root = root.child(self.settings_dialog(cx));
         }
 
         root.into_any_element()

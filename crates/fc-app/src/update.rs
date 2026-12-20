@@ -34,6 +34,39 @@ pub const GITEE_MANIFEST_URL: &str =
 /// 所以清单里的下载地址天然就在同一个域上，不用再换域重试。
 pub const MANIFEST_URLS: [&str; 2] = [GITEE_MANIFEST_URL, MANIFEST_URL];
 
+/// 用户在设置里选的源：`auto` / `gitee` / `github`。
+///
+/// 只管**顺序**，不管「只用哪个」——选中 GitHub 而 GitHub 又连不上时，
+/// 后面的 Gitee 仍然会兜底，否则用户在这个网络里给自己点了死路。
+static SOURCE_PREF: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn set_source_pref(value: &str) {
+    let value = match value {
+        "github" => "github",
+        "gitee" => "gitee",
+        _ => "auto",
+    };
+    if let Ok(mut slot) = SOURCE_PREF.lock() {
+        *slot = value.to_string();
+    }
+}
+
+pub fn source_pref() -> String {
+    match SOURCE_PREF.lock() {
+        Ok(slot) if !slot.is_empty() => slot.clone(),
+        _ => "auto".to_string(),
+    }
+}
+
+/// 这次要按什么顺序试：Gitee 优先（`auto` 与 `gitee`），或者 GitHub 优先。
+pub fn manifest_urls() -> [&'static str; 2] {
+    if source_pref() == "github" {
+        [MANIFEST_URL, GITEE_MANIFEST_URL]
+    } else {
+        MANIFEST_URLS
+    }
+}
+
 /// 压缩包里可执行文件的名字（`self_update` 用它在包里找文件，Windows 会补 `.exe`）。
 const BIN_NAME: &str = "FastCompare";
 
@@ -98,7 +131,7 @@ pub fn check() -> Result<Option<String>, String> {
     // 逐个源试；只要有一个源给出了结论（有新版本 / 已是最新）就停下。
     // 全挂的时候把每个源的错因都拼出来，用户能看出是「Gitee 404」还是「GitHub 超时」。
     let mut errors: Vec<String> = Vec::new();
-    for url in MANIFEST_URLS {
+    for url in manifest_urls() {
         match check_manifest(url) {
             Ok(found) => return Ok(found),
             Err(error) => errors.push(format!("{error}（{url}）")),
@@ -161,7 +194,7 @@ pub fn install(
 ) -> Result<String, String> {
     // 两个源挨个试：某个源的包下不下来（被墙、资产没传完）就换另一个，而不是直接报错。
     let mut errors: Vec<String> = Vec::new();
-    for manifest_url in MANIFEST_URLS {
+    for manifest_url in manifest_urls() {
         let mut builder = self_update::backends::manifest::Update::configure();
         builder
             .manifest_url(manifest_url)
@@ -246,5 +279,22 @@ mod tests {
         assert!(Status::Available("1.2.3".into()).is_available());
         assert!(!Status::UpToDate.is_available());
         assert!(!Status::Installed("1.2.3".into()).is_available());
+    }
+
+    /// 偏好只改顺序：两个源始终都在，关掉的那个排在后面兜底。
+    #[test]
+    fn source_pref_only_reorders() {
+        set_source_pref("auto");
+        assert_eq!(manifest_urls()[0], GITEE_MANIFEST_URL);
+        assert_eq!(manifest_urls()[1], MANIFEST_URL);
+        set_source_pref("github");
+        assert_eq!(manifest_urls()[0], MANIFEST_URL);
+        assert_eq!(manifest_urls()[1], GITEE_MANIFEST_URL);
+        set_source_pref("gitee");
+        assert_eq!(manifest_urls()[0], GITEE_MANIFEST_URL);
+        // 乱填的当 auto，别把用户手改的坏值带进网络层
+        set_source_pref("ftp");
+        assert_eq!(source_pref(), "auto");
+        assert_eq!(manifest_urls()[0], GITEE_MANIFEST_URL);
     }
 }
