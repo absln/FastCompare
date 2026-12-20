@@ -9,6 +9,11 @@ on:
     branches: ["**"]
   pull_request:
 
+# CI 一条要跑二十分钟上下，连推几个提交时只留最新的那份，旧的就地取消。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   # ===== 各仓库只改这一段 =====
   APP: FastCompare
