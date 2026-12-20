@@ -132,16 +132,28 @@ pwsh -File .\scripts\release.ps1 -Push
   （清单最后传，避免 `latest` 先指到还没传完的包）。GitHub 的 release 始终是权威版本：
   这一步失败只是镜像落后，客户端会退回 GitHub 清单，同一个 tag 也可以手动重跑 `Sync to CNB`。
 
-  接一个新仓库只有三步：
+  镜像目标已经建好：FastCompare → `cnb.cool/absln/fastcompare`，MarkDocs → `cnb.cool/absln/markdocs`，
+  DbGlass → `cnb.cool/absln/dbglass`（推送不会自动建仓，仓库必须先在 cnb.cool 上存在）。
+  本仓的 `sync-cnb.yml` 与 `.github/scripts/sync-cnb-release.mjs` 已经在位，剩下的只是凭据：
 
-  1. 在 cnb.cool 上建空仓库（**必须先建**，推送不会自动建仓）；
-  2. 仓库 Settings → Secrets and variables → Actions 加 `CNB_TOKEN`（令牌在
-     <https://cnb.cool/profile/token/create> 生成，勾 `repo-code:rw` 用于推 refs，
-     再加 release 相关写权限用于传附件）；可选加变量 `CNB_REPOSITORY` 覆盖默认值；
-  3. 把 `sync-cnb.yml`、`.github/scripts/sync-cnb-release.mjs` 复制过去，
-     改掉文件里的默认仓库名与 `release.yml` 末尾 `mirror-cnb` 的 `github.repository` 判断。
+  1. 令牌：<https://cnb.cool/profile/token/create> 新建，勾 `repo-code:rw`（推分支与 tag）
+     与 `repo-release:rw`（传附件）；少了 `repo-code:rw` 会在 push 时直接报
+     `does not have the repo-code:rw scope`；少了 `group-resource:rw` 则无法用开放 API 建仓。
+  2. GitHub 仓库 Settings → Secrets and variables → Actions 加 `CNB_TOKEN` = 该令牌；
+     可选加变量 `CNB_REPOSITORY` 覆盖默认值 `absln/fastcompare`。
 
   没配 `CNB_TOKEN` 时 `sync-cnb.yml` 只打一条 warning 就跳过，不会把发版拖红。
+
+  补发历史版本：Actions → `Sync to CNB` → Run workflow，填 `tag`（如 `v0.1.5`）；
+  或者在任何有网络的机器上本地跑同一条链路——把该 tag 的包和 CNB 版 `latest.json` 放进 `dist/`，然后
+
+  ```
+  CNB_TOKEN=<令牌> CNB_REPOSITORY=absln/fastcompare node .github/scripts/sync-cnb-release.mjs \
+    --tag v0.1.5 --name "..." --assets-dir dist
+  ```
+
+  CNB 的两个坑：新建仓库的默认分支是 `main`，而镜像推的是 `master`，开放 API 里没有改默认分支的字段，
+  首次接完要去仓库设置把默认分支换成 `master`；根组织下的仓库不能用开放 API 删除，建错了只能去页面删。
 
 ## 本地与 CI 必须同构
 
