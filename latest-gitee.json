@@ -2,28 +2,28 @@
   "schema": 1,
   "releases": [
     {
-      "version": "0.1.5",
-      "date": "2026-12-20T11:08:52Z",
+      "version": "0.1.6",
+      "date": "2026-12-20T16:20:26Z",
       "assets": [
         {
-          "name": "FastCompare-0.1.5-linux-arm64.tar.gz",
-          "url": "https://gitee.com/absln/fastcompare/releases/download/v0.1.5/FastCompare-0.1.5-linux-arm64.tar.gz",
-          "digest": "sha256:859914d90d5ec29e4f4fa0ab30f5a4344b7f8a2fbaadc8da60fe5a11f611fa6b"
+          "name": "FastCompare-0.1.6-linux-arm64.tar.gz",
+          "url": "https://gitee.com/absln/fastcompare/releases/download/v0.1.6/FastCompare-0.1.6-linux-arm64.tar.gz",
+          "digest": "sha256:ae077886cd44f1d28c85bfdc2e8fc8a427794a8532c0a88e75e488a00684cef5"
         },
         {
-          "name": "FastCompare-0.1.5-linux-x64.tar.gz",
-          "url": "https://gitee.com/absln/fastcompare/releases/download/v0.1.5/FastCompare-0.1.5-linux-x64.tar.gz",
-          "digest": "sha256:b42ba16580fecf29c6cfd89364f70c12dd676cfd8541a34b8809c64ff0aa2b1f"
+          "name": "FastCompare-0.1.6-linux-x64.tar.gz",
+          "url": "https://gitee.com/absln/fastcompare/releases/download/v0.1.6/FastCompare-0.1.6-linux-x64.tar.gz",
+          "digest": "sha256:807e988a8b193ee501ef9986d05162995a7adeb408a7a9c2f70c1f9b139e5cac"
         },
         {
-          "name": "FastCompare-0.1.5-windows-arm64.zip",
-          "url": "https://gitee.com/absln/fastcompare/releases/download/v0.1.5/FastCompare-0.1.5-windows-arm64.zip",
-          "digest": "sha256:d8651b23876cb804b5e50440979e5b83bd77e4a0e9ee8f3adb07fc52a2735e0b"
+          "name": "FastCompare-0.1.6-windows-arm64.zip",
+          "url": "https://gitee.com/absln/fastcompare/releases/download/v0.1.6/FastCompare-0.1.6-windows-arm64.zip",
+          "digest": "sha256:38c8dabb023c50545029fc6d9eaa57549f282a66b519d4dbf75c612fdfe7dd24"
         },
         {
-          "name": "FastCompare-0.1.5-windows-x64.zip",
-          "url": "https://gitee.com/absln/fastcompare/releases/download/v0.1.5/FastCompare-0.1.5-windows-x64.zip",
-          "digest": "sha256:e7d2786637b565eaf4067eb2bf1b1b1f0065c882ef62e5ab590b9c1bd3222db5"
+          "name": "FastCompare-0.1.6-windows-x64.zip",
+          "url": "https://gitee.com/absln/fastcompare/releases/download/v0.1.6/FastCompare-0.1.6-windows-x64.zip",
+          "digest": "sha256:905730b1821d3c7d405df1ce62911f59b7bbb271e723a4d57b42f281a2bc6ab4"
         }
       ]
     }
