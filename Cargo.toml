@@ -13,7 +13,7 @@ authors = ["zhumingwu"]
 # （let-chain 折叠 if、n % k == 0 改 is_multiple_of），全仓几十处还是旧写法，
 # 一条条改既刷屏又容易碰坏别人的分支，先显式 allow；改到相关文件时顺手清掉，
 # 新代码别再写旧风格（其余 lint 仍然照常拦）。
-[lints.clippy]
+[workspace.lints.clippy]
 collapsible_if = "allow"
 manual_is_multiple_of = "allow"
 

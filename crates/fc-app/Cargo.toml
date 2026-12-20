@@ -4,6 +4,10 @@ version.workspace = true
 edition = "2024"
 license.workspace = true
 
+
+[lints]
+workspace = true
+
 [[bin]]
 name = "FastCompare"
 path = "src/main.rs"

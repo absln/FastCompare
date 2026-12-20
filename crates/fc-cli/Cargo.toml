@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Command line file comparison tool (text and binary)"
 
+
+[lints]
+workspace = true
+
 [[bin]]
 name = "FastCompareCli"
 path = "src/main.rs"
