@@ -307,20 +307,23 @@ mod tests {
         assert!(!Status::Installed("1.2.3".into()).is_available());
     }
 
-    /// 偏好只改顺序：两个源始终都在，关掉的那个排在后面兜底。
+    /// 偏好只改顺序：三个源始终都在，没选中的排在后面兜底。
     #[test]
     fn source_pref_only_reorders() {
         set_source_pref("auto");
-        assert_eq!(manifest_urls()[0], GITEE_MANIFEST_URL);
-        assert_eq!(manifest_urls()[1], MANIFEST_URL);
+        assert_eq!(manifest_urls()[0], CNB_MANIFEST_URL);
+        assert_eq!(manifest_urls()[1], GITEE_MANIFEST_URL);
+        set_source_pref("cnb");
+        assert_eq!(manifest_urls()[0], CNB_MANIFEST_URL);
         set_source_pref("github");
         assert_eq!(manifest_urls()[0], MANIFEST_URL);
-        assert_eq!(manifest_urls()[1], GITEE_MANIFEST_URL);
+        assert_eq!(manifest_urls()[1], CNB_MANIFEST_URL);
         set_source_pref("gitee");
         assert_eq!(manifest_urls()[0], GITEE_MANIFEST_URL);
+        assert_eq!(manifest_urls()[1], CNB_MANIFEST_URL);
         // 乱填的当 auto，别把用户手改的坏值带进网络层
         set_source_pref("ftp");
         assert_eq!(source_pref(), "auto");
-        assert_eq!(manifest_urls()[0], GITEE_MANIFEST_URL);
+        assert_eq!(manifest_urls()[0], CNB_MANIFEST_URL);
     }
 }
