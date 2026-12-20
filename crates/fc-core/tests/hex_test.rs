@@ -65,9 +65,9 @@ fn shorter_left_wins_is_marked_as_a_hole() {
     let row = &hexdiff::rows(&left, &right, 2, 1).unwrap()[0];
     assert_eq!(row.left.len(), 12);
     assert_eq!(row.right.len(), 12);
-    for cell in 0..8 {
-        assert!(row.left[cell].byte.is_some());
-        assert!(!row.left[cell].diff);
+    for cell in &row.left[..8] {
+        assert!(cell.byte.is_some());
+        assert!(!cell.diff);
     }
     for cell in 8..12 {
         assert_eq!(row.left[cell].byte, None);

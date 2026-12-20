@@ -26,6 +26,8 @@ jobs:
         run: ./scripts/ci/locate-fxc.ps1
       - name: fmt
         run: cargo fmt --all -- --check
+      # fc-app 是 GPUI 桌面壳，发布只出 Windows 包；它在 Linux / macOS 上要 GTK、Objective-C
+      # 那套系统库（rfd 的 build script 直接失败），所以非 Windows 只跑引擎与 CLI。
       - name: clippy
         shell: bash
         # Actions 的完整日志要登录（或 token）才能下载，参数里没有 token 的机器只能看到
@@ -34,7 +36,8 @@ jobs:
         run: |
           set +e
           set +o pipefail
-          cargo clippy --workspace --all-targets --message-format=short -- -D warnings > clippy.log 2>&1
+          if [ "$RUNNER_OS" = "Windows" ]; then pkgs="--workspace"; else pkgs="-p fc-core -p fcmp"; fi
+          cargo clippy $pkgs --all-targets --message-format=short -- -D warnings > clippy.log 2>&1
           status=$?
           echo "clippy 退出码 $status，日志 $(wc -l < clippy.log) 行"
           if [ "$status" -ne 0 ]; then
@@ -45,7 +48,13 @@ jobs:
             exit "$status"
           fi
       - name: test
-        run: cargo test --workspace
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cargo test --workspace
+          else
+            cargo test -p fc-core -p fcmp
+          fi
       # 依赖安全核查：归档/解码类库（zip、sevenz-rust、rar-reader、image 等）是长期
       # 维护面，CVE 会持续冒出来。这一步只做「报告」不阻断合并（continue-on-error），
       # 免得一条上游 advisory 把所有人的 PR 卡死；发现高危再人工升级并补回归。

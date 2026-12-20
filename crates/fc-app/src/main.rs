@@ -9955,31 +9955,29 @@ impl Fcmp {
             )
             // 概览条自己吃掉滚轮，指针停在它上面滚轮就不动了（r46 修）。
             // 接过来按行转发给列表：一格滚轮 ≈ 3 行，像素级滚动按 20 px 折一行。
-            .on_scroll_wheel(
-                cx.listener(|this, event: &gpui::ScrollWheelEvent, _window, cx| {
-                    let rows = this.visible_rows();
-                    if rows.len() < 2 {
-                        return;
-                    }
-                    let lines = match event.delta {
-                        gpui::ScrollDelta::Lines(p) => p.y,
-                        gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 20.0,
-                    };
-                    if lines.abs() < 0.01 {
-                        return;
-                    }
-                    // 滚轮向前（delta 为正）是把内容往回拉，顶部行号要减小。
-                    let listed = rows.len().saturating_sub(this.list_skip.get());
-                    let top = this.line_view.0 as f32;
-                    let target = (top - lines)
-                        .round()
-                        .clamp(0.0, listed.saturating_sub(1) as f32)
-                        as usize;
-                    this.line_scroll.scroll_to_item(target, ScrollStrategy::Top);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _window, cx| {
+                let rows = this.visible_rows();
+                if rows.len() < 2 {
+                    return;
+                }
+                let lines = match event.delta {
+                    gpui::ScrollDelta::Lines(p) => p.y,
+                    gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 20.0,
+                };
+                if lines.abs() < 0.01 {
+                    return;
+                }
+                // 滚轮向前（delta 为正）是把内容往回拉，顶部行号要减小。
+                let listed = rows.len().saturating_sub(this.list_skip.get());
+                let top = this.line_view.0 as f32;
+                let target = (top - lines)
+                    .round()
+                    .clamp(0.0, listed.saturating_sub(1) as f32)
+                    as usize;
+                this.line_scroll.scroll_to_item(target, ScrollStrategy::Top);
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .into_any_element()
     }
 
@@ -18256,11 +18254,11 @@ impl Fcmp {
                     .bg(rgb(PANEL))
                     .shadow_lg()
                     // 菜单区吃掉滚轮：指针在菜单上滚不会穿透去滚下面的列表。
-                    .on_scroll_wheel(cx.listener(
-                        |_this, _event: &gpui::ScrollWheelEvent, _window, cx| {
+                    .on_scroll(
+                        cx.listener(|_this, _event: &gpui::ScrollEvent, _window, cx| {
                             cx.stop_propagation();
-                        },
-                    ))
+                        }),
+                    )
                     .children(items),
             )
             .into_any_element()
@@ -18329,11 +18327,11 @@ impl Fcmp {
                     .border_color(rgb(BORDER))
                     .bg(rgb(PANEL))
                     .shadow_lg()
-                    .on_scroll_wheel(cx.listener(
-                        |_this, _event: &gpui::ScrollWheelEvent, _window, cx| {
+                    .on_scroll(
+                        cx.listener(|_this, _event: &gpui::ScrollEvent, _window, cx| {
                             cx.stop_propagation();
-                        },
-                    ))
+                        }),
+                    )
                     .children(items),
             )
             .into_any_element()
@@ -18416,11 +18414,11 @@ impl Fcmp {
                     .border_color(rgb(BORDER))
                     .bg(rgb(PANEL))
                     .shadow_lg()
-                    .on_scroll_wheel(cx.listener(
-                        |_this, _event: &gpui::ScrollWheelEvent, _window, cx| {
+                    .on_scroll(
+                        cx.listener(|_this, _event: &gpui::ScrollEvent, _window, cx| {
                             cx.stop_propagation();
-                        },
-                    ))
+                        }),
+                    )
                     .children(items),
             )
             .into_any_element()
@@ -21137,26 +21135,24 @@ impl Fcmp {
                 this.grid_cell_drag = true;
             }),
         )
-        .on_scroll_wheel(
-            cx.listener(|this, event: &gpui::ScrollWheelEvent, _window, cx| {
-                // Shift + 滚轮＝横向滚动（中轴不动，两边一起移）。
-                if !event.modifiers.shift {
-                    return;
-                }
-                let dx = match event.delta {
-                    gpui::ScrollDelta::Lines(p) => p.x * 30.0,
-                    gpui::ScrollDelta::Pixels(p) => f32::from(p.x) + f32::from(p.y),
-                };
-                if dx.abs() < 0.5 {
-                    return;
-                }
-                let cols = this.grid_cols_now();
-                let total: f32 = cols.iter().sum();
-                this.grid_x = (this.grid_x - dx).clamp(0.0, total);
-                cx.stop_propagation();
-                cx.notify();
-            }),
-        )
+        .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _window, cx| {
+            // Shift + 滚轮＝横向滚动（中轴不动，两边一起移）。
+            if !event.modifiers.shift {
+                return;
+            }
+            let dx = match event.delta {
+                gpui::ScrollDelta::Lines(p) => p.x * 30.0,
+                gpui::ScrollDelta::Pixels(p) => f32::from(p.x) + f32::from(p.y),
+            };
+            if dx.abs() < 0.5 {
+                return;
+            }
+            let cols = this.grid_cols_now();
+            let total: f32 = cols.iter().sum();
+            this.grid_x = (this.grid_x - dx).clamp(0.0, total);
+            cx.stop_propagation();
+            cx.notify();
+        }))
         .into_any_element()
     }
 
