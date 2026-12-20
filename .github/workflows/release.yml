@@ -3,9 +3,9 @@ name: release
 # 打 tag（v0.1.4 这种）就出包并发 release；手动跑一次只留 artifact，不发布。
 #
 # 三款应用（FastCompare / DbGlass / MarkDocs）共用这一套结构：
-#   build  —— 在 runner 上调 scripts/release.ps1，编译 + 打包 + 出清单，产物传 artifact
-#   publish —— 校 tag 与版本一致 → 发 GitHub Release → 把清单提交回默认分支
-# 差异只在下面的 env 和 DB 侧的镜像作业里，契约见 docs/RELEASE.md。
+#   build   —— 每个平台一条腿，跑 scripts/release.ps1，产物传 artifact
+#   publish —— 校 tag 与版本一致 → 合并所有平台的包 → 重出清单 → 发 GitHub Release → 提交清单
+# 差异只在下面的 env 与 build 的 matrix 里，契约见 docs/RELEASE.md。
 #
 # 打包逻辑全在 scripts/release.ps1 里（本地同一条命令），workflow 只负责调用与发布，
 # 这样 YAML 里没有大段 PowerShell，排查起来也只需盯一个脚本。
@@ -21,19 +21,27 @@ permissions:
 env:
   # ===== 各仓库只改这一段 =====
   APP: FastCompare
-  ARTIFACT: fastcompare-windows-x64
+  ARTIFACT: fastcompare          # artifact 名前缀，按平台再拼后缀
+  GITEE_SLUG: absln/fastcompare  # 与 scripts/release.ps1 的 $cfg.GiteeSlug 保持一致
   # ==========================
 
 jobs:
   build:
-    name: build (windows-x64)
+    name: build (${{ matrix.platform }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      # 加平台就在这里加一条：platform 决定资产名后缀，archive 决定压成 zip 还是 tar.gz。
+      matrix:
+        include:
+          - platform: windows-x64
+            archive: zip
     steps:
       - uses: actions/checkout@v4
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: windows-x64
+          key: ${{ matrix.platform }}
 
       # 找 Windows SDK 的 fxc.exe 并设定 RUSTFLAGS（GPUI 的 HLSL 要它）。
       - name: Prepare toolchain
@@ -43,17 +51,16 @@ jobs:
       # 编译 + 打包 + 出清单，和本机 `scripts/release.ps1` 完全同一条路。
       - name: Build and package
         shell: pwsh
-        run: ./scripts/release.ps1
+        run: ./scripts/release.ps1 -Platform ${{ matrix.platform }} -Archive ${{ matrix.archive }}
 
       - name: Upload archive
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.ARTIFACT }}
+          name: ${{ env.ARTIFACT }}-${{ matrix.platform }}
           path: |
             dist/*.zip
+            dist/*.tar.gz
             dist/*.sha256
-            dist/latest.json
-            dist/latest-gitee.json
           if-no-files-found: error
 
   publish:
@@ -72,18 +79,36 @@ jobs:
           cargo_version=$(sed -n '/^\[workspace.package\]/,/^\[/p' Cargo.toml | grep -m1 '^version' | sed -E 's/.*"([^"]+)".*/\1/')
           echo "tag=$tag cargo=$cargo_version"
           test "$tag" = "$cargo_version"
+          {
+            echo "TAG=${GITHUB_REF_NAME}"
+            echo "VER=$cargo_version"
+          } >> "$GITHUB_ENV"
 
-      - name: Download archive
+      # 把所有平台的包合并到一个 dist：清单要一次收全，不能只用某一条腿生成的那份。
+      - name: Collect all platform assets
         uses: actions/download-artifact@v4
         with:
-          name: ${{ env.ARTIFACT }}
+          pattern: ${{ env.ARTIFACT }}-*
+          merge-multiple: true
           path: dist
+
+      - name: Regenerate manifests from all assets
+        run: |
+          set -euo pipefail
+          ls -l dist
+          node tools/release/make-manifest.mjs --dir dist --tag "$TAG" --version "$VER" \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/$TAG/" \
+            --out dist/latest.json
+          node tools/release/make-manifest.mjs --dir dist --tag "$TAG" --version "$VER" \
+            --base-url "https://gitee.com/${{ env.GITEE_SLUG }}/releases/download/$TAG/" \
+            --out dist/latest-gitee.json
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/*.zip
+            dist/*.tar.gz
             dist/*.sha256
             dist/latest.json
             dist/latest-gitee.json

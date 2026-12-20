@@ -16,6 +16,9 @@ param(
     [switch]$Push,
     [switch]$SkipBuild,
     [switch]$Register,
+    [string]$Platform = "",
+    [ValidateSet('zip', 'tar.gz')]
+    [string]$Archive = 'zip',
     [string]$Notes = ""
 )
 
@@ -61,8 +64,10 @@ if (-not $Version) {
 }
 $Version = $Version -replace '^v', ''
 $tag = "v$Version"
-$name = "$App-$Version-$($cfg.Platform)"
-Write-Step "版本 $Version（tag $tag）"
+# 平台串可以用 -Platform 覆盖：同一个版本会攒多个平台的包在 dist 里，清单自动收全。
+$Platform = if ($Platform) { $Platform } else { $cfg.Platform }
+$name = "$App-$Version-$Platform"
+Write-Step "版本 $Version（tag $tag，平台 $Platform）"
 
 $commit = (git rev-parse --short HEAD).Trim()
 $branch = (git rev-parse --abbrev-ref HEAD).Trim()
@@ -123,15 +128,22 @@ if ($cfg.DistFlat) {
     if ($cfg.Readme) { Copy-Item "$stage/$($cfg.ReadmeAs)" "dist/$($cfg.ReadmeAs)" -Force }
 }
 
-$zip = "dist/$name.zip"
-if (Test-Path $zip) { Remove-Item $zip -Force }
-Write-Step "打包 dist/$name.zip"
-Compress-Archive -Path "$stage/*" -DestinationPath $zip -CompressionLevel Optimal
+$asset = "dist/$name.$Archive"
+if (Test-Path $asset) { Remove-Item $asset -Force }
+Write-Step "打包 dist/$name.$Archive"
+if ($Archive -eq 'tar.gz') {
+    # Windows 自带 GNU tar：绝对路径里的 `C:` 会被当成远程主机，所以进 stage 用相对输出。
+    Push-Location $stage
+    try { tar -czf "../../dist/$name.$Archive" . ; $tarCode = $LASTEXITCODE } finally { Pop-Location }
+    if ($tarCode -ne 0) { throw "tar 打包失败（$tarCode）" }
+} else {
+    Compress-Archive -Path "$stage/*" -DestinationPath $asset -CompressionLevel Optimal
+}
 
-$zipItem = Get-Item $zip
-$zipSha = (Get-FileHash $zip -Algorithm SHA256).Hash
+$assetItem = Get-Item $asset
+$assetSha = (Get-FileHash $asset -Algorithm SHA256).Hash
 if ($cfg.ShaFile) {
-    "$zipSha  $($zipItem.Name)" | Set-Content "$zip.sha256" -Encoding ascii
+    "$assetSha  $($assetItem.Name)" | Set-Content "$asset.sha256" -Encoding ascii
 }
 
 # 清单：和 CI 用同一个脚本，保证本地包与线上包同名同摘要口径。
@@ -163,22 +175,22 @@ if ($Register -and $cfg.RegisterArgs) {
 }
 
 $lines = @(
-    "$App $Version（$($cfg.Platform)）",
+    "$App $Version（$Platform）",
     "构建：$built",
-    "包：dist/$name.zip",
+    "包：dist/$name.$Archive",
     ''
 )
 foreach ($src in $cfg.ExeMap.Keys) {
     $item = Get-Item "target/release/$src"
     $lines += ("{0,-22} {1,12:N0} B  SHA256 {2}" -f $cfg.ExeMap[$src], $item.Length, (Get-FileHash $item -Algorithm SHA256).Hash)
 }
-$lines += ("{0,-22} {1,12:N0} B  SHA256 {2}" -f $zipItem.Name, $zipItem.Length, $zipSha)
+$lines += ("{0,-22} {1,12:N0} B  SHA256 {2}" -f $assetItem.Name, $assetItem.Length, $assetSha)
 if ($Notes) { $lines += '', $Notes }
 $lines | Set-Content 'dist/VERSION.txt' -Encoding utf8
 
 Write-Host ''
-Write-Host "包  dist/$name.zip  $($zipItem.Length) B" -ForegroundColor Green
-Write-Host "SHA256 $zipSha" -ForegroundColor Green
+Write-Host "包  dist/$name.$Archive  $($assetItem.Length) B" -ForegroundColor Green
+Write-Host "SHA256 $assetSha" -ForegroundColor Green
 
 if (-not $Push) {
     Write-Host ''

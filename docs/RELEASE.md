@@ -23,15 +23,48 @@
 
 ## 产物与命名
 
+只有一个发布目录：**`dist/`**（已进 `.gitignore`）。所有平台的包都往这里摊，文件名自带平台串：
+
 ```
 <App>-<version>-<platform>.zip        # Windows 绿色包
-<App>-<version>-<platform>.zip.sha256 # 与 sha256sum 输出同格式
-latest.json                            # 清单（GitHub 下载地址）
+<App>-<version>-<platform>.tar.gz     # Linux 包（-Archive tar.gz）
+<asset>.sha256                        # 与 sha256sum 输出同格式
+latest.json                            # 清单（GitHub 下载地址，收全所有平台）
 latest-gitee.json                      # 清单（Gitee 下载地址，DbGlass 换成 CNB）
+VERSION.txt                            # 本次构建的人读摘要
 ```
 
 `<platform>` 目前是 `windows-x64`（FastCompare / DbGlass）和 `win64`（MarkDocs），
 客户端就是按资产名里的这个子串认领自己那一份，**不要随手改**。
+
+## 多平台
+
+平台上的一切差异都收敛到两个命令行参数，脚本本身不分支：
+
+```powershell
+pwsh -File .\scripts\release.ps1 -Platform windows-x64 -Archive zip
+pwsh -File .\scripts\release.ps1 -Platform linux-x64   -Archive tar.gz
+```
+
+- `-Platform` 只影响资产名与 `VERSION.txt`，缺省取 `$cfg.Platform`。
+- `-Archive` 决定压成 `zip`（`Compress-Archive`）还是 `tar.gz`（`tar -czf`，Windows 自带的 GNU tar 也能跑）。
+- **同一个版本可以反复跑**：`dist/` 不清空，各平台的包与 `.sha256` 累积并存；
+  每次跑都会重出清单，`make-manifest.mjs` 把 `dist/` 里本版本的所有资产一次收全，
+  所以清单天然带多条 `assets`，客户端按平台串自己挑。
+- CI 里对应 `release.yml` 的 `build.matrix`：一条腿一个平台，各传各的 artifact；
+  `publish` 用 `download-artifact` 的 `merge-multiple` 合并回 `dist/`，再重出清单——**不能**
+  直接用某条腿生成的那份清单，否则只会有自己平台的包。
+
+当前平台覆盖：
+
+| 仓库 | 平台 |
+| --- | --- |
+| DbGlass | windows-x64、windows-arm64、linux-x64、linux-arm64（UPX + CNB 镜像） |
+| FastCompare | windows-x64（Linux 腿的 GPUI 依赖与桌面集成未验过，矩阵里先只放一条） |
+| MarkDocs | win64（同上） |
+
+加一条平台 = 矩阵里加一行 + 在那个 runner 上装好系统依赖，脚本不用改。
+
 
 ## 清单格式（schema 1）
 
