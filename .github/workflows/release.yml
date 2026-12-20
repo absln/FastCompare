@@ -84,8 +84,15 @@ jobs:
               Tee-Object -FilePath build.log
             if ($LASTEXITCODE -ne 0) { throw "release.ps1 退出码 $LASTEXITCODE" }
           } catch {
-            foreach ($line in (Get-Content build.log -Tail 60 -ErrorAction SilentlyContinue)) {
-              Write-Host "::error title=build::$line"
+            # 只挑错误行发注解：GitHub 每个 check run 只留前 10 条注解，
+            # 之前把日志尾巴逐行发出去，10 条全被「Compiling ...」占满，
+            # 真正的报错反而看不到。
+            $errs = Select-String -Path build.log -Pattern 'error\[E|^error:|error:|panicked at|failed to run|No such file|not found|exit code [1-9]' -ErrorAction SilentlyContinue |
+              Select-Object -Last 10
+            if (-not $errs) { $errs = Get-Content build.log -Tail 10 -ErrorAction SilentlyContinue }
+            foreach ($line in $errs) {
+              $text = if ($line -is [string]) { $line } else { $line.Line }
+              Write-Host "::error title=build::$($text.Trim())"
             }
             throw
           }

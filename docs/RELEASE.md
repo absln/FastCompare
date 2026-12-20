@@ -72,6 +72,16 @@ pwsh -File .\scripts\release.ps1 -Platform linux-arm64   -Archive tar.gz
 Linux 包用 `.tar.gz`（不装 zip 也能解），Windows 包用 `.zip`；客户端按 `PLATFORM` 常量认领自己那一份。
 Linux 上替换自身的权限（`chmod +x`、原子改名）尚未实机验证，首次发 Linux 版时需人工装一次确认。
 
+Linux 腿最容易踩的坑（三仓通用）：`rfd`（文件对话框）在 Linux 上要求**恰好开一个**后端特性，
+`default-features = false` 却不加 `xdg-portal` 时，它的 `build.rs` 会直接 panic：
+
+```
+You need to enable exactly one backend feature: `gtk3`, `gtk4` or `xdg-portal` for x86_64-linux
+```
+
+正确写法是 `features = ["xdg-portal"]`（不要 GTK 头文件，Windows/macOS 上该特性只是空编译）。
+CI 的 Linux 腿现在会连 GUI 壳一起 `cargo clippy`/`cargo test`，这类问题在合并前就红，不必等发版。
+
 
 ## 清单格式（schema 1）
 

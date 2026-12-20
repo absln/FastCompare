@@ -12,7 +12,7 @@ env:
   APP: FastCompare
   EXE: target/release/FastCompare.exe   # release 闸门检查的产物
   MIN_MB: '5'                           # 产物体积下限，防止图标/资源没编进去
-  LINUX_PKGS: '-p fc-core -p fcmp'      # Linux 腿跑的 crate（GUI 壳要 GTK/objc，跑不了）
+  LINUX_PKGS: '-p fc-core -p fcmp -p fcmp-gpui'   # Linux 腿连 GUI 壳一起编（缺 GTK/wayland 依赖时早红，别等发版才炸）
   # ==========================
 
 jobs:
@@ -38,6 +38,19 @@ jobs:
           rustup default "${channel:-stable}"
           rustup component add rustfmt clippy
           rustc --version && cargo --version
+      # GPUI 在 Linux 上要 X11/Wayland/xkbcommon/fontconfig 的头文件才能编；
+      # 与 release.yml 里那一段保持同一份包名，两边别漂。
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
+            libfontconfig1-dev libfreetype6-dev libgtk-3-dev \
+            libxcursor-dev pkg-config
       - uses: Swatinem/rust-cache@v2
       # GPUI 的 HLSL 着色器要在构建期调 Windows SDK 的 fxc.exe，runner 上它不在 PATH 里。
       # clippy 和 release build 都要编 GPUI，所以这一步必须排在它们前面。

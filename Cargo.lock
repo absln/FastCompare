@@ -1492,7 +1492,7 @@ checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
 
 [[package]]
 name = "fc-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bincode",
  "chardetng",
@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "fcmp"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "clap",
  "fc-core",
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "fcmp-gpui"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "fc-core",
  "gpui",
@@ -1988,7 +1988,7 @@ dependencies = [
  "parking",
  "parking_lot",
  "pin-project",
- "pollster",
+ "pollster 0.4.0",
  "profiling",
  "rand 0.9.5",
  "raw-window-handle",
@@ -4151,6 +4151,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
+name = "pollster"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
+
+[[package]]
 name = "polycool"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4721,6 +4727,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-uniform-type-identifiers",
  "percent-encoding",
+ "pollster 1.0.3",
  "raw-window-handle",
  "wasm-bindgen",
  "wasm-bindgen-futures",
