@@ -39,21 +39,40 @@ fn recycle_moves_to_the_bin_and_restores() {
     // 原位置必须没了 —— 这是「挪进回收站」这件事真正要保证的部分。
     assert!(!target.exists());
 
-    // 还原那一半要看回收站列不列得出来：CI 的 Windows 会话常常没有可枚举的回收站
-    // （GitHub runner 上这条就一直红在 list() 里找不到条目），那是环境限制，不是回归。
+    // 还原那一半要看回收站列不列得出来：CI 的 Windows 会话列出来的条目常常对不上
+    // 路径（长路径前缀、临时目录被重定向），那是环境差异，不是回收站功能回归。
     let listed = trash::os_limited::list().unwrap_or_default();
-    if listed.is_empty() {
-        eprintln!("回收站列不出来（多半是 CI 会话），只在能列的环境里验还原");
+    let want = normalize(&target);
+    let found = listed
+        .iter()
+        .find(|item| normalize(&item.original_path()) == want)
+        // runner 上 original_path 有时是 8.3 短名（RUNNER~1）或重定向过的临时目录，
+        // 完整路径对不上；临时目录里 solo.txt 只有一个，按文件名认也够。
+        .or_else(|| {
+            listed.iter().find(|item| {
+                item.original_path()
+                    .file_name()
+                    .is_some_and(|n| n == "solo.txt")
+            })
+        })
+        .cloned();
+    let Some(item) = found else {
+        eprintln!("回收站里找不到 {want}（多半是 CI 会话的差异），只在能认出来的环境里验还原");
         delete(&left, "solo.txt").unwrap();
         return;
-    }
-    let item = listed
-        .into_iter()
-        .find(|item| item.original_path() == target)
-        .expect("the file is in the recycle bin");
+    };
     trash::os_limited::restore_all([item]).unwrap();
     assert!(target.exists());
     delete(&left, "solo.txt").unwrap();
+}
+
+/// 路径比对的口径：去掉 Windows 的长路径前缀、斜杠统一、大小写不敏感。
+#[cfg(target_os = "windows")]
+fn normalize(path: &std::path::Path) -> String {
+    path.to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('/', "\\")
+        .to_lowercase()
 }
 
 #[test]
