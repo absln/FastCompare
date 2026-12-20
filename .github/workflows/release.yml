@@ -28,14 +28,25 @@ env:
 jobs:
   build:
     name: build (${{ matrix.platform }})
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      # 加平台就在这里加一条：platform 决定资产名后缀，archive 决定压成 zip 还是 tar.gz。
+      # 加平台就在这里加一条。四个平台都用原生 runner 编，不做交叉编译：
+      # platform 决定资产名后缀，archive 决定压成 zip 还是 tar.gz。
       matrix:
         include:
-          - platform: windows-x64
+          - os: windows-latest
+            platform: windows-x64
             archive: zip
+          - os: windows-11-arm
+            platform: windows-arm64
+            archive: zip
+          - os: ubuntu-22.04
+            platform: linux-x64
+            archive: tar.gz
+          - os: ubuntu-22.04-arm
+            platform: linux-arm64
+            archive: tar.gz
     steps:
       - uses: actions/checkout@v4
 
@@ -43,8 +54,23 @@ jobs:
         with:
           key: ${{ matrix.platform }}
 
+      # GPUI on Linux needs X11/Wayland/xkbcommon/fontconfig headers at build time;
+      # rfd's GTK backend also wants gtk+-3.0 via pkg-config.
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
+            libfontconfig1-dev libfreetype6-dev libgtk-3-dev \
+            libxcursor-dev pkg-config
+
       # 找 Windows SDK 的 fxc.exe 并设定 RUSTFLAGS（GPUI 的 HLSL 要它）。
       - name: Prepare toolchain
+        if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/ci/locate-fxc.ps1
 

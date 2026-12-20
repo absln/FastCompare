@@ -33,9 +33,9 @@ $cfg = @{
     Slug       = 'absln/FastCompare'                             # GitHub owner/repo
     GiteeSlug  = 'absln/fastcompare'                             # Gitee owner/repo（空串=不发 gitee 清单）
     Packages   = @('fcmp-gpui', 'fcmp')                          # cargo build -p …
-    ExeMap     = [ordered]@{                                     # target\release\源 → 包内名
-        'FastCompare.exe'    = 'FastCompare.exe'
-        'FastCompareCli.exe' = 'FastCompareCli.exe'
+    ExeMap     = [ordered]@{                                     # target\release 里的可执行名 → 包内名（不含后缀，.exe 按宿主补）
+        'FastCompare'    = 'FastCompare'
+        'FastCompareCli' = 'FastCompareCli'
     }
     Extra      = [ordered]@{                                     # 额外随包文件：仓内路径 → 包内名
         'scripts/install-context-menu.ps1' = '右键菜单-安装.ps1'
@@ -67,6 +67,8 @@ $tag = "v$Version"
 # 平台串可以用 -Platform 覆盖：同一个版本会攒多个平台的包在 dist 里，清单自动收全。
 $Platform = if ($Platform) { $Platform } else { $cfg.Platform }
 $name = "$App-$Version-$Platform"
+# exe 后缀跟着宿主走：Windows 上是 .exe，Linux 上没有
+$ext = if ($IsWindows) { '.exe' } else { '' }
 Write-Step "版本 $Version（tag $tag，平台 $Platform）"
 
 $commit = (git rev-parse --short HEAD).Trim()
@@ -100,9 +102,9 @@ if (Test-Path 'stage') { Remove-Item 'stage' -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 $produced = @()
-foreach ($src in $cfg.ExeMap.Keys) {
-    $from = "target/release/$src"
-    $to = $cfg.ExeMap[$src]
+foreach ($stem in $cfg.ExeMap.Keys) {
+    $from = "target/release/$stem$ext"
+    $to = "$($cfg.ExeMap[$stem])$ext"
     if (-not (Test-Path $from)) { throw "缺产物：$from" }
     Copy-Item $from "$stage/$to"
     $produced += $from
@@ -122,8 +124,8 @@ if ($cfg.Readme) {
 
 New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
 if ($cfg.DistFlat) {
-    foreach ($src in $cfg.ExeMap.Keys) {
-        Copy-Item "target/release/$src" "dist/$($cfg.ExeMap[$src])" -Force
+    foreach ($stem in $cfg.ExeMap.Keys) {
+        Copy-Item "target/release/$stem$ext" "dist/$($cfg.ExeMap[$stem])$ext" -Force
     }
     if ($cfg.Readme) { Copy-Item "$stage/$($cfg.ReadmeAs)" "dist/$($cfg.ReadmeAs)" -Force }
 }
@@ -169,7 +171,8 @@ if ($cfg.CopyManifestToRoot) {
 }
 
 if ($Register -and $cfg.RegisterArgs) {
-    $exeForRegister = "target/release/$(@($cfg.ExeMap.Keys)[0])"
+    $firstStem = @($cfg.ExeMap.Keys)[0]
+    $exeForRegister = "target/release/$firstStem$ext"
     Write-Step "注册：$exeForRegister $($cfg.RegisterArgs)"
     & $exeForRegister $cfg.RegisterArgs
 }
@@ -180,9 +183,9 @@ $lines = @(
     "包：dist/$name.$Archive",
     ''
 )
-foreach ($src in $cfg.ExeMap.Keys) {
-    $item = Get-Item "target/release/$src"
-    $lines += ("{0,-22} {1,12:N0} B  SHA256 {2}" -f $cfg.ExeMap[$src], $item.Length, (Get-FileHash $item -Algorithm SHA256).Hash)
+foreach ($stem in $cfg.ExeMap.Keys) {
+    $item = Get-Item "target/release/$stem$ext"
+    $lines += ("{0,-22} {1,12:N0} B  SHA256 {2}" -f "$($cfg.ExeMap[$stem])$ext", $item.Length, (Get-FileHash $item -Algorithm SHA256).Hash)
 }
 $lines += ("{0,-22} {1,12:N0} B  SHA256 {2}" -f $assetItem.Name, $assetItem.Length, $assetSha)
 if ($Notes) { $lines += '', $Notes }

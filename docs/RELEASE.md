@@ -34,16 +34,20 @@ latest-gitee.json                      # 清单（Gitee 下载地址，DbGlass �
 VERSION.txt                            # 本次构建的人读摘要
 ```
 
-`<platform>` 目前是 `windows-x64`（FastCompare / DbGlass）和 `win64`（MarkDocs），
-客户端就是按资产名里的这个子串认领自己那一份，**不要随手改**。
+`<platform>` 是 `windows-x64` / `windows-arm64` / `linux-x64` / `linux-arm64`（FastCompare、DbGlass），
+MarkDocs 的前两档历史串是 `win64` / `win64-arm64`（老客户端地址模板依赖，不改）。
+客户端就是按资产名里的这个子串认领自己那一份，**不要随手改**；匹配时必须要求平台串后面紧跟
+`.zip` / `.tar.gz`，否则 `win64` 会把 `win64-arm64` 一起认走。
 
 ## 多平台
 
 平台上的一切差异都收敛到两个命令行参数，脚本本身不分支：
 
 ```powershell
-pwsh -File .\scripts\release.ps1 -Platform windows-x64 -Archive zip
-pwsh -File .\scripts\release.ps1 -Platform linux-x64   -Archive tar.gz
+pwsh -File .\scripts\release.ps1 -Platform windows-x64   -Archive zip
+pwsh -File .\scripts\release.ps1 -Platform windows-arm64 -Archive zip
+pwsh -File .\scripts\release.ps1 -Platform linux-x64     -Archive tar.gz
+pwsh -File .\scripts\release.ps1 -Platform linux-arm64   -Archive tar.gz
 ```
 
 - `-Platform` 只影响资产名与 `VERSION.txt`，缺省取 `$cfg.Platform`。
@@ -60,10 +64,13 @@ pwsh -File .\scripts\release.ps1 -Platform linux-x64   -Archive tar.gz
 | 仓库 | 平台 |
 | --- | --- |
 | DbGlass | windows-x64、windows-arm64、linux-x64、linux-arm64（UPX + CNB 镜像） |
-| FastCompare | windows-x64（Linux 腿的 GPUI 依赖与桌面集成未验过，矩阵里先只放一条） |
-| MarkDocs | win64（同上） |
+| FastCompare | windows-x64、windows-arm64、linux-x64、linux-arm64（Linux 腿需 apt 装 GTK/Wayland/X11，见 `release.yml`） |
+| MarkDocs | win64、win64-arm64、linux-x64、linux-arm64（资产名仍沿用历史串 `win64`，`win64-arm64` 靠「平台串后紧跟扩展名」与 x64 区分） |
 
 加一条平台 = 矩阵里加一行 + 在那个 runner 上装好系统依赖，脚本不用改。
+
+Linux 包用 `.tar.gz`（不装 zip 也能解），Windows 包用 `.zip`；客户端按 `PLATFORM` 常量认领自己那一份。
+Linux 上替换自身的权限（`chmod +x`、原子改名）尚未实机验证，首次发 Linux 版时需人工装一次确认。
 
 
 ## 清单格式（schema 1）

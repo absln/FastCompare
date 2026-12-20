@@ -75,10 +75,18 @@ const BIN_NAME: &str = "FastCompare";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// 本机要下载哪个包：名字里带这个子串的资产就是它。
-pub const PLATFORM: &str = if cfg!(target_arch = "x86_64") {
+/// 发布流水线按同样的四个串出包（`-Platform windows-x64` 这种），两边必须一致。
+pub const PLATFORM: &str = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
     "windows-x64"
-} else {
+} else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
     "windows-arm64"
+} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    "linux-x64"
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    "linux-arm64"
+} else {
+    // macOS 等暂不发布：给一个不会命中任何资产的名字，检查更新时就报「没有这个平台的包」
+    "unsupported"
 };
 
 /// 一次清单请求最多等多久：超时就当这条源失败，接着试下一条。
@@ -271,6 +279,12 @@ mod tests {
         // 发布流水线切出来的名字必须能被子串匹配到，否则 self_update 找不到包。
         let asset = format!("FastCompare-{APP_VERSION}-{PLATFORM}.zip");
         assert!(asset.contains(PLATFORM));
+        // 四个平台串必须和 release.yml 的 matrix 一一对应
+        assert!(
+            matches!(PLATFORM, "windows-x64" | "windows-arm64" | "linux-x64" | "linux-arm64"),
+            "PLATFORM={PLATFORM}"
+        );
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
         assert_eq!(PLATFORM, "windows-x64");
     }
 
