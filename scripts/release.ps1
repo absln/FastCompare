@@ -50,8 +50,11 @@ if (-not $SkipBuild) {
     Write-Step '编译 release'
     Get-Process FastCompare -ErrorAction SilentlyContinue | Stop-Process -Force
     # 本机是离线缓存编的；CI 上没有 vendor 目录，必须放它去拉 crate。
-    $offline = if ($env:CI) { @() } else { @('--offline') }
-    cargo build @offline --release -p fcmp-gpui -p fcmp
+    # 注意别写成 `cargo build @offline ...`：`if` 返回 @() 时会被压成 $null，而把标量字符串
+    # 直接 splat 进原生命令时 PowerShell 会按字符拆开，cargo 只看到一个 "-"。这里先拼成数组。
+    $offlineArgs = if ($env:CI) { @() } else { @('--offline') }
+    $buildArgs = @('build') + @($offlineArgs) + @('--release', '-p', 'fcmp-gpui', '-p', 'fcmp')
+    cargo @buildArgs
     if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（$LASTEXITCODE）" }
 }
 
