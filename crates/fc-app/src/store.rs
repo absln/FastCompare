@@ -187,7 +187,7 @@ pub struct Saved {
     /// 界面语言：`zh` / `en`。空 = 默认中文（旧文件没有这一项）。
     #[serde(default)]
     pub lang: String,
-    /// 更新源偏好：`auto` / `gitee` / `github`。空 = `auto`（Gitee 优先，GitHub 兜底）。
+    /// 更新源偏好：`auto` / `cnb` / `gitee` / `github`。空 = `auto`（CNB 优先，Gitee 与 GitHub 兜底）。
     #[serde(default)]
     pub update_source: String,
 }

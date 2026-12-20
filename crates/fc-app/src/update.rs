@@ -24,26 +24,31 @@ pub const MANIFEST_URL: &str =
     "https://github.com/absln/FastCompare/releases/latest/download/latest.json";
 
 /// Gitee 镜像的清单：`gitee.com/absln/fastcompare` 的默认分支根上那份。
-/// 国内网络下 `github.com`、`raw.githubusercontent.com` 经常整段超时，这条是唯一能通的，
-/// 所以放在 [`MANIFEST_URLS`] 的最前面。
 pub const GITEE_MANIFEST_URL: &str =
     "https://gitee.com/absln/fastcompare/raw/master/latest-gitee.json";
 
-/// 依次尝试的清单：先 Gitee，再 GitHub。发布流水线会把两份清单都产出来
-/// （`latest.json` 用 github.com 的资产地址，`latest-gitee.json` 用 gitee.com 的），
-/// 所以清单里的下载地址天然就在同一个域上，不用再换域重试。
-pub const MANIFEST_URLS: [&str; 2] = [GITEE_MANIFEST_URL, MANIFEST_URL];
+/// CNB 镜像的清单：`cnb.cool/absln/fastcompare` 的 `latest` release 里那份。
+/// 这份清单由 `Sync to CNB` 作业现产（资产地址指回 cnb.cool），走腾讯云 CDN，
+/// 国内基本不超时，所以排在 [`MANIFEST_URLS`] 的最前面。
+pub const CNB_MANIFEST_URL: &str =
+    "https://cnb.cool/absln/fastcompare/-/releases/latest/download/latest.json";
 
-/// 用户在设置里选的源：`auto` / `gitee` / `github`。
+/// 依次尝试的清单：先 CNB，再 Gitee，最后 GitHub。三份清单各自带着同一个域上的
+/// 下载地址（`latest.json` 用 github.com、`latest-gitee.json` 用 gitee.com、CNB 那份用
+/// cnb.cool），所以命中哪条就在哪条上继续下载，不用再换域重试。
+pub const MANIFEST_URLS: [&str; 3] = [CNB_MANIFEST_URL, GITEE_MANIFEST_URL, MANIFEST_URL];
+
+/// 用户在设置里选的源：`auto` / `cnb` / `gitee` / `github`。
 ///
-/// 只管**顺序**，不管「只用哪个」——选中 GitHub 而 GitHub 又连不上时，
-/// 后面的 Gitee 仍然会兜底，否则用户在这个网络里给自己点了死路。
+/// 只管**顺序**，不管「只用哪个」——选中的源连不上时，后面的源仍然会兜底，
+/// 否则用户在这个网络里给自己点了死路。
 static SOURCE_PREF: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 pub fn set_source_pref(value: &str) {
     let value = match value {
         "github" => "github",
         "gitee" => "gitee",
+        "cnb" => "cnb",
         _ => "auto",
     };
     if let Ok(mut slot) = SOURCE_PREF.lock() {
@@ -58,12 +63,13 @@ pub fn source_pref() -> String {
     }
 }
 
-/// 这次要按什么顺序试：Gitee 优先（`auto` 与 `gitee`），或者 GitHub 优先。
-pub fn manifest_urls() -> [&'static str; 2] {
-    if source_pref() == "github" {
-        [MANIFEST_URL, GITEE_MANIFEST_URL]
-    } else {
-        MANIFEST_URLS
+/// 这次要按什么顺序试：选中的源排第一，其余按「国内可达性」跟着兜底。
+pub fn manifest_urls() -> [&'static str; 3] {
+    match source_pref().as_str() {
+        "github" => [MANIFEST_URL, CNB_MANIFEST_URL, GITEE_MANIFEST_URL],
+        "gitee" => [GITEE_MANIFEST_URL, CNB_MANIFEST_URL, MANIFEST_URL],
+        // `auto` 与 `cnb`：CNB 是离得最近的那条
+        _ => MANIFEST_URLS,
     }
 }
 
@@ -145,7 +151,7 @@ pub fn check() -> Result<Option<String>, String> {
             Err(error) => errors.push(format!("{error}（{url}）")),
         }
     }
-    // 两份清单都读不到，最后再问一次 GitHub 的 REST API：老仓库（还没产清单）只有这条路。
+    // 三份清单都读不到，最后再问一次 GitHub 的 REST API：老仓库（还没产清单）只有这条路。
     match check_github_api() {
         Ok(found) => Ok(found),
         Err(api_error) => Err(format!(
