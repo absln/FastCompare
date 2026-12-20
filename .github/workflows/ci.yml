@@ -27,7 +27,20 @@ jobs:
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        shell: bash
+        # Actions 的完整日志要登录（或 token）才能下载，参数里没有 token 的机器只能看到
+        # 「clippy 失败、退出码 101」。所以这里把最前面的几条错误转成注解发出去——注解能
+        # 通过 check-runs API 匿名读到，排障时不用再猜是哪条 lint。
+        run: |
+          status=0
+          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee clippy.log || status=$?
+          if [ "$status" -ne 0 ]; then
+            grep -E '^(error|warning)(\[[A-Za-z0-9_]+\])?:' clippy.log | head -n 8 |
+              while IFS= read -r line; do echo "::error title=clippy::${line}"; done
+            grep -E '^\s+--> ' clippy.log | head -n 8 |
+              while IFS= read -r line; do echo "::error title=clippy-loc::${line}"; done
+            exit "$status"
+          fi
       - name: test
         run: cargo test --workspace
       # 依赖安全核查：归档/解码类库（zip、sevenz-rust、rar-reader、image 等）是长期
