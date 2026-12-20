@@ -155,6 +155,16 @@ pwsh -File .\scripts\release.ps1 -Push
   CNB 的两个坑：新建仓库的默认分支是 `main`，而镜像推的是 `master`，开放 API 里没有改默认分支的字段，
   首次接完要去仓库设置把默认分支换成 `master`；根组织下的仓库不能用开放 API 删除，建错了只能去页面删。
 
+## 客户端更新源
+
+三个清单源同权，只差先后。设置 → 关于 → 更新源四选一：**自动（CNB 优先）** / CNB / Gitee / GitHub。
+
+- 「自动」= CNB 清单 `https://cnb.cool/absln/fastcompare/-/releases/latest/download/latest.json`
+  → Gitee raw 清单 → GitHub 清单。CNB 走腾讯云 CDN，国内几乎不超时，所以排最前。
+- 选中某一条只是把它排到最前，连不上仍然按顺序换下一条——不会因为选了 GitHub 就彻底查不到更新。
+- 安装包候选同样按 CNB → Gitee → GitHub 的顺序试，清单里给的地址永远排第一。
+- 偏好存在 `ui.txt` 的 `update_source=`，不认识的值一律当「自动」。
+
 ## 本地与 CI 必须同构
 
 `scripts/release.ps1` 是唯一的打包实现：本地跑它、CI 的 `build` 作业也跑它。
