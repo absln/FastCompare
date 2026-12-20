@@ -14723,6 +14723,16 @@ impl Fcmp {
             return self.open_rename(None, cx);
         }
 
+        // Ctrl+,：设置窗。只在设置窗没开时响应，开着时按 Ctrl+, 不叠加
+        if keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && keystroke.key == ","
+            && !self.show_settings
+        {
+            self.open_settings(cx);
+            return;
+        }
+
         // Esc：设置窗盖在最上层，先关它
         if keystroke.key == "escape" && self.show_settings {
             self.show_settings = false;
