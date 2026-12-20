@@ -750,6 +750,19 @@ fn smart_mode_still_reports_real_word_and_excel_edits() {
     );
     xlsx(&left.join("plan.xlsx"), "42", false);
     xlsx(&right.join("plan.xlsx"), "43", false);
+    // 两侧的修改时间要显式拉开。智能档有一条「大小 + 时间都对得上就一个字节都不读」的
+    // 捷径（dircmp.rs 的 stamp gate），而同一毫秒内写出来的两个文件在 Linux / macOS 的
+    // 粗粒度时间戳下会完全相等 —— 这一对就会被当成「看都不用看就相同」，测不到内容比较。
+    // 这份用例要考的是「单元格 42 vs 43 读得出来」，所以先让元数据不再像同一份文件。
+    let stamp = |secs: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    for (path, secs) in [
+        (left.join("memo.docx"), 1_600_000_000),
+        (left.join("plan.xlsx"), 1_600_000_000),
+        (right.join("memo.docx"), 1_600_000_100),
+        (right.join("plan.xlsx"), 1_600_000_100),
+    ] {
+        fs::set_times(&path, std::fs::FileTimes::new().set_modified(stamp(secs))).unwrap();
+    }
 
     let mut s = open(
         &left,
