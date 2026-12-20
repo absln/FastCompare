@@ -32,13 +32,16 @@ jobs:
         # 「clippy 失败、退出码 101」。所以这里把最前面的几条错误转成注解发出去——注解能
         # 通过 check-runs API 匿名读到，排障时不用再猜是哪条 lint。
         run: |
-          status=0
-          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee clippy.log || status=$?
+          set +e
+          set +o pipefail
+          cargo clippy --workspace --all-targets --message-format=short -- -D warnings > clippy.log 2>&1
+          status=$?
+          echo "clippy 退出码 $status，日志 $(wc -l < clippy.log) 行"
           if [ "$status" -ne 0 ]; then
-            grep -E '^(error|warning)(\[[A-Za-z0-9_]+\])?:' clippy.log | head -n 8 |
-              while IFS= read -r line; do echo "::error title=clippy::${line}"; done
-            grep -E '^\s+--> ' clippy.log | head -n 8 |
-              while IFS= read -r line; do echo "::error title=clippy-loc::${line}"; done
+            sed -n '1,40p' clippy.log
+            grep -i "error" clippy.log | head -n 10 | while IFS= read -r line; do
+              echo "::error title=clippy::${line}"
+            done
             exit "$status"
           fi
       - name: test
