@@ -126,9 +126,22 @@ pwsh -File .\scripts\release.ps1 -Push
 
 - **Gitee**：`publish` 作业把 `latest.json` / `latest-gitee.json` 提交回默认分支，
   客户端先读 raw 清单（国内直连 github.com 常常不通），下载地址换成 gitee。
-- **CNB**（目前只有 DbGlass）：`sync-cnb.yml` + `.github/scripts/sync-cnb-release.mjs`，
-  用 `make-manifest.mjs` 以 CNB 下载地址重出一份清单再上传。要接到另外两个仓库，
-  复制这两个文件并把 `CNB_REPOSITORY` 改成对应仓库即可。
+- **CNB**（三仓同一套）：`sync-cnb.yml` + `.github/scripts/sync-cnb-release.mjs`。
+  `publish` 之后自动跑 `mirror-cnb`：先把分支与 tag 推到 `cnb.cool/<CNB_REPOSITORY>`，
+  再把本次 release 的资产重下一遍、用 CNB 下载地址重出一份 `latest.json`，逐件上传到 CNB release
+  （清单最后传，避免 `latest` 先指到还没传完的包）。GitHub 的 release 始终是权威版本：
+  这一步失败只是镜像落后，客户端会退回 GitHub 清单，同一个 tag 也可以手动重跑 `Sync to CNB`。
+
+  接一个新仓库只有三步：
+
+  1. 在 cnb.cool 上建空仓库（**必须先建**，推送不会自动建仓）；
+  2. 仓库 Settings → Secrets and variables → Actions 加 `CNB_TOKEN`（令牌在
+     <https://cnb.cool/profile/token/create> 生成，勾 `repo-code:rw` 用于推 refs，
+     再加 release 相关写权限用于传附件）；可选加变量 `CNB_REPOSITORY` 覆盖默认值；
+  3. 把 `sync-cnb.yml`、`.github/scripts/sync-cnb-release.mjs` 复制过去，
+     改掉文件里的默认仓库名与 `release.yml` 末尾 `mirror-cnb` 的 `github.repository` 判断。
+
+  没配 `CNB_TOKEN` 时 `sync-cnb.yml` 只打一条 warning 就跳过，不会把发版拖红。
 
 ## 本地与 CI 必须同构
 

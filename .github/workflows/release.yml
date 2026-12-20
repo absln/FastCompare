@@ -186,3 +186,17 @@ jobs:
             echo "推送清单失败：默认分支在持续变动" >&2
             exit 1
           fi
+
+  # Mirror the release (and the Git branches/tags) to CNB, which is the update source for users who
+  # cannot reach GitHub reliably. A failure here leaves the CNB mirror behind but never unpublishes
+  # the GitHub release — clients fall back to the GitHub manifest — and `Sync to CNB` can be
+  # dispatched again for the same tag.
+  mirror-cnb:
+    name: Mirror to CNB
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'absln/FastCompare'
+    uses: ./.github/workflows/sync-cnb.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
