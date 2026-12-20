@@ -579,7 +579,9 @@ fn sidecar_path(path: &Path, tag: &str) -> std::io::Result<PathBuf> {
 /// RAR5 keeps Unix seconds; RAR 1.3–4.x keeps the original DOS local wall
 /// clock and `rar-rs` exposes it as civil seconds, so it has to be resolved
 /// against the local zone before it can be written back as a file time.
-fn rar_mtime(secs: u32, nanos: Option<u32>, legacy: bool) -> Option<filetime::FileTime> {
+fn rar_mtime(secs: u32, nanos: Option<u32>, legacy: bool) -> Option<std::time::SystemTime> {
+    use std::time::{Duration, SystemTime};
+
     if secs == 0 {
         return None;
     }
@@ -594,10 +596,14 @@ fn rar_mtime(secs: u32, nanos: Option<u32>, legacy: bool) -> Option<filetime::Fi
     } else {
         i64::from(secs)
     };
-    Some(filetime::FileTime::from_unix_time(
-        epoch,
+    let base = if epoch >= 0 {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(epoch.unsigned_abs()))?
+    } else {
+        SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(epoch.unsigned_abs()))?
+    };
+    base.checked_add(Duration::from_nanos(u64::from(
         nanos.unwrap_or(0).min(999_999_999),
-    ))
+    )))
 }
 
 /// Rebuild a RAR5 container from its decoded members. RAR has no in-place
@@ -674,9 +680,9 @@ fn update_rar_entries(
         let stamp = rar_mtime(mtime, mtime_ns, legacy_time);
         if is_dir {
             if let Some(stamp) = stamp {
-                filetime::set_file_mtime(&scratch_dir, stamp).map_err(|err| {
-                    archive_error(path, format!("RAR 恢复目录 {name} 时间失败：{err}"))
-                })?;
+                fs::set_times(&scratch_dir, fs::FileTimes::new().set_modified(stamp)).map_err(
+                    |err| archive_error(path, format!("RAR 恢复目录 {name} 时间失败：{err}")),
+                )?;
             }
             writer
                 .add_directory(&scratch_dir, normalized(&name))
@@ -687,9 +693,9 @@ fn update_rar_entries(
                 .map_err(|err| archive_error(path, format!("RAR 读取 {name} 失败：{err}")))?;
             fs::write(&scratch_file, &data)?;
             if let Some(stamp) = stamp {
-                filetime::set_file_mtime(&scratch_file, stamp).map_err(|err| {
-                    archive_error(path, format!("RAR 恢复 {name} 时间失败：{err}"))
-                })?;
+                fs::set_times(&scratch_file, fs::FileTimes::new().set_modified(stamp)).map_err(
+                    |err| archive_error(path, format!("RAR 恢复 {name} 时间失败：{err}")),
+                )?;
             }
             writer
                 .add_path_as(

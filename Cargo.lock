@@ -1499,7 +1499,6 @@ dependencies = [
  "chrono",
  "crc32fast",
  "encoding_rs",
- "filetime",
  "flate2",
  "image",
  "memmap2",

@@ -1185,10 +1185,10 @@ impl DirSession {
                                 pair_same_known(self.content.get(&child_rel), a.size, b.size);
                             if same {
                                 count_stat(&mut delta, Status::Same);
-                                if let (Some(x), Some(y)) = (a.mtime, b.mtime) {
-                                    if (x - y).abs() > MINOR_TOLERANCE_MS {
-                                        delta.minor += 1;
-                                    }
+                                if let (Some(x), Some(y)) = (a.mtime, b.mtime)
+                                    && (x - y).abs() > MINOR_TOLERANCE_MS
+                                {
+                                    delta.minor += 1;
                                 }
                             } else {
                                 all_same = false;
@@ -2074,7 +2074,7 @@ mod tests {
     /// 该目录在「仅差异」下消失（目录结论变 Same，统计计入相同）。
     #[test]
     fn subdir_with_one_same_content_file_disappears_after_backfill() {
-        use filetime::{FileTime, set_file_mtime};
+        use std::time::{Duration, SystemTime};
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("l");
         let right = dir.path().join("r");
@@ -2082,16 +2082,13 @@ mod tests {
             std::fs::create_dir_all(root.join("sub")).unwrap();
             std::fs::write(root.join("sub/a.txt"), b"hello").unwrap();
         }
-        set_file_mtime(
-            left.join("sub/a.txt"),
-            FileTime::from_unix_time(1_700_000_000, 0),
-        )
-        .unwrap();
-        set_file_mtime(
-            right.join("sub/a.txt"),
-            FileTime::from_unix_time(1_600_000_000, 0),
-        )
-        .unwrap();
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        for (path, secs) in [
+            (left.join("sub/a.txt"), 1_700_000_000u64),
+            (right.join("sub/a.txt"), 1_600_000_000u64),
+        ] {
+            std::fs::set_times(path, std::fs::FileTimes::new().set_modified(at(secs))).unwrap();
+        }
         let mut session = open(
             &left,
             &right,

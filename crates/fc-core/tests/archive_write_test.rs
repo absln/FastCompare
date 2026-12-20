@@ -60,10 +60,12 @@ fn rar_keeps_untouched_file_and_directory_times() {
     std::fs::write(&file, b"keep").unwrap();
     let dir = temp.path().join("tree");
     std::fs::create_dir(&dir).unwrap();
-    let file_stamp = filetime::FileTime::from_unix_time(1_700_000_100, 0);
-    let dir_stamp = filetime::FileTime::from_unix_time(1_700_000_200, 0);
-    filetime::set_file_mtime(&file, file_stamp).unwrap();
-    filetime::set_file_mtime(&dir, dir_stamp).unwrap();
+    let stamp = |secs: u64| {
+        std::fs::FileTimes::new()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+    };
+    std::fs::set_times(&file, stamp(1_700_000_100)).unwrap();
+    std::fs::set_times(&dir, stamp(1_700_000_200)).unwrap();
 
     let mut writer = ArchiveWriter::create(&path).unwrap();
     writer

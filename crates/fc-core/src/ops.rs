@@ -282,10 +282,10 @@ pub(crate) fn copy_file(
 
     // Timestamps travel with the bytes: otherwise every copied file would
     // immediately show up as a "minor difference" on the next comparison.
-    if let Ok(meta) = fs::metadata(source) {
-        if let Ok(mtime) = meta.modified() {
-            let _ = filetime::set_file_mtime(target, filetime::FileTime::from_system_time(mtime));
-        }
+    if let Ok(meta) = fs::metadata(source)
+        && let Ok(mtime) = meta.modified()
+    {
+        let _ = fs::set_times(target, fs::FileTimes::new().set_modified(mtime));
     }
     Ok(())
 }

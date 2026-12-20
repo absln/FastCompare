@@ -25,7 +25,6 @@ rar-rs = "0.19.2"
 # 会经 core-foundation 与 gpui 的固定版本打架），这里只需要 gzip 的纯 Rust 后端。
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tempfile = "3"
-filetime = "0.2"
 trash = "5"
 # ZIP stores DOS timestamps in local wall-clock time, so they need a real
 # timezone to become epoch milliseconds.
