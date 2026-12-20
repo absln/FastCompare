@@ -246,16 +246,13 @@ fn hash_line(body: &[u8], opts: &DiffOptions) -> u64 {
     // 1 GB run; this does eight bytes per step and still mixes every bit into
     // every byte of the result.
     let mut hash: u64 = 0x243f_6a88_85a3_08d3 ^ trimmed.len() as u64;
-    let mut chunks = trimmed.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    let (chunks, tail) = trimmed.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
         hash = (hash ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         hash ^= hash >> 29;
     }
 
-    let tail = chunks.remainder();
     if !tail.is_empty() {
         let mut word = 0u64;
         for (index, byte) in tail.iter().enumerate() {
