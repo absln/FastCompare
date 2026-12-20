@@ -281,7 +281,10 @@ mod tests {
         assert!(asset.contains(PLATFORM));
         // 四个平台串必须和 release.yml 的 matrix 一一对应
         assert!(
-            matches!(PLATFORM, "windows-x64" | "windows-arm64" | "linux-x64" | "linux-arm64"),
+            matches!(
+                PLATFORM,
+                "windows-x64" | "windows-arm64" | "linux-x64" | "linux-arm64"
+            ),
             "PLATFORM={PLATFORM}"
         );
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
