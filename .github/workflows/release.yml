@@ -96,5 +96,15 @@ jobs:
             echo 'latest-gitee.json unchanged'
           else
             git commit -m "chore: update latest-gitee.json for ${GITHUB_REF_NAME}"
-            git push origin "HEAD:${{ github.event.repository.default_branch }}"
+            branch="${{ github.event.repository.default_branch }}"
+            # 发版期间可能有人往默认分支推（v0.1.2 就撞上了：push 被拒 → release 作业整条标红）。
+            # 先拉回远端再线性追加重试几次，不用 --force。
+            for attempt in 1 2 3; do
+              git fetch origin "$branch"
+              git rebase "origin/$branch"
+              if git push origin "HEAD:$branch"; then exit 0; fi
+              sleep $((attempt * 5))
+            done
+            echo "推送 latest-gitee.json 失败：默认分支在持续变动" >&2
+            exit 1
           fi
