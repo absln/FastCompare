@@ -1,16 +1,32 @@
-//! 设置对话框：和 DbGlass / MarkDocs 长一个样——点标题栏的 `⚙`，中间弹出一块，
-//! 左边分类、右边内容，底部只有「关闭」。每一项都是改完立刻生效，没有「应用 / 取消」。
+//! 设置窗：**独立窗口**（对齐 DbGlass 的选项窗）。点标题栏的 `⚙` / 按 `Ctrl+,` 拉起来，
+//! 左边分类、右边内容，底部只有「关闭」；窗口自带标题栏与最小化 / 最大化 / 关闭。
 //!
 //! 四页装完全部开关：通用（语言 / 主题样式 / 默认比较规则）、快捷键（键位就地点改）、
 //! 操作系统集成（资源管理器右键菜单）、关于（版本信息 + 检查更新与更新源）。
 //! 首页不再摆这些开关——一个入口、一处生效，改东西不用先想起来它在哪一页。
+//!
+//! 为什么要独立窗口：以前它是盖在主窗上的一块浮层，两个毛病都来自「属于主窗」——
+//! 开设置要主窗重画（关联 / 键位这类慢活一多，点一下整窗僵住），
+//! 浮层盖住标题栏时连最小化 / 最大化 / 关闭都点不着。
+//! 现在设置窗只画外框，设置项仍归 `Fcmp`：设置窗 observe 主视图，主视图 `notify` 一次
+//! 两个窗口一起刷新，哪边都不需要知道对方的存在。
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, SharedString, div, px, relative, rgb};
+use gpui::{
+    AnyElement, App, Bounds, Context, FocusHandle, MouseButton, Render, SharedString, Subscription,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowControlArea, WindowOptions, div, px,
+    rgb, size,
+};
 
 use crate::i18n::{Lang, tr, trf, trs};
 use crate::update;
-use crate::{ACCENT, BORDER, CompareRule, DIM, FG, FIELD, Fcmp, PANEL, shellmenu};
+use crate::{ACCENT, BORDER, BG, CompareRule, DIM, FG, FIELD, Fcmp, PANEL, shellmenu};
+
+/// 设置窗默认 / 最小尺寸（逻辑像素），和 DbGlass 的 860×620 / 720×480 同一量级
+const SETTINGS_W: f32 = 860.0;
+const SETTINGS_H: f32 = 620.0;
+const SETTINGS_MIN_W: f32 = 700.0;
+const SETTINGS_MIN_H: f32 = 460.0;
 
 /// 设置窗左侧的分类
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -50,13 +66,96 @@ impl SettingsTab {
 }
 
 impl Fcmp {
+    /// 打开设置窗：**独立窗口**（和 DbGlass 的选项窗同一形态），不再主窗里盖一块浮层。
+    ///
+    /// 浮层那套的两个毛病都来自「它是主窗的一部分」：开设置要主窗重画（一卡就整窗僵），
+    /// 而且浮层一盖，标题栏上的最小化 / 最大化 / 关闭就点不着了。
+    /// 已经开着就抬到最前；句柄失效（用户拿 ✕ 关的）就当没开。
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_window.take() {
+            let alive = handle
+                .update(cx, |_, window, _| {
+                    window.activate_window();
+                    window.refresh();
+                })
+                .is_ok();
+            if alive {
+                self.settings_window = Some(handle);
+                return;
+            }
+        }
         self.show_settings = true;
         cx.notify();
+
+        let weak = cx.weak_entity();
+        // 在自己窗口的 update 里再开窗口会重入窗口借用，挪到下一拍
+        cx.defer(move |cx: &mut App| {
+            if weak.upgrade().is_none() {
+                return;
+            }
+            let bounds = Bounds::centered(None, size(px(SETTINGS_W), px(SETTINGS_H)), cx);
+            let for_view = weak.clone();
+            let for_store = weak.clone();
+            let opened = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(SETTINGS_MIN_W), px(SETTINGS_MIN_H))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(SharedString::from(format!("FastCompare · {}", trs("设置")))),
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    // `open_window` 不会把自己抬到前面
+                    window.activate_window();
+                    let view = cx.new(|cx| SettingsWindow::new(for_view.clone(), window, cx));
+                    let focus = view.read(cx).focus.clone();
+                    window.focus(&focus, cx);
+                    view
+                },
+            );
+            // `open_window` 返回 Task：丢掉就等于取消开窗，所以必须等它并记下句柄
+            cx.spawn(async move |cx| {
+                let opened = opened.await;
+                let _ = cx.update(|cx| {
+                    for_store.update(cx, |app, cx| {
+                        match opened {
+                            Ok(handle) => app.settings_window = Some(handle),
+                            Err(e) => {
+                                app.show_settings = false;
+                                app.status = trf(format!("设置窗打不开：{e}")).into();
+                            }
+                        }
+                        cx.notify();
+                    })
+                });
+            })
+            .detach();
+        });
     }
 
-    /// 整块设置对话框。调用方把它挂在根节点最后，盖住正文。
-    pub(crate) fn settings_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// 关设置窗。`window` 给的是设置窗自己（它内部点「关闭」/ 按 Esc），
+    /// 为 `None` 时从主窗那边关（拿句柄关，挪到下一拍避免重入窗口表）。
+    pub(crate) fn close_settings(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        self.show_settings = false;
+        let handle = self.settings_window.take();
+        match window {
+            Some(window) => window.remove_window(),
+            None => {
+                if let Some(handle) = handle {
+                    cx.defer(move |cx: &mut App| {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    });
+                }
+            }
+        }
+    }
+
+    /// 设置窗的主体：左分类 + 右内容。**外框（标题栏、关闭按钮、窗口尺寸）在独立窗口那边**，
+    /// 这里只画里面那两块，状态还都归 `Fcmp`。
+    pub(crate) fn settings_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let tab = self.settings_tab;
 
         // 左列分类
@@ -97,114 +196,30 @@ impl Fcmp {
             SettingsTab::About => self.cfg_about(cx),
         };
 
-        let panel = div()
-            .id("cfg-panel")
-            // 面板自己吃掉点击：底下正文的列表会把选中挪走
-            .occlude()
-            .w(px(780.0))
-            .h(px(520.0))
-            // 窗口被拉小的时候整块跟着缩，否则底部「关闭」会被裁掉
-            .max_w(relative(0.94))
-            .max_h(relative(0.92))
-            .flex()
-            .flex_col()
-            .rounded(px(10.0))
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .shadow_lg()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px_4()
-                    .h(px(44.0))
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(FG))
-                            .child(trs("设置")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(DIM))
-                            .child(format!("FastCompare {}", update::APP_VERSION)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h_0()
-                    .child(nav.border_r_1().border_color(rgb(BORDER)))
-                    .child(
-                        div()
-                            .id("cfg-body")
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .flex_1()
-                            .min_w_0()
-                            .p_4()
-                            .overflow_hidden()
-                            .child(body),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .px_4()
-                    .h(px(52.0))
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .child(
-                        div()
-                            .id("cfg-close")
-                            .px_4()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_sm()
-                            .text_color(rgb(0xffffff))
-                            .bg(rgb(ACCENT))
-                            .child(trs("关闭"))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.show_settings = false;
-                                cx.notify();
-                            })),
-                    ),
-            );
-
-        // 遮罩：点空白处关掉
         div()
-            .absolute()
-            .inset_0()
             .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::rgba(0x00000066))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
-                    this.show_settings = false;
-                    cx.notify();
-                }),
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(nav.border_r_1().border_color(rgb(BORDER)))
+            .child(
+                div()
+                    .id("cfg-body")
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .p_4()
+                    // 窗口拉小 / 内容比窗口高时要能滚：以前 overflow_hidden 会把最后一截直接裁掉
+                    .overflow_y_scroll()
+                    .child(body),
             )
-            .child(panel)
             .into_any_element()
     }
+
 
     /// 通用：界面语言 + 主题样式 + 默认比较规则
     fn cfg_general(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -322,7 +337,8 @@ impl Fcmp {
                 true,
                 cx,
                 |this, cx| {
-                    this.show_settings = false;
+                    // 键位表是主窗里的浮层：先收设置窗，再把浮层摆出来
+                    this.close_settings(None, cx);
                     this.help_open = true;
                     cx.notify();
                 },
@@ -569,4 +585,230 @@ fn cfg_button(
             cx.notify();
         }))
         .into_any_element()
+}
+
+/// 设置窗的根视图：**只画外框**（标题栏 / 关闭按钮 / 滚动容器），
+/// 里面那两块（左分类、右内容）由 `Fcmp::settings_body` 画——设置项的状态都在 `Fcmp` 上。
+///
+/// 它 `observe` 主视图：主视图那边任何一次 `notify()`（换主题、改语言、切比较规则、
+/// 更新状态变化）都会让设置窗跟着重画一帧，不需要两边互相知道。
+pub(crate) struct SettingsWindow {
+    app: WeakEntity<Fcmp>,
+    focus: FocusHandle,
+    _sub: Option<Subscription>,
+}
+
+impl SettingsWindow {
+    pub(crate) fn new(app: WeakEntity<Fcmp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let sub = app
+            .upgrade()
+            .map(|entity| cx.observe(&entity, |_, _, cx| cx.notify()));
+        // 系统 ✕ 关窗不经过我们的按钮：这里把「设置窗开着」的标记与句柄清掉
+        let weak = app.clone();
+        window.on_window_should_close(cx, move |_window, cx| {
+            if let Some(app) = weak.upgrade() {
+                app.update(cx, |app, cx| {
+                    app.show_settings = false;
+                    app.settings_window = None;
+                    cx.notify();
+                });
+            }
+            true
+        });
+        Self {
+            app,
+            focus: cx.focus_handle(),
+            _sub: sub,
+        }
+    }
+
+    /// 右上角一个窗口按钮：`WindowControlArea` 让系统接管（Snap Layouts、双击最大化都跟原生一致）
+    fn win_button(
+        id: &'static str,
+        area: WindowControlArea,
+        glyph: &'static str,
+        close: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .w(px(46.0))
+            .h_full()
+            .text_xs()
+            .text_color(rgb(DIM))
+            .cursor_pointer()
+            .hover(move |style| {
+                if close {
+                    style
+                        .bg(gpui::rgb(0xe81123))
+                        .text_color(gpui::rgb(0xffffff))
+                } else {
+                    style.bg(rgb(0x1f232b)).text_color(rgb(FG))
+                }
+            })
+            .window_control_area(area)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_this, _event, window: &mut Window, _cx| match area {
+                    WindowControlArea::Min => window.minimize_window(),
+                    WindowControlArea::Max => window.zoom_window(),
+                    _ => window.remove_window(),
+                }),
+            )
+            .child(glyph)
+            .into_any_element()
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 内容由主视图画（状态都在它身上）；主视图没了就画个空壳，别 panic
+        let body = self
+            .app
+            .upgrade()
+            .map(|app| app.update(cx, |app, cx| app.settings_body(cx)))
+            .unwrap_or_else(|| div().into_any_element());
+
+        div()
+            .id("cfg-window")
+            // 焦点放整窗：改键位 / Esc 都要先收到键盘
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(PANEL))
+            .text_color(rgb(FG))
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                // 正在改键位：这一下按键归改键吃（Esc 也是「取消改键」，不关窗）
+                let picking = this
+                    .app
+                    .upgrade()
+                    .map(|app| app.read(cx).key_pick.is_some())
+                    .unwrap_or(false);
+                if picking {
+                    let keystroke = ev.keystroke.clone();
+                    if let Some(app) = this.app.upgrade() {
+                        app.update(cx, |app, cx| {
+                            app.key_pick_input(&keystroke, cx);
+                        });
+                    }
+                    cx.notify();
+                    return;
+                }
+                if ev.keystroke.key == "escape"
+                    && let Some(app) = this.app.upgrade()
+                {
+                    app.update(cx, |app, cx| app.close_settings(Some(window), cx));
+                }
+            }))
+            // 标题栏：左整块拖拽区，右边三个窗口按钮
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .h(px(32.0))
+                    .bg(rgb(BG))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .id("cfg-title-drag")
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .h_full()
+                            .pl_3()
+                            .window_control_area(WindowControlArea::Drag)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_this, _event, window: &mut Window, _cx| {
+                                    window.start_window_move();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().text_xs().text_color(rgb(ACCENT)).child("◆"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(DIM))
+                                            .child(SharedString::from(tr(
+                                                "FastCompare · 设置",
+                                            ))),
+                                    ),
+                            ),
+                    )
+                    .child(Self::win_button(
+                        "cfg-win-min",
+                        WindowControlArea::Min,
+                        "—",
+                        false,
+                        cx,
+                    ))
+                    .child(Self::win_button(
+                        "cfg-win-max",
+                        WindowControlArea::Max,
+                        "▢",
+                        false,
+                        cx,
+                    ))
+                    .child(Self::win_button(
+                        "cfg-win-close",
+                        WindowControlArea::Close,
+                        "✕",
+                        true,
+                        cx,
+                    )),
+            )
+            .child(div().flex().flex_1().min_h_0().child(body))
+            // 底部：提示 + 关闭
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .h(px(52.0))
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(SharedString::from(tr(
+                                "改动即时生效，自动记住；Esc 或「关闭」收起本窗",
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .id("cfg-window-close")
+                            .px_4()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(rgb(0xffffff))
+                            .bg(rgb(ACCENT))
+                            .child(trs("关闭"))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                if let Some(app) = this.app.upgrade() {
+                                    app.update(cx, |app, cx| {
+                                        app.close_settings(Some(window), cx);
+                                    });
+                                }
+                            })),
+                    ),
+            )
+    }
 }

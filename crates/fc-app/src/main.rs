@@ -1604,9 +1604,11 @@ struct Fcmp {
     home: bool,
     /// 会话面板是否打开。
     show_sessions: bool,
-    /// 设置对话框是否打开（标题栏 `⚙`，见 `settings.rs`）。
+    /// 设置窗（独立窗口）是否开着（标题栏 `⚙` / `Ctrl+,`，见 `settings.rs`）。
     show_settings: bool,
-    /// 设置对话框当前分类。
+    /// 设置窗句柄：`None` 表示没开。关窗后置回 `None`，下次点 `⚙` 重开。
+    settings_window: Option<gpui::WindowHandle<settings::SettingsWindow>>,
+    /// 设置窗当前分类。
     settings_tab: settings::SettingsTab,
     /// 会话面板里正在给当前比较起名字。
     naming: bool,
@@ -1941,6 +1943,7 @@ impl Fcmp {
             home: false,
             show_sessions: false,
             show_settings: false,
+            settings_window: None,
             settings_tab: settings::SettingsTab::default(),
             naming: false,
             session_form: None,
@@ -14769,20 +14772,15 @@ impl Fcmp {
             return self.open_rename(None, cx);
         }
 
-        // Ctrl+,：设置窗。只在设置窗没开时响应，开着时按 Ctrl+, 不叠加
-        if keystroke.modifiers.control
-            && !keystroke.modifiers.alt
-            && keystroke.key == ","
-            && !self.show_settings
-        {
+        // Ctrl+,：设置窗（独立窗口）。开着就抬到最前，不叠加
+        if keystroke.modifiers.control && !keystroke.modifiers.alt && keystroke.key == "," {
             self.open_settings(cx);
             return;
         }
 
-        // Esc：设置窗盖在最上层，先关它
+        // Esc：设置窗开着就先收它（主窗拿得到键盘时才有这一步——通常它在设置窗里自己收）
         if keystroke.key == "escape" && self.show_settings {
-            self.show_settings = false;
-            cx.notify();
+            self.close_settings(None, cx);
             return;
         }
 
@@ -21754,6 +21752,20 @@ impl Render for Fcmp {
                 }
             }
         }
+        // `FCMP_DEBUG_SETTINGS=general|shortcuts|integration|about`：进界面就把设置窗拉起来
+        // （设置是独立窗口，截图 / 验收脚本按标题「FastCompare · 设置」找它）
+        if let Ok(spec) = std::env::var("FCMP_DEBUG_SETTINGS") {
+            static OPENED: AtomicBool = AtomicBool::new(false);
+            if !OPENED.swap(true, Ordering::SeqCst) {
+                self.settings_tab = match spec.as_str() {
+                    "shortcuts" => settings::SettingsTab::Shortcuts,
+                    "integration" => settings::SettingsTab::Integration,
+                    "about" => settings::SettingsTab::About,
+                    _ => settings::SettingsTab::General,
+                };
+                self.open_settings(cx);
+            }
+        }
         let mut root = div()
             .relative()
             .flex()
@@ -21919,10 +21931,7 @@ impl Render for Fcmp {
         if self.show_sessions {
             root = root.child(self.sessions_panel(cx));
         }
-        // 设置对话框放最后：盖在所有面板之上
-        if self.show_settings {
-            root = root.child(self.settings_dialog(cx));
-        }
+        // 设置是**独立窗口**（见 `settings.rs`），不再往主窗上盖一块浮层
 
         root.into_any_element()
     }
