@@ -20,7 +20,7 @@ use gpui::{
 
 use crate::i18n::{Lang, tr, trf, trs};
 use crate::update;
-use crate::{ACCENT, BORDER, BG, CompareRule, DIM, FG, FIELD, Fcmp, PANEL, shellmenu};
+use crate::{ACCENT, BG, BORDER, CompareRule, DIM, FG, FIELD, Fcmp, PANEL, shellmenu};
 
 /// 设置窗默认 / 最小尺寸（逻辑像素），和 DbGlass 的 860×620 / 720×480 同一量级
 const SETTINGS_W: f32 = 860.0;
@@ -219,7 +219,6 @@ impl Fcmp {
             )
             .into_any_element()
     }
-
 
     /// 通用：界面语言 + 主题样式 + 默认比较规则
     fn cfg_general(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -741,9 +740,7 @@ impl Render for SettingsWindow {
                                         div()
                                             .text_xs()
                                             .text_color(rgb(DIM))
-                                            .child(SharedString::from(tr(
-                                                "FastCompare · 设置",
-                                            ))),
+                                            .child(SharedString::from(tr("FastCompare · 设置"))),
                                     ),
                             ),
                     )
