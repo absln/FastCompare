@@ -12,12 +12,15 @@ CI 那次没跑成、或者仓库 secret 后来才配好，用它把旧 tag 补�
 
 需要：node（打包脚本与上传脚本都是 .mjs）、git 远端 origin 可推、CNB_TOKEN 有 repo-code:rw 与 release 写权限。
 资产默认从 GitHub release 现下（`-AssetsDir` 可以指向本地已有的 dist 目录，省一次下载）。
+国内直连 github.com 常常只有几十 KB/s，所以默认先走 `-Proxy` 的加速前缀（默认 gh-proxy.com），
+下完拿 release 里记的 `sha256:` 摘要逐件核对，对不上就换直连再试——慢总比下到坏包强。
 #>
 param(
     [string]$Tag = '',
     [string]$Repo = 'absln/FastCompare',
     [string]$CnbRepository = 'absln/fastcompare',
     [string]$AssetsDir = '',
+    [string]$Proxy = 'https://gh-proxy.com/',
     [switch]$SkipPushRefs,
     [switch]$SkipPullRefs
 )
@@ -64,7 +67,25 @@ try {
                 continue
             }
             Write-Host "==> 下载 $name（$([math]::Round($want.size / 1MB, 1)) MB）"
-            Invoke-WebRequest -Uri $want.browser_download_url -OutFile $path -TimeoutSec 3600
+            # 先走加速前缀，摘要对不上或失败再退回直连：release 记着 sha256，坏包当场就能认出来。
+            $sources = @()
+            if ($Proxy) { $sources += $Proxy }
+            $sources += ''
+            $got = $false
+            foreach ($base in $sources) {
+                $label = if ($base) { $base } else { 'github.com 直连' }
+                try {
+                    Invoke-WebRequest -Uri ($base + $want.browser_download_url) -OutFile $path -TimeoutSec 3600
+                } catch {
+                    Write-Host "    失败（$label）：$($_.Exception.Message)"
+                    continue
+                }
+                $have = 'sha256:' + (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower()
+                if (-not $want.digest -or $have -eq $want.digest) { $got = $true; break }
+                Write-Host "    摘要不符（$label），换下一个来源"
+                Remove-Item -LiteralPath $path -Force
+            }
+            if (-not $got) { throw "下载 $name 失败：所有来源都下不下来" }
         }
     }
 

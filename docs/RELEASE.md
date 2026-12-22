@@ -125,8 +125,7 @@ pwsh -File .\scripts\release.ps1 -Push
 
 - **CNB**（三仓同一套）：`sync-cnb.yml` + `.github/scripts/sync-cnb-release.mjs`。
   `publish` 之后自动跑 `mirror-cnb`：先把分支与 tag 推到 `cnb.cool/<CNB_REPOSITORY>`，
-  再把本次 release 的资产重下一遍、用 CNB 下载地址重出一份 `latest.json`，逐件上传到 CNB release
-  （清单最后传，避免 `latest` 先指到还没传完的包）。GitHub 的 release 始终是权威版本：
+  再把本次 release 的资产重下一遍、用 CNB 下载地址重出一份 `latest.json`，逐件上传到 CNB release  （清单最后传，避免 `latest` 先指到还没传完的包）。GitHub 的 release 始终是权威版本：
   这一步失败只是镜像落后，客户端会退回 GitHub 清单，同一个 tag 也可以手动重跑 `Sync to CNB`。
 
   镜像目标已经建好：FastCompare → `cnb.cool/absln/fastcompare`，MarkDocs → `cnb.cool/absln/markdocs`，
@@ -151,7 +150,9 @@ pwsh -File .\scripts\release.ps1 -Push
   ```
 
   （`scripts/mirror-cnb.ps1` 会用 GitHub API 把该 tag 的四个包下全、重出 CNB 版清单再上传，
-  跳过已经下好的文件；`-SkipPushRefs` 只搬 release 资产不动 Git 引用。手动跑同一条链也可以：）
+  跳过已经下好的文件；`-SkipPushRefs` 只搬 release 资产不动 Git 引用。国内直连 github.com 常常
+  只有几十 KB/s，脚本默认先走 `-Proxy https://gh-proxy.com/` 这个加速前缀，下完用 release 里记的
+  `sha256:` 逐件核对，对不上或失败再退回直连，`-Proxy ''` 可关掉加速。手动跑同一条链也可以：）
 
   ```
   CNB_TOKEN=<令牌> CNB_REPOSITORY=absln/fastcompare node .github/scripts/sync-cnb-release.mjs \
