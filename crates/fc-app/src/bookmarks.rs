@@ -51,8 +51,8 @@ impl Mark {
 }
 
 fn path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(base).join("fcmp").join("bookmarks.json"))
+    let base = crate::store::data_base()?;
+    Some(base.join("fcmp").join("bookmarks.json"))
 }
 
 /// 读回来。文件没有、坏了都当空表 —— 书签丢了不该影响开文件。

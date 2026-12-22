@@ -642,11 +642,9 @@ impl Ops {
     }
 }
 
-/// 账本的位置：和 `session.json` 同一个目录。
+/// 账本的位置：和 `session.json` 同一个目录（根目录由 `store::data_base` 按平台给）。
 fn journal_file() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?;
+    let base = crate::store::data_base()?;
     Some(base.join("fcmp").join("ops-journal.json"))
 }
 

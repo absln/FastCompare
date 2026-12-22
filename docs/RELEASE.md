@@ -26,15 +26,15 @@
 只有一个发布目录：**`dist/`**（已进 `.gitignore`）。所有平台的包都往这里摊，文件名自带平台串：
 
 ```
-<App>-<version>-<platform>.zip        # Windows 绿色包
+<App>-<version>-<platform>.zip        # Windows 绿色包 / macOS 应用包（里面是 .app）
 <App>-<version>-<platform>.tar.gz     # Linux 包（-Archive tar.gz）
 <asset>.sha256                        # 与 sha256sum 输出同格式
 latest.json                            # 清单（GitHub 下载地址，收全所有平台）
 VERSION.txt                            # 本次构建的人读摘要
 ```
 
-`<platform>` 是 `windows-x64` / `windows-arm64` / `linux-x64` / `linux-arm64`（FastCompare、DbGlass），
-MarkDocs 的前两档历史串是 `win64` / `win64-arm64`（老客户端地址模板依赖，不改）。
+`<platform>` 是 `windows-x64` / `windows-arm64` / `linux-x64` / `linux-arm64` / `macos-x64` / `macos-arm64`
+（FastCompare、DbGlass），MarkDocs 的前两档历史串是 `win64` / `win64-arm64`（老客户端地址模板依赖，不改）。
 客户端就是按资产名里的这个子串认领自己那一份，**不要随手改**；匹配时必须要求平台串后面紧跟
 `.zip` / `.tar.gz`，否则 `win64` 会把 `win64-arm64` 一起认走。
 
@@ -47,10 +47,16 @@ pwsh -File .\scripts\release.ps1 -Platform windows-x64   -Archive zip
 pwsh -File .\scripts\release.ps1 -Platform windows-arm64 -Archive zip
 pwsh -File .\scripts\release.ps1 -Platform linux-x64     -Archive tar.gz
 pwsh -File .\scripts\release.ps1 -Platform linux-arm64   -Archive tar.gz
+pwsh -File .\scripts\release.ps1 -Platform macos-x64     -Archive zip
+pwsh -File .\scripts\release.ps1 -Platform macos-arm64   -Archive zip
 ```
 
 - `-Platform` 只影响资产名与 `VERSION.txt`，缺省取 `$cfg.Platform`。
 - `-Archive` 决定压成 `zip`（`Compress-Archive`）还是 `tar.gz`（`tar -czf`，Windows 自带的 GNU tar 也能跑）。
+- `macos-*` 会走另一条打包分支：先拼出 `FastCompare.app/Contents/{MacOS,Info.plist,PkgInfo}`，
+  再用 `codesign --sign -` 做一次临时签名，最后用 `zip -qry` 压（`Compress-Archive` 会把可执行位抹成
+  644，解压出来的 app 点了没反应）。CI 的 macOS runner 是自带的 macOS + pwsh，无需额外依赖。
+  分发上仍是非签名包：首次打开要右键 →「打开」，这是没有开发者证书前的唯一办法。
 - **同一个版本可以反复跑**：`dist/` 不清空，各平台的包与 `.sha256` 累积并存；
   每次跑都会重出清单，`make-manifest.mjs` 把 `dist/` 里本版本的所有资产一次收全，
   所以清单天然带多条 `assets`，客户端按平台串自己挑。

@@ -105,8 +105,9 @@
   其余功能不受影响。
 
 六、已知限制
-  - 只出 Windows x64 包；Linux / macOS 需要自行编译（桌面集成模板在 scripts 与
-    shellmenu.rs 里，能生成 KDE / Nemo / macOS Quick Action）。
+  - 发布六平台：Windows x64 / arm64（绿色包）、Linux x64 / arm64（tar.gz）、macOS x64 / arm64
+    （zip 里是 FastCompare.app）。macOS 包没有开发者证书签名，首次打开要右键 →「打开」一次；
+    配置与会话落在 ~/.config/FastCompare（Linux 同理，认 XDG_CONFIG_HOME）。
   - exe 没有版本信息资源（文件属性里的版本号为空）；应用内的版本号取自 Cargo.toml。
   - xlsx 只读：网格里改不了单元格，写回请用 Excel；其它表格格式可逐格改写。
   - 比较规则：智能档（默认）Word 比正文、Excel 比单元格、文本折 BOM 与 CRLF/LF、其余逐字节。
@@ -117,5 +118,5 @@
     UTF-8 BOM、或 CRLF 与 LF 混用，字节数差几个也算相同——界面「仅差异」不列、命令行 --dir 也
     报 =（只差末尾换行仍算差异）。被过滤掉的条目按「不存在」处理，所以「只有构建产物不同」的
     目录也会判相同；想让它们重新参与比较，把过滤框里那几行删掉即可。
-  - 自动更新只换 exe：更新包里的 FastCompareCli.exe 与右键菜单脚本不会替你覆盖，
-    要更新命令行请解压新包手动替换。
+  - 自动更新只换主程序（Windows 是 FastCompare.exe，macOS 是 app 包里那个可执行文件）：
+    更新包里的 FastCompareCli 与右键菜单脚本不会替你覆盖，要更新命令行请解压新包手动替换。

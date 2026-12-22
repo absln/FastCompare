@@ -29,8 +29,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS 的 GPUI 壳还要 Objective-C 那套依赖，发布也不出 mac 包，先不收进矩阵
-        os: [ubuntu-latest, windows-latest]
+        # macOS 已经进发布矩阵（release.yml 里两条 macos 腿），这里跟着收进来：
+        # GPUI 的 macOS 后端要 Metal / Objective-C 那套系统框架，编译错只有真机才看得见，
+        # 等发版才发现就晚了。macos-latest 是 arm64，x64 那条腿仍由发版时的 macos-15-intel 守。
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       # 工具链版本只在 rust-toolchain.toml 里写（三仓同一版），这里现读现装。

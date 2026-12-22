@@ -30,8 +30,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      # 加平台就在这里加一条。四个平台都用原生 runner 编，不做交叉编译：
+      # 加平台就在这里加一条。六个平台都用原生 runner 编，不做交叉编译：
       # platform 决定资产名后缀，archive 决定压成 zip 还是 tar.gz。
+      # macOS 两条腿出的 zip 里是 FastCompare.app（见 scripts/release.ps1 的 $onMac 分支）。
       matrix:
         include:
           - os: windows-latest
@@ -46,6 +47,12 @@ jobs:
           - os: ubuntu-22.04-arm
             platform: linux-arm64
             archive: tar.gz
+          - os: macos-15-intel
+            platform: macos-x64
+            archive: zip
+          - os: macos-15
+            platform: macos-arm64
+            archive: zip
     steps:
       - uses: actions/checkout@v4
 

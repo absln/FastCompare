@@ -31,4 +31,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 tempfile = "3"
 
 [build-dependencies]
+
+# 只有 Windows 的 build.rs 要编图标资源；不限定 target 的话 macOS / Linux 上也会去拉
+# winapi 那一套，白白多一份只在别的平台上用得着的依赖。
+[target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

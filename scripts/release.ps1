@@ -67,10 +67,13 @@ $tag = "v$Version"
 # 平台串可以用 -Platform 覆盖：同一个版本会攒多个平台的包在 dist 里，清单自动收全。
 $Platform = if ($Platform) { $Platform } else { $cfg.Platform }
 $name = "$App-$Version-$Platform"
-# exe 后缀跟着宿主走：Windows 上是 .exe，Linux 上没有
+# exe 后缀跟着宿主走：Windows 上是 .exe，Linux / macOS 上没有
 # （$IsWindows 只有 PowerShell 7 才有；用 5.1 跑本脚本时它是 $null，会去找无后缀的文件）
 $onWindows = if ($null -ne $IsWindows) { $IsWindows } else { $env:OS -eq 'Windows_NT' }
 $ext = if ($onWindows) { '.exe' } else { '' }
+# macOS 不给裸二进制：要打成 .app（Info.plist + Contents/MacOS/），否则没有 Dock 图标、
+# 拿不到前台激活，arm64 上未签名的裸可执行文件还会直接被内核杀掉。
+$onMac = $Platform -like 'macos-*'
 Write-Step "版本 $Version（tag $tag，平台 $Platform）"
 
 $commit = (git rev-parse --short HEAD).Trim()
@@ -104,19 +107,63 @@ if (Test-Path 'stage') { Remove-Item 'stage' -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 $produced = @()
-foreach ($stem in $cfg.ExeMap.Keys) {
-    $from = "target/release/$stem$ext"
-    $to = "$($cfg.ExeMap[$stem])$ext"
-    if (-not (Test-Path $from)) { throw "缺产物：$from" }
-    Copy-Item $from "$stage/$to"
-    $produced += $from
-}
-foreach ($src in $cfg.Extra.Keys) {
-    if (-not (Test-Path $src)) {
-        Write-Host "跳过缺失的随包文件：$src" -ForegroundColor Yellow
-        continue
+if ($onMac) {
+    # .app 骨架：Contents/MacOS 放可执行文件，Info.plist 交代包名与版本，
+    # PkgInfo 让 Finder 一眼认出这是 APPL。图标先不塞（仓库里只有 Windows 的 .ico）。
+    Write-Step "打 macOS 应用包 $App.app"
+    $bundle = "$stage/$App.app"
+    $macosDir = "$bundle/Contents/MacOS"
+    New-Item -ItemType Directory -Force -Path $macosDir | Out-Null
+    New-Item -ItemType Directory -Force -Path "$bundle/Contents/Resources" | Out-Null
+    foreach ($stem in $cfg.ExeMap.Keys) {
+        $from = "target/release/$stem$ext"
+        if (-not (Test-Path $from)) { throw "缺产物：$from" }
+        Copy-Item $from "$macosDir/$($cfg.ExeMap[$stem])"
+        $produced += $from
     }
-    Copy-Item $src "$stage/$($cfg.Extra[$src])"
+    $plist = @"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>$App</string>
+    <key>CFBundleDisplayName</key><string>$App</string>
+    <key>CFBundleIdentifier</key><string>com.fcmp.fastcompare</string>
+    <key>CFBundleExecutable</key><string>$App</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleShortVersionString</key><string>$Version</string>
+    <key>CFBundleVersion</key><string>$Version</string>
+    <key>LSMinimumSystemVersion</key><string>11.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSRequiresAquaSystemAppearance</key><false/>
+</dict>
+</plist>
+"@
+    Set-Content -LiteralPath "$bundle/Contents/Info.plist" -Value $plist -Encoding utf8 -NoNewline
+    Set-Content -LiteralPath "$bundle/Contents/PkgInfo" -Value 'APPL????' -Encoding ascii -NoNewline
+    # 临时签名（ad-hoc）：Apple Silicon 上完全未签名的可执行文件会被内核直接杀掉，
+    # 本地 `cargo build` 出来的也一样。正式分发还需要开发者证书 + 公证，这里先保证能打开。
+    if (Get-Command codesign -ErrorAction SilentlyContinue) {
+        & codesign --force --deep --sign - $bundle
+        if ($LASTEXITCODE -ne 0) { Write-Host '临时签名失败，包仍会产出（首次打开要多点一次右键→打开）' -ForegroundColor Yellow }
+    }
+} else {
+    foreach ($stem in $cfg.ExeMap.Keys) {
+        $from = "target/release/$stem$ext"
+        $to = "$($cfg.ExeMap[$stem])$ext"
+        if (-not (Test-Path $from)) { throw "缺产物：$from" }
+        Copy-Item $from "$stage/$to"
+        $produced += $from
+    }
+    foreach ($src in $cfg.Extra.Keys) {
+        if (-not (Test-Path $src)) {
+            Write-Host "跳过缺失的随包文件：$src" -ForegroundColor Yellow
+            continue
+        }
+        Copy-Item $src "$stage/$($cfg.Extra[$src])"
+    }
 }
 
 if ($cfg.Readme) {
@@ -125,7 +172,7 @@ if ($cfg.Readme) {
 }
 
 New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
-if ($cfg.DistFlat) {
+if ($cfg.DistFlat -and -not $onMac) {
     foreach ($stem in $cfg.ExeMap.Keys) {
         Copy-Item "target/release/$stem$ext" "dist/$($cfg.ExeMap[$stem])$ext" -Force
     }
@@ -140,6 +187,12 @@ if ($Archive -eq 'tar.gz') {
     Push-Location $stage
     try { tar -czf "../../dist/$name.$Archive" . ; $tarCode = $LASTEXITCODE } finally { Pop-Location }
     if ($tarCode -ne 0) { throw "tar 打包失败（$tarCode）" }
+} elseif ($onMac -and (Get-Command zip -ErrorAction SilentlyContinue)) {
+    # macOS 上用 zip -y：要保住 .app 里的可执行位（Compress-Archive 会把它抹成 644，
+    # 解压出来的 app 点了没反应）以及 .app 内部的符号链接。
+    Push-Location $stage
+    try { zip -qry (Resolve-Path "../dist/$name.$Archive") . ; $zipCode = $LASTEXITCODE } finally { Pop-Location }
+    if ($zipCode -ne 0) { throw "zip 打包失败（$zipCode）" }
 } else {
     Compress-Archive -Path "$stage/*" -DestinationPath $asset -CompressionLevel Optimal
 }

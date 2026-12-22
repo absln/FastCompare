@@ -322,12 +322,27 @@ fn file() -> Option<PathBuf> {
     app_dir().map(|dir| dir.join("session.json"))
 }
 
+/// 用户级配置根目录，三平台各按各的习惯：
+///
+/// - Windows：`%APPDATA%`，退一步 `%LOCALAPPDATA%`
+/// - macOS / Linux：`$XDG_CONFIG_HOME`，退一步 `$HOME/.config`（Linux 惯例，macOS 上同样能用）
+///
+/// 以前只认 `APPDATA`，macOS 上它不存在 —— `app_dir()` 直接返回 `None`，会话、书签、
+/// 撤销账本全都不落盘，用户装上去第一件事就是「怎么什么都不记得」。
+pub fn data_base() -> Option<PathBuf> {
+    if let Some(base) = std::env::var_os("APPDATA").or_else(|| std::env::var_os("LOCALAPPDATA")) {
+        return Some(PathBuf::from(base));
+    }
+    if let Some(base) = std::env::var_os("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(base));
+    }
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+}
+
 /// `%APPDATA%\FastCompare`：会话与 CRC 缓存都放这里。
 /// 产品改名之前是 `%APPDATA%\fcmp`，首次启动把里面的文件搬过来，老会话不丢。
 pub fn app_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?;
+    let base = data_base()?;
     let dir = base.join("FastCompare");
     migrate_legacy_dir(&base, &dir);
     Some(dir)
