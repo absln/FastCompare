@@ -35,12 +35,12 @@ try {
     Write-Host "==> 补推 $Tag 到 cnb.cool/$CnbRepository"
 
     if (-not $SkipPushRefs) {
-        if (-not (git remote get-url cnb 2>$null)) {
-            git remote add cnb "https://cnb:$env:CNB_TOKEN@cnb.cool/$CnbRepository.git"
-        }
+        # 令牌只出现在这一次 push 的 URL 里，不写进 .git/config：
+        # 用 remote add 会把明文令牌永久留在本机仓库配置中。
+        $pushUrl = "https://cnb:$env:CNB_TOKEN@cnb.cool/$CnbRepository.git"
         git fetch origin '+refs/heads/*:refs/mirror/branches/*' | Out-Null
-        git push cnb 'refs/mirror/branches/*:refs/heads/*' --force
-        git push cnb --tags --force
+        git push $pushUrl 'refs/mirror/branches/*:refs/heads/*' --force
+        git push $pushUrl --tags --force
     }
 
     $work = Join-Path $env:TEMP "cnb-mirror-$Tag"
