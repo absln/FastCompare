@@ -195,8 +195,11 @@ if ($Archive -eq 'tar.gz') {
 } elseif ($onMac -and (Get-Command zip -ErrorAction SilentlyContinue)) {
     # macOS 上用 zip -y：要保住 .app 里的可执行位（Compress-Archive 会把它抹成 644，
     # 解压出来的 app 点了没反应）以及 .app 内部的符号链接。
+    # 输出路径必须先在进 stage 之前算成绝对路径：包文件这时还不存在，
+    # Resolve-Path 会直接报 "Cannot find path"（mac 腿第一次跑就是这么红的）。
+    $assetFull = [System.IO.Path]::GetFullPath((Join-Path (Get-Location) $asset))
     Push-Location $stage
-    try { zip -qry (Resolve-Path "../dist/$name.$Archive") . ; $zipCode = $LASTEXITCODE } finally { Pop-Location }
+    try { zip -qry $assetFull . ; $zipCode = $LASTEXITCODE } finally { Pop-Location }
     if ($zipCode -ne 0) { throw "zip 打包失败（$zipCode）" }
 } else {
     Compress-Archive -Path "$stage/*" -DestinationPath $asset -CompressionLevel Optimal
