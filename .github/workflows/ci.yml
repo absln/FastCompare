@@ -31,8 +31,12 @@ jobs:
       matrix:
         # macOS 已经进发布矩阵（release.yml 里两条 macos 腿），这里跟着收进来：
         # GPUI 的 macOS 后端要 Metal / Objective-C 那套系统框架，编译错只有真机才看得见，
-        # 等发版才发现就晚了。macos-latest 是 arm64，x64 那条腿仍由发版时的 macos-15-intel 守。
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # 等发版才发现就晚了。
+        # 用 macos-15-intel 而不是 macos-latest：arm64 的托管机在本账户下经常排队拿不到机器，
+        # 排满 15 分钟被 GitHub 直接 cancelled（注解原文 "The job was not acquired by Runner of
+        # type hosted" + "capacity constraints"），CI 会整条飘红而代码其实是好的；
+        # Intel 那条腿每次秒分配，编译的是同一份 macOS 后端，arm64 产物由发版腿交叉编译。
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
       # 工具链版本只在 rust-toolchain.toml 里写（三仓同一版），这里现读现装。
