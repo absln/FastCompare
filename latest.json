@@ -2,28 +2,28 @@
   "schema": 1,
   "releases": [
     {
-      "version": "0.1.6",
-      "date": "2026-12-20T16:20:26Z",
+      "version": "0.1.7",
+      "date": "2026-12-22T05:32:07Z",
       "assets": [
         {
-          "name": "FastCompare-0.1.6-linux-arm64.tar.gz",
-          "url": "https://github.com/absln/FastCompare/releases/download/v0.1.6/FastCompare-0.1.6-linux-arm64.tar.gz",
-          "digest": "sha256:ae077886cd44f1d28c85bfdc2e8fc8a427794a8532c0a88e75e488a00684cef5"
+          "name": "FastCompare-0.1.7-linux-arm64.tar.gz",
+          "url": "https://github.com/absln/FastCompare/releases/download/v0.1.7/FastCompare-0.1.7-linux-arm64.tar.gz",
+          "digest": "sha256:491fce4dc93edef3c00499596fbb1136c265f94f0515c727a785cf4a24e355ed"
         },
         {
-          "name": "FastCompare-0.1.6-linux-x64.tar.gz",
-          "url": "https://github.com/absln/FastCompare/releases/download/v0.1.6/FastCompare-0.1.6-linux-x64.tar.gz",
-          "digest": "sha256:807e988a8b193ee501ef9986d05162995a7adeb408a7a9c2f70c1f9b139e5cac"
+          "name": "FastCompare-0.1.7-linux-x64.tar.gz",
+          "url": "https://github.com/absln/FastCompare/releases/download/v0.1.7/FastCompare-0.1.7-linux-x64.tar.gz",
+          "digest": "sha256:51e5ccf11b04cc32af670d7fe609601f6d54c6066f92f1209edcb4eaab66e7dc"
         },
         {
-          "name": "FastCompare-0.1.6-windows-arm64.zip",
-          "url": "https://github.com/absln/FastCompare/releases/download/v0.1.6/FastCompare-0.1.6-windows-arm64.zip",
-          "digest": "sha256:38c8dabb023c50545029fc6d9eaa57549f282a66b519d4dbf75c612fdfe7dd24"
+          "name": "FastCompare-0.1.7-windows-arm64.zip",
+          "url": "https://github.com/absln/FastCompare/releases/download/v0.1.7/FastCompare-0.1.7-windows-arm64.zip",
+          "digest": "sha256:3e4603f800fb381986d896fbb1ed5bb5ce31b1cc42ed2fa21d6efcbaeef38150"
         },
         {
-          "name": "FastCompare-0.1.6-windows-x64.zip",
-          "url": "https://github.com/absln/FastCompare/releases/download/v0.1.6/FastCompare-0.1.6-windows-x64.zip",
-          "digest": "sha256:905730b1821d3c7d405df1ce62911f59b7bbb271e723a4d57b42f281a2bc6ab4"
+          "name": "FastCompare-0.1.7-windows-x64.zip",
+          "url": "https://github.com/absln/FastCompare/releases/download/v0.1.7/FastCompare-0.1.7-windows-x64.zip",
+          "digest": "sha256:b8805dee77cbf12a74a25b2644424afffa45721b8c6a7c0a3bb95a2ebc88b086"
         }
       ]
     }
