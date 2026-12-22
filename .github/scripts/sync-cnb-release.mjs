@@ -19,6 +19,8 @@ const API_BASE = (process.env.CNB_API_BASE || "https://api.cnb.cool").replace(/\
 const REPOSITORY = (process.env.CNB_REPOSITORY || "absln/fastcompare").replace(/^\/+|\/+$/g, "");
 const TOKEN = (process.env.CNB_TOKEN || "").trim();
 const MANIFEST = "latest.json";
+// 新建 CNB release 时必须指明从哪个分支取提交（开放 API 不接受空值）；tag 本身已先推过去。
+const TARGET = (process.env.CNB_TARGET_COMMITISH || "master").trim();
 const CONCURRENCY = Math.max(1, Number.parseInt(process.env.CNB_UPLOAD_CONCURRENCY || "3", 10) || 3);
 const MAX_ATTEMPTS = 4;
 
@@ -75,7 +77,10 @@ async function ensureRelease({ tag, name, body, prerelease }) {
     name: name || tag,
     body,
     prerelease,
+    // CNB 的 `make_latest` 是字符串（传布尔会被 400 打回）。
     make_latest: "true",
+    // CNB 要求新建 release 指明从哪个分支取提交；tag 本身也已经推过去了。
+    target_commitish: TARGET,
   };
   if (!existing) {
     console.log(`Creating CNB release ${tag}.`);
@@ -161,6 +166,8 @@ async function main() {
   const files = readdirSync(args.assetsDir)
     .map((name) => join(args.assetsDir, name))
     .filter((path) => statSync(path).isFile())
+    // 只传要发布的包与清单：本机补推时目录里常混着 release 正文、下载备注之类的杂项。
+    .filter((path) => /\.(zip|tar\.gz|tgz|msi|dmg|deb|AppImage|exe)$/i.test(path) || basename(path) === MANIFEST)
     .sort((left, right) => basename(left).localeCompare(basename(right)));
 
   const manifest = files.filter((path) => basename(path) === MANIFEST);
