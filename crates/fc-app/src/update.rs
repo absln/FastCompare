@@ -177,28 +177,89 @@ fn check_inner() -> Result<Option<String>, String> {
     // 每条都带硬性截止时间：一条卡住不能拖死整条链路。
     let budget = TIMEOUT + Duration::from_secs(2);
     let mut errors: Vec<String> = Vec::new();
+    // 镜像停在旧版本不算错，但也不能当成「已是最新」——那会让更新被悄悄藏起来。
+    let mut stale: Vec<String> = Vec::new();
     for url in manifest_urls() {
         let this = url.to_string();
-        let outcome = with_deadline(budget, move || check_manifest(&this));
-        match outcome {
-            Ok(Ok(found)) => return Ok(found),
+        match with_deadline(budget, move || check_manifest(&this)) {
+            Ok(Ok(version)) => match judge(&version) {
+                Verdict::Newer => return Ok(Some(version)),
+                Verdict::Same => return Ok(None),
+                Verdict::Stale => stale.push(format!("停在 {version}（{url}）")),
+            },
             Ok(Err(error)) => errors.push(format!("{error}（{url}）")),
             Err(slow) => errors.push(format!("{slow}（{url}）")),
         }
     }
     // 三份清单都读不到，最后再问一次 GitHub 的 REST API：老仓库（还没产清单）只有这条路。
     match with_deadline(budget, check_github_api) {
-        Ok(Ok(found)) => Ok(found),
+        Ok(Ok(version)) => match judge(&version) {
+            Verdict::Newer => Ok(Some(version)),
+            Verdict::Same => Ok(None),
+            Verdict::Stale => {
+                stale.push(format!("停在 {version}（GitHub API）"));
+                Ok(None)
+            }
+        },
+        // 一条源都没通，但已知都只是「镜像落后」时，按「已是最新」处理更接近事实。
+        Ok(Err(_)) if errors.is_empty() && !stale.is_empty() => Ok(None),
         Ok(Err(api_error)) => Err(format!(
             "清单源：{}；GitHub API：{api_error}",
             errors.join("；")
         )),
+        Err(_) if errors.is_empty() && !stale.is_empty() => Ok(None),
         Err(slow) => Err(format!("清单源：{}；GitHub API：{slow}", errors.join("；"))),
     }
 }
 
-/// 一条静态清单：有更新的版本就返回它的版本号。
-fn check_manifest(manifest_url: &str) -> Result<Option<String>, String> {
+/// 清单里的版本与当前版本比下来是什么关系。
+enum Verdict {
+    /// 清单里的更新。
+    Newer,
+    /// 就是当前这一版。
+    Same,
+    /// 比当前还旧：镜像 / 清单还没同步上来，不能拿它下结论。
+    Stale,
+}
+
+fn judge(version: &str) -> Verdict {
+    match compare_versions(version, APP_VERSION) {
+        std::cmp::Ordering::Greater => Verdict::Newer,
+        std::cmp::Ordering::Equal => Verdict::Same,
+        std::cmp::Ordering::Less => Verdict::Stale,
+    }
+}
+
+/// 比 `a` 与 `b` 两个版本号（点分数字，`1.2.3`；后缀如 `-rc1` 只按字符串比）。
+///
+/// 不引第三方 crate：发布版本永远是自己按 `MAJOR.MINOR.PATCH` 写的。
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    fn core(version: &str) -> Vec<u64> {
+        version
+            .split('-')
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .map(|part| part.trim().parse::<u64>().unwrap_or(0))
+            .collect()
+    }
+    let (left, right) = (core(a), core(b));
+    let len = left.len().max(right.len());
+    for index in 0..len {
+        let pick = |v: &Vec<u64>| v.get(index).copied().unwrap_or(0);
+        match pick(&left).cmp(&pick(&right)) {
+            std::cmp::Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// 一条静态清单：返回清单里写的版本号（不管比不比当前新）。
+///
+/// 比不比当前新交给 [`judge`]——清单版本比当前**旧**时说明镜像还没同步，
+/// 这种源不能给出「已是最新」的结论，要接着问下一条。
+fn check_manifest(manifest_url: &str) -> Result<String, String> {
     let updater = self_update::backends::manifest::Update::configure()
         .manifest_url(manifest_url)
         .bin_name(BIN_NAME)
@@ -210,20 +271,14 @@ fn check_manifest(manifest_url: &str) -> Result<Option<String>, String> {
     let releases = updater
         .get_latest_release()
         .map_err(|error| error.to_string())?;
-    if !releases
-        .is_update_available()
-        .map_err(|error| error.to_string())?
-    {
-        return Ok(None);
-    }
     releases
         .latest()
-        .map(|release| Some(release.version().to_string()))
-        .ok_or_else(|| "清单里没有比当前更新的版本".to_string())
+        .map(|release| release.version().to_string())
+        .ok_or_else(|| "清单里没有版本".to_string())
 }
 
 /// 没有清单时的回落：GitHub 的 REST API（匿名约 60 次/小时，只留给还没有清单的仓库）。
-fn check_github_api() -> Result<Option<String>, String> {
+fn check_github_api() -> Result<String, String> {
     let updater = self_update::backends::github::Update::configure()
         .repo_owner(REPO_OWNER)
         .repo_name(REPO_NAME)
@@ -232,10 +287,13 @@ fn check_github_api() -> Result<Option<String>, String> {
         .current_version(APP_VERSION)
         .build()
         .map_err(|error| error.to_string())?;
-    updater
-        .is_update_available()
-        .map(|release| release.map(|release| release.version().to_string()))
-        .map_err(|error| error.to_string())
+    let releases = updater
+        .get_latest_release()
+        .map_err(|error| error.to_string())?;
+    releases
+        .latest()
+        .map(|release| release.version().to_string())
+        .ok_or_else(|| "GitHub API 没有版本".to_string())
 }
 
 /// 下载并安装最新版本，返回装上的版本号。
@@ -370,6 +428,20 @@ mod tests {
         let t = std::time::Instant::now();
         let out = check();
         println!("live_check {:?} in {:?}", out, t.elapsed());
+    }
+
+    /// 版本比较：镜像停在旧版本时不能当「已是最新」，否则更新会被悄悄藏起来。
+    #[test]
+    fn stale_manifest_is_not_up_to_date() {
+        use std::cmp::Ordering;
+        assert_eq!(compare_versions("0.1.8", "0.1.8"), Ordering::Equal);
+        assert_eq!(compare_versions("0.1.10", "0.1.9"), Ordering::Greater);
+        assert_eq!(compare_versions("0.2", "0.1.9"), Ordering::Greater);
+        assert_eq!(compare_versions("0.1.6", "0.1.8"), Ordering::Less);
+        assert_eq!(compare_versions("1.0.0-rc1", "1.0.0"), Ordering::Equal);
+        assert!(matches!(judge("0.1.6"), Verdict::Stale));
+        assert!(matches!(judge(APP_VERSION), Verdict::Same));
+        assert!(matches!(judge("9.9.9"), Verdict::Newer));
     }
 
     /// 看门狗：快任务原样拿到结果，慢任务到点被放弃（不能把整条链路拖死）。

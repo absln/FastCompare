@@ -142,10 +142,19 @@ pwsh -File .\scripts\release.ps1 -Push
   2. GitHub 仓库 Settings → Secrets and variables → Actions 加 `CNB_TOKEN` = 该令牌；
      可选加变量 `CNB_REPOSITORY` 覆盖默认值 `absln/fastcompare`。
 
-  没配 `CNB_TOKEN` 时 `sync-cnb.yml` 只打一条 warning 就跳过，不会把发版拖红。
+  没配 `CNB_TOKEN` 时 `sync-cnb.yml` 会**直接报错把作业标红**，不再悄悄跳过——全跳过的作业在
+  Actions 里仍显示 success，2026-12 就是这么让 CNB 连续两个版本停在 0.1.6 而没人发现的。
+  GitHub 的 release 此时已经发布完毕，红的只是这个镜像作业，不影响发版本身。
 
   补发历史版本：Actions → `Sync to CNB` → Run workflow，填 `tag`（如 `v0.1.5`）；
-  或者在任何有网络的机器上本地跑同一条链路——把该 tag 的包和 CNB 版 `latest.json` 放进 `dist/`，然后
+  或者在任何有网络的机器上本地跑
+
+  ```
+  pwsh -File .\scripts\mirror-cnb.ps1 -Tag v0.1.5
+  ```
+
+  （`scripts/mirror-cnb.ps1` 会用 GitHub API 把该 tag 的四个包下全、重出 CNB 版清单再上传，
+  跳过已经下好的文件；`-SkipPushRefs` 只搬 release 资产不动 Git 引用。手动跑同一条链也可以：）
 
   ```
   CNB_TOKEN=<令牌> CNB_REPOSITORY=absln/fastcompare node .github/scripts/sync-cnb-release.mjs \
@@ -163,6 +172,9 @@ pwsh -File .\scripts\release.ps1 -Push
   → Gitee raw 清单 → GitHub 清单。CNB 走腾讯云 CDN，国内几乎不超时，所以排最前。
 - 每条源都有硬性截止（15 秒）：DNS 卡住 / 握手被丢包时不会把整条链路拖死，到点记一条
   「N 秒没有响应」继续下一条。三条全挂才报失败，错因里能看出是哪条、为什么。
+- 清单里的版本比当前**旧**时，这条源被判「镜像没同步上来」，结论被丢掉、继续问下一条
+  （版本一样才算「已是最新」，更高才算有更新）。不这样做的话，一个落后的镜像会答「已是最新」，
+  把后面源里的真更新悄悄藏起来——2026-12 的 CNB 就是这样停在 0.1.6 的。
 - **Gitee 镜像仓还没建**（2026-12 实测 `gitee.com/absln/fastcompare` 及其 `/raw/master/latest-gitee.json` 全 404），
   所以现阶段 Gitee 那条必然落空、按顺序跳下一条；等仓建好并放过一次 release 就会自动生效。
   选中 Gitee 也只是把它排最前，不会因此查不到更新。
