@@ -22,7 +22,6 @@ env:
   # ===== 各仓库只改这一段 =====
   APP: FastCompare
   ARTIFACT: fastcompare          # artifact 名前缀，按平台再拼后缀
-  GITEE_SLUG: absln/fastcompare  # 与 scripts/release.ps1 的 $cfg.GiteeSlug 保持一致
   # ==========================
 
 jobs:
@@ -143,9 +142,6 @@ jobs:
           node tools/release/make-manifest.mjs --dir dist --tag "$TAG" --version "$VER" \
             --base-url "https://github.com/${{ github.repository }}/releases/download/$TAG/" \
             --out dist/latest.json
-          node tools/release/make-manifest.mjs --dir dist --tag "$TAG" --version "$VER" \
-            --base-url "https://gitee.com/${{ env.GITEE_SLUG }}/releases/download/$TAG/" \
-            --out dist/latest-gitee.json
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -155,21 +151,19 @@ jobs:
             dist/*.tar.gz
             dist/*.sha256
             dist/latest.json
-            dist/latest-gitee.json
           generate_release_notes: true
           draft: false
           prerelease: false
 
-      # 客户端先读默认分支根上的 plain 清单（Gitee raw / jsDelivr 都读这个文件），
-      # 所以每次发版都把它提交回去。只同步这两个文件：别的产物都在 dist/ 里，不该进仓库。
+      # 客户端先读默认分支根上的 plain 清单（CNB 镜像与 jsDelivr 都读这个文件），
+      # 所以每次发版都把它提交回去。只同步这一个文件：别的产物都在 dist/ 里，不该进仓库。
       - name: Publish manifests to the default branch
         run: |
           set -euo pipefail
           git config user.name  'github-actions[bot]'
           git config user.email 'github-actions[bot]@users.noreply.github.com'
           cp dist/latest.json latest.json
-          cp dist/latest-gitee.json latest-gitee.json
-          git add latest.json latest-gitee.json
+          git add latest.json
           if git diff --cached --quiet; then
             echo 'manifests unchanged'
           else

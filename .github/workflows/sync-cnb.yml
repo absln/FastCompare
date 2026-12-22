@@ -92,15 +92,13 @@ jobs:
           gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" --json body --jq '.body // ""' > release-body.md
 
       # Rewrite the manifest's asset URLs from GitHub to CNB. The digests stay identical because the
-      # files are the very assets just downloaded. The Gitee-flavoured manifest stays on GitHub only:
-      # it points at gitee.com and means nothing on a CNB mirror.
+      # files are the very assets just downloaded.
       - name: Mint the CNB updater manifest
         if: steps.token.outputs.enabled == 'true'
         env:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          rm -f dist/latest-gitee.json
           node tools/release/make-manifest.mjs \
             --dir dist \
             --tag "$TAG" \

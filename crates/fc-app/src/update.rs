@@ -25,22 +25,20 @@ pub const REPO_NAME: &str = "FastCompare";
 pub const MANIFEST_URL: &str =
     "https://github.com/absln/FastCompare/releases/latest/download/latest.json";
 
-/// Gitee 镜像的清单：`gitee.com/absln/fastcompare` 的默认分支根上那份。
-pub const GITEE_MANIFEST_URL: &str =
-    "https://gitee.com/absln/fastcompare/raw/master/latest-gitee.json";
-
 /// CNB 镜像的清单：`cnb.cool/absln/fastcompare` 的 `latest` release 里那份。
 /// 这份清单由 `Sync to CNB` 作业现产（资产地址指回 cnb.cool），走腾讯云 CDN，
 /// 国内基本不超时，所以排在 [`MANIFEST_URLS`] 的最前面。
 pub const CNB_MANIFEST_URL: &str =
     "https://cnb.cool/absln/fastcompare/-/releases/latest/download/latest.json";
 
-/// 依次尝试的清单：先 CNB，再 Gitee，最后 GitHub。三份清单各自带着同一个域上的
-/// 下载地址（`latest.json` 用 github.com、`latest-gitee.json` 用 gitee.com、CNB 那份用
-/// cnb.cool），所以命中哪条就在哪条上继续下载，不用再换域重试。
-pub const MANIFEST_URLS: [&str; 3] = [CNB_MANIFEST_URL, GITEE_MANIFEST_URL, MANIFEST_URL];
+/// 依次尝试的清单：先 CNB，最后 GitHub。两份清单各自带着同一个域上的下载地址
+/// （`latest.json` 用 github.com、CNB 那份用 cnb.cool），所以命中哪条就在哪条上继续下载。
+///
+/// 曾经还有一条 Gitee 兜底（`latest-gitee.json`）：国内那个镜像仓一直没建起来，
+/// 每次 `auto` 都白跑一趟 404，2026-12 起连同按钮、清单、发布步骤一起删掉了。
+pub const MANIFEST_URLS: [&str; 2] = [CNB_MANIFEST_URL, MANIFEST_URL];
 
-/// 用户在设置里选的源：`auto` / `cnb` / `gitee` / `github`。
+/// 用户在设置里选的源：`auto` / `cnb` / `github`。
 ///
 /// 只管**顺序**，不管「只用哪个」——选中的源连不上时，后面的源仍然会兜底，
 /// 否则用户在这个网络里给自己点了死路。
@@ -49,8 +47,8 @@ static SOURCE_PREF: std::sync::Mutex<String> = std::sync::Mutex::new(String::new
 pub fn set_source_pref(value: &str) {
     let value = match value {
         "github" => "github",
-        "gitee" => "gitee",
         "cnb" => "cnb",
+        // 老配置里可能还留着 `gitee`：那条源已经没有了，当「自动」处理。
         _ => "auto",
     };
     if let Ok(mut slot) = SOURCE_PREF.lock() {
@@ -65,11 +63,10 @@ pub fn source_pref() -> String {
     }
 }
 
-/// 这次要按什么顺序试：选中的源排第一，其余按「国内可达性」跟着兜底。
-pub fn manifest_urls() -> [&'static str; 3] {
+/// 这次要按什么顺序试：选中的源排第一，另一条跟着兜底。
+pub fn manifest_urls() -> [&'static str; 2] {
     match source_pref().as_str() {
-        "github" => [MANIFEST_URL, CNB_MANIFEST_URL, GITEE_MANIFEST_URL],
-        "gitee" => [GITEE_MANIFEST_URL, CNB_MANIFEST_URL, MANIFEST_URL],
+        "github" => [MANIFEST_URL, CNB_MANIFEST_URL],
         // `auto` 与 `cnb`：CNB 是离得最近的那条
         _ => MANIFEST_URLS,
     }
@@ -173,7 +170,7 @@ pub fn check() -> Result<Option<String>, String> {
 
 fn check_inner() -> Result<Option<String>, String> {
     // 逐个源试；只要有一个源给出了结论（有新版本 / 已是最新）就停下。
-    // 全挂的时候把每个源的错因都拼出来，用户能看出是「Gitee 404」还是「GitHub 超时」。
+    // 全挂的时候把每个源的错因都拼出来，用户能看出是「CNB 404」还是「GitHub 超时」。
     // 每条都带硬性截止时间：一条卡住不能拖死整条链路。
     let budget = TIMEOUT + Duration::from_secs(2);
     let mut errors: Vec<String> = Vec::new();
@@ -401,21 +398,21 @@ mod tests {
         assert!(!Status::Installed("1.2.3".into()).is_available());
     }
 
-    /// 偏好只改顺序：三个源始终都在，没选中的排在后面兜底。
+    /// 偏好只改顺序：两条源始终都在，没选中的排在后面兜底。
     #[test]
     fn source_pref_only_reorders() {
         set_source_pref("auto");
         assert_eq!(manifest_urls()[0], CNB_MANIFEST_URL);
-        assert_eq!(manifest_urls()[1], GITEE_MANIFEST_URL);
+        assert_eq!(manifest_urls()[1], MANIFEST_URL);
         set_source_pref("cnb");
         assert_eq!(manifest_urls()[0], CNB_MANIFEST_URL);
         set_source_pref("github");
         assert_eq!(manifest_urls()[0], MANIFEST_URL);
         assert_eq!(manifest_urls()[1], CNB_MANIFEST_URL);
+        // 乱填的（含已经删掉的 `gitee`）当 auto，别把用户手改的坏值带进网络层
         set_source_pref("gitee");
-        assert_eq!(manifest_urls()[0], GITEE_MANIFEST_URL);
-        assert_eq!(manifest_urls()[1], CNB_MANIFEST_URL);
-        // 乱填的当 auto，别把用户手改的坏值带进网络层
+        assert_eq!(source_pref(), "auto");
+        assert_eq!(manifest_urls()[0], CNB_MANIFEST_URL);
         set_source_pref("ftp");
         assert_eq!(source_pref(), "auto");
         assert_eq!(manifest_urls()[0], CNB_MANIFEST_URL);

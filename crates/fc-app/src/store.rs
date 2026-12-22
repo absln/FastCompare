@@ -187,7 +187,7 @@ pub struct Saved {
     /// 界面语言：`zh` / `en`。空 = 默认中文（旧文件没有这一项）。
     #[serde(default)]
     pub lang: String,
-    /// 更新源偏好：`auto` / `cnb` / `gitee` / `github`。空 = `auto`（CNB 优先，Gitee 与 GitHub 兜底）。
+    /// 更新源偏好：`auto` / `cnb` / `github`。空 = `auto`（CNB 优先，GitHub 兜底）。
     #[serde(default)]
     pub update_source: String,
 }
@@ -500,7 +500,7 @@ mod tests {
     #[test]
     fn round_trips_through_json() {
         let saved = Saved {
-            update_source: "gitee".to_string(),
+            update_source: "cnb".to_string(),
             left: "C:\\a".to_string(),
             right: "C:\\b".to_string(),
             selected: "sub\\x.txt".to_string(),

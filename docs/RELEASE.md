@@ -6,7 +6,7 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| `tools/release/make-manifest.mjs` | 生成 `schema 1` 清单（`latest.json` / `latest-gitee.json`） |
+| `tools/release/make-manifest.mjs` | 生成 `schema 1` 清单（`latest.json`，换 `--base-url` 即得镜像清单） |
 | `scripts/release.ps1` | 本地一条命令出包（编译 → 打包 → 清单 → 可选打 tag 推送） |
 | `scripts/ci/locate-fxc.ps1` | CI 上找 Windows SDK 的 `fxc.exe`（GPUI 的 HLSL 要用）+ 路径重映射 |
 | `.github/workflows/ci.yml` | fmt + clippy（带注解）+ test（带注解）+ audit + Windows release 闸门 |
@@ -30,7 +30,6 @@
 <App>-<version>-<platform>.tar.gz     # Linux 包（-Archive tar.gz）
 <asset>.sha256                        # 与 sha256sum 输出同格式
 latest.json                            # 清单（GitHub 下载地址，收全所有平台）
-latest-gitee.json                      # 清单（Gitee 下载地址，DbGlass 换成 CNB）
 VERSION.txt                            # 本次构建的人读摘要
 ```
 
@@ -117,15 +116,13 @@ MarkDocs 还额外兼容 0.2.2 及更早发的那种扁平 `{version,url,sha256_
 pwsh -File .\scripts\release.ps1 -Push
 ```
 
-不带 `-Push` 只在本地产出 `dist\` 下的 zip / `.sha256` / 两份清单 / `VERSION.txt`；
+不带 `-Push` 只在本地产出 `dist\` 下的 zip / `.sha256` / 清单 / `VERSION.txt`；
 带 `-Push` 会校版本 → 打 `v<version>` tag → 推分支与 tag → 由 `release.yml` 出正式 release。
 
 `-SkipBuild` 复用已有 `target\release\` 产物，`-Register` 打完顺手注册文件关联（MarkDocs）。
 
 ## 镜像
 
-- **Gitee**：`publish` 作业把 `latest.json` / `latest-gitee.json` 提交回默认分支，
-  客户端先读 raw 清单（国内直连 github.com 常常不通），下载地址换成 gitee。
 - **CNB**（三仓同一套）：`sync-cnb.yml` + `.github/scripts/sync-cnb-release.mjs`。
   `publish` 之后自动跑 `mirror-cnb`：先把分支与 tag 推到 `cnb.cool/<CNB_REPOSITORY>`，
   再把本次 release 的资产重下一遍、用 CNB 下载地址重出一份 `latest.json`，逐件上传到 CNB release
@@ -166,21 +163,21 @@ pwsh -File .\scripts\release.ps1 -Push
 
 ## 客户端更新源
 
-三个清单源同权，只差先后。设置 → 关于 → 更新源四选一：**自动（CNB 优先）** / CNB / Gitee / GitHub。
+两条清单源同权，只差先后。设置 → 关于 → 更新源三选一：**自动（CNB 优先）** / CNB / GitHub。
 
 - 「自动」= CNB 清单 `https://cnb.cool/absln/fastcompare/-/releases/latest/download/latest.json`
-  → Gitee raw 清单 → GitHub 清单。CNB 走腾讯云 CDN，国内几乎不超时，所以排最前。
+  → GitHub 清单。CNB 走腾讯云 CDN，国内几乎不超时，所以排最前。
 - 每条源都有硬性截止（15 秒）：DNS 卡住 / 握手被丢包时不会把整条链路拖死，到点记一条
-  「N 秒没有响应」继续下一条。三条全挂才报失败，错因里能看出是哪条、为什么。
+  「N 秒没有响应」继续下一条。两条全挂才报失败，错因里能看出是哪条、为什么。
 - 清单里的版本比当前**旧**时，这条源被判「镜像没同步上来」，结论被丢掉、继续问下一条
   （版本一样才算「已是最新」，更高才算有更新）。不这样做的话，一个落后的镜像会答「已是最新」，
   把后面源里的真更新悄悄藏起来——2026-12 的 CNB 就是这样停在 0.1.6 的。
-- **Gitee 镜像仓还没建**（2026-12 实测 `gitee.com/absln/fastcompare` 及其 `/raw/master/latest-gitee.json` 全 404），
-  所以现阶段 Gitee 那条必然落空、按顺序跳下一条；等仓建好并放过一次 release 就会自动生效。
-  选中 Gitee 也只是把它排最前，不会因此查不到更新。
 - 选中某一条只是把它排到最前，连不上仍然按顺序换下一条——不会因为选了 GitHub 就彻底查不到更新。
-- 安装包候选同样按 CNB → Gitee → GitHub 的顺序试，清单里给的地址永远排第一。
-- 偏好存在 `ui.txt` 的 `update_source=`，不认识的值一律当「自动」。
+- 安装包候选同样按 CNB → GitHub 的顺序试，清单里给的地址永远排第一。
+- 偏好存在 `ui.txt` 的 `update_source=`，不认识的值（含已删除的 `gitee`）一律当「自动」。
+
+> Gitee 源已于 2026-12 移除：`gitee.com/absln/fastcompare` 这个镜像仓从来没建起来（连用户都不存在，
+> 一切路径 404），维护一座空镜像没有意义。老配置里残留的 `gitee` 会按「自动」处理，不需要用户手改。
 
 ## 本地与 CI 必须同构
 

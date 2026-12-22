@@ -402,14 +402,13 @@ impl Fcmp {
             .into_any_element()
     }
 
-    /// 关于：版本信息 + 检查更新（更新源支持 CNB / Gitee / GitHub）
+    /// 关于：版本信息 + 检查更新（更新源支持 CNB / GitHub）
     fn cfg_about(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let pref = update::source_pref();
         let mut seg = div().flex().flex_row().gap_1();
         for (value, label) in [
             ("auto", trs("自动（CNB 优先）")),
             ("cnb", "CNB"),
-            ("gitee", "Gitee"),
             ("github", "GitHub"),
         ] {
             let on = pref == value;
@@ -513,14 +512,14 @@ impl Fcmp {
                 div()
                     .text_sm()
                     .text_color(rgb(ACCENT))
-                    .child("github.com/absln/FastCompare · gitee.com/absln/fastcompare · cnb.cool/absln/fastcompare"),
+                    .child("github.com/absln/FastCompare · cnb.cool/absln/fastcompare"),
             ))
             .child(div().h(px(1.0)).w_full().bg(rgb(BORDER)).my_1())
             .child(cfg_row(trs("更新源"), seg))
             .child(div().text_sm().text_color(rgb(DIM)).child(trf(text)))
             .child(actions)
             .child(div().text_xs().text_color(rgb(DIM)).child(tr(
-                "「自动」先试 CNB，再 Gitee、GitHub 兜底；选中某一条只是把它排到最前，连不上仍然会换下一条。",
+                "「自动」先试 CNB，再退回 GitHub；选中某一条只是把它排到最前，连不上仍然会换下一条。",
             )))
             .into_any_element()
     }
@@ -529,7 +528,6 @@ impl Fcmp {
 fn source_label(value: &str) -> String {
     match value {
         "cnb" => "CNB".to_string(),
-        "gitee" => "Gitee".to_string(),
         "github" => "GitHub".to_string(),
         _ => tr("自动（CNB 优先）"),
     }

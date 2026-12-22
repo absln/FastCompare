@@ -8,7 +8,7 @@
 // 产物：
 //   { "schema": 1, "releases": [{ "version", "date", "assets": [{ "name", "url", "digest" }] }] }
 // 客户端按资产名里的平台串（windows-x64 / win64 / linux-arm64 …）挑自己那一份，装前核对
-// `sha256:<hex>`。换成镜像地址（Gitee / CNB）再跑一次就得到镜像清单，不用另写脚本。
+// `sha256:<hex>`。换成镜像地址（CNB）再跑一次就得到镜像清单，不用另写脚本。
 //
 // 该文件在三仓库逐字节相同：差异只靠命令行参数表达，改一处就三处一起同步。
 // 契约见 docs/RELEASE.md。

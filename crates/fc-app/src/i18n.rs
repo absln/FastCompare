@@ -2246,8 +2246,8 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     // ---- 版本与自动更新（UX-52）----
     ("自动（CNB 优先）", "Auto (CNB first)"),
     (
-        "「自动」先试 CNB，再 Gitee、GitHub 兜底；选中某一条只是把它排到最前，连不上仍然会换下一条。",
-        "\"Auto\" tries CNB first, then Gitee and GitHub as fallbacks; picking one source only moves it to the front — the others still take over when it fails.",
+        "「自动」先试 CNB，再退回 GitHub；选中某一条只是把它排到最前，连不上仍然会换下一条。",
+        "\"Auto\" tries CNB first and falls back to GitHub; picking one source only moves it to the front — the other still takes over when it fails.",
     ),
     ("更新源：{}", "Update source: {}"),
     ("当前版本 {}", "Version {}"),
