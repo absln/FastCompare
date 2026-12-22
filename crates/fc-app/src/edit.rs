@@ -85,6 +85,30 @@ impl Overrides {
         self.right_splices.clear();
     }
 
+    /// 这一侧的全部改动，拍成一份快照（按侧撤销 / 重做只认自己那一侧）。
+    pub fn side(&self, side: crate::Side) -> SideEdits {
+        SideEdits {
+            lines: self.of(side).clone(),
+            splices: self.splices(side).to_vec(),
+        }
+    }
+
+    /// 用快照换掉这一侧的改动，另一侧原样不动。
+    pub fn put_side(&mut self, side: crate::Side, edits: SideEdits) {
+        *self.of_mut(side) = edits.lines;
+        *self.splices_mut(side) = edits.splices;
+    }
+
+    /// 这一侧有没有还没保存的改动。
+    pub fn has_side(&self, side: crate::Side) -> bool {
+        !self.of(side).is_empty() || self.has_splices(side)
+    }
+
+    /// 这一侧有几处改动（单行按行算，整段替换按段算）。
+    pub fn side_len(&self, side: crate::Side) -> usize {
+        self.of(side).len() + self.splices(side).len()
+    }
+
     /// 把这一侧的改动套到磁盘原行上：先按行号换单行，再按顺序回放整段替换。
     pub fn apply_to(&self, side: crate::Side, mut lines: Vec<String>) -> Vec<String> {
         for (no, text) in self.of(side) {
@@ -99,6 +123,13 @@ impl Overrides {
         }
         lines
     }
+}
+
+/// 一侧的改动快照：`Ctrl+Z` / `Ctrl+Y` 只换这一侧，另一侧已改的内容不跟着动。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SideEdits {
+    pub lines: BTreeMap<usize, String>,
+    pub splices: Vec<Splice>,
 }
 
 /// 把修改应用到读出来的行上，返回合并后的行。
@@ -334,6 +365,34 @@ mod tests {
             spliced_bytes(b"one\ntwo\nthree\n", 1, 2, &same).unwrap().1,
             0
         );
+    }
+
+    /// 按侧快照只换自己那一侧：左边的撤销不该把右边刚改的行一起收回去。
+    #[test]
+    fn a_side_snapshot_only_touches_its_own_side() {
+        let mut over = Overrides::default();
+        over.left.insert(2, "L-new".to_string());
+        over.right.insert(3, "R-new".to_string());
+        over.left_splices.push(Splice {
+            at: 0,
+            until: 1,
+            lines: vec!["L-spliced".to_string()],
+        });
+        let before = over.side(crate::Side::Left);
+        assert_eq!(before.lines.len(), 1);
+        assert_eq!(before.splices.len(), 1);
+
+        // 撤回左侧：左侧回到改之前（空），右侧一个字都不动。
+        over.put_side(crate::Side::Left, SideEdits::default());
+        assert!(!over.has_side(crate::Side::Left));
+        assert_eq!(over.side_len(crate::Side::Left), 0);
+        assert_eq!(over.of(crate::Side::Right).get(&3), Some(&"R-new".to_string()));
+
+        // 重做左侧：整份快照（单行 + 整段替换）都回来了。
+        over.put_side(crate::Side::Left, before);
+        assert_eq!(over.of(crate::Side::Left).get(&2), Some(&"L-new".to_string()));
+        assert_eq!(over.splices(crate::Side::Left).len(), 1);
+        assert_eq!(over.of(crate::Side::Right).get(&3), Some(&"R-new".to_string()));
     }
 
     /// 整段替换按记录顺序回放：先记靠后的段、再记靠前的段，行号都不会错位；

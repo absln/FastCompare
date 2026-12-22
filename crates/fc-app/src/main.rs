@@ -1544,14 +1544,18 @@ struct Fcmp {
     pending_note: Option<SharedString>,
     /// 未保存的行改动（键是原始行号）与整段替换，和正在编辑的那一行。
     overrides: edit::Overrides,
-    /// 还没 Ctrl+S 的改动可以一步步撤回：每次动 `overrides` 前把旧状态压进来。
-    /// 落了盘就走 `ops` 的撤销栈，这里只兜「内存里的改动」。
-    undo_edits: Vec<edit::Overrides>,
+    /// 还没 Ctrl+S 的改动可以按侧一步步撤回：左侧、右侧各一条栈。
+    /// 每次动某一侧之前，把**这一侧**的旧状态压进去，另一侧不受影响。
+    undo_edits: [Vec<edit::SideEdits>; 2],
+    /// 按侧重做栈：刚被撤销的那一步压在这里，Ctrl+Y / Ctrl+Shift+Z 取回来。
+    redo_edits: [Vec<edit::SideEdits>; 2],
     /// 网格（CSV / TSV / xlsx）里还没 Ctrl+S 的整份字节：两侧各一份「磁盘字节 + 所有格子改动」。
     /// 网格按路径读，所以在内存里改了格子就存到这儿，重画时优先用它。
     grid_bytes: [Option<Vec<u8>>; 2],
-    /// 网格改动的撤销栈：每改一格压一份改动前的整份字节（`None`＝回到磁盘原文）。
-    grid_undo: Vec<[Option<Vec<u8>>; 2]>,
+    /// 网格改动的撤销栈：每改一格，把**那一侧**改动前的整份字节压进去（`None`＝回到磁盘原文）。
+    grid_undo: [Vec<Option<Vec<u8>>>; 2],
+    /// 网格改动的重做栈，和 `grid_undo` 成对。
+    grid_redo: [Vec<Option<Vec<u8>>>; 2],
     line_edit: Option<LineEdit>,
     /// 实时重比的防抖轮次：每敲一键 +1，只有最后那一次定时器到点才真重算（BUG-15）。
     live_epoch: usize,
@@ -1912,9 +1916,11 @@ impl Fcmp {
             jump_after_load_line: None,
             pending_note: None,
             overrides: edit::Overrides::default(),
-            undo_edits: Vec::new(),
+            undo_edits: [Vec::new(), Vec::new()],
+            redo_edits: [Vec::new(), Vec::new()],
             grid_bytes: [None, None],
-            grid_undo: Vec::new(),
+            grid_undo: [Vec::new(), Vec::new()],
+            grid_redo: [Vec::new(), Vec::new()],
             line_edit: None,
             live_epoch: 0,
             last_file_click: None,
@@ -5236,7 +5242,7 @@ impl Fcmp {
         self.editing = None;
         self.overrides.clear();
         self.grid_bytes = [None, None];
-        self.grid_undo.clear();
+        self.clear_edit_history();
         self.line_edit = None;
         self.pins.clear();
         self.pin_pick = None;
@@ -5344,7 +5350,7 @@ impl Fcmp {
         if self.selected.as_deref() != Some(row.rel.as_str()) {
             self.overrides.clear();
             self.grid_bytes = [None, None];
-            self.grid_undo.clear();
+            self.clear_edit_history();
             self.line_edit = None;
             self.pins.clear();
             self.pin_pick = None;
@@ -6080,7 +6086,7 @@ impl Fcmp {
         let Some(no) = no else {
             return;
         };
-        self.note_edit_undo();
+        self.note_edit_undo(edit.side);
         self.set_line_text(edit.side, no, edit.text.clone());
         self.refresh_edited(cx);
         self.status = trf(format!(
@@ -6091,12 +6097,17 @@ impl Fcmp {
         cx.notify();
     }
 
-    /// 动内存里的改动之前先把旧状态压进撤销栈：Ctrl+Z 能一步步退回（最多 200 步）。
-    fn note_edit_undo(&mut self) {
-        if self.undo_edits.len() >= 200 {
-            self.undo_edits.remove(0);
+    /// 动内存里的改动之前，先把**这一侧**的旧状态压进它自己的撤销栈：
+    /// Ctrl+Z 一步步退，另一侧已经改的内容不受影响（最多 200 步）。
+    fn note_edit_undo(&mut self, side: Side) {
+        let slot = side_slot(side);
+        let snap = self.overrides.side(side);
+        if self.undo_edits[slot].len() >= 200 {
+            self.undo_edits[slot].remove(0);
         }
-        self.undo_edits.push(self.overrides.clone());
+        self.undo_edits[slot].push(snap);
+        // 新改动一进来，这一侧原来能重做的分支就作废（和编辑器一致）。
+        self.redo_edits[slot].clear();
     }
 
     /// 记「这一行现在是这个文本」。
@@ -6146,12 +6157,15 @@ impl Fcmp {
         self.grid_bytes[at].as_deref()
     }
 
-    /// 动网格内存之前先把两侧快照压进撤销栈（Ctrl+Z 一格一格退）。
-    fn note_grid_undo(&mut self) {
-        if self.grid_undo.len() >= 200 {
-            self.grid_undo.remove(0);
+    /// 动网格内存之前，先把**这一侧**的整份字节快照压进撤销栈（Ctrl+Z 一格一格退）。
+    fn note_grid_undo(&mut self, side: Side) {
+        let slot = side_slot(side);
+        let snap = self.grid_bytes[slot].clone();
+        if self.grid_undo[slot].len() >= 200 {
+            self.grid_undo[slot].remove(0);
         }
-        self.grid_undo.push(self.grid_bytes.clone());
+        self.grid_undo[slot].push(snap);
+        self.grid_redo[slot].clear();
     }
 
     /// 记下这一侧网格的新内容（只改内存；Ctrl+S 才落盘）。
@@ -6238,7 +6252,7 @@ impl Fcmp {
             }
         }
         self.grid_bytes = [None, None];
-        self.grid_undo.clear();
+        self.clear_edit_history();
         let _ = cx;
         if !failed.is_empty() {
             self.status = trf(format!("保存失败：{}", failed.join("；"))).into();
@@ -7270,7 +7284,7 @@ impl Fcmp {
             }
             Ok((new_bytes, _)) => {
                 // 只改内存：格子改动进 `grid_bytes`，不碰盘，Ctrl+S 才写回，Ctrl+Z 可撤。
-                self.note_grid_undo();
+                self.note_grid_undo(side);
                 self.set_grid_bytes(side, new_bytes);
                 let note_line = trf(format!("{note} · 未保存，Ctrl+S 才写盘（Ctrl+Z 可撤回）"));
                 self.status = note_line.clone().into();
@@ -8066,7 +8080,7 @@ impl Fcmp {
             self.status = trf(format!("{note}：写出来的内容跟原来一样，没有改")).into();
             return cx.notify();
         }
-        self.note_grid_undo();
+        self.note_grid_undo(target);
         self.set_grid_bytes(target, bytes);
         let done = trf(format!(
             "{note} · {} · 未保存，Ctrl+S 才写盘（Ctrl+Z 可撤回）",
@@ -8613,7 +8627,7 @@ impl Fcmp {
                 }
             }
             self.overrides.clear();
-            self.undo_edits.clear();
+            self.clear_edit_history();
             self.line_edit = None;
             if !failed.is_empty() {
                 self.status = trf(format!("保存失败：{}", failed.join("；"))).into();
@@ -8685,7 +8699,7 @@ impl Fcmp {
             }
         }
         self.overrides.clear();
-        self.undo_edits.clear();
+        self.clear_edit_history();
         self.line_edit = None;
         if !failed.is_empty() {
             self.status = trf(format!("保存失败：{}", failed.join("；"))).into();
@@ -8720,7 +8734,7 @@ impl Fcmp {
         let grid = self.has_grid_edits();
         self.overrides.clear();
         self.grid_bytes = [None, None];
-        self.grid_undo.clear();
+        self.clear_edit_history();
         self.line_edit = None;
         if grid {
             self.refresh_grid(cx);
@@ -10461,7 +10475,7 @@ impl Fcmp {
             return;
         }
         let count = edits.len();
-        self.note_edit_undo();
+        self.note_edit_undo(side);
         for (no, text) in edits {
             self.set_line_text(side, no, text);
         }
@@ -12352,35 +12366,134 @@ impl Fcmp {
         }
     }
 
+    /// 撤销 / 重做作用在**哪一侧**：正在编辑的那一行 → 点过 / 选中的那半栏 →
+    /// 只有一侧有未保存改动时就是那一侧 → 兜底左侧。
+    ///
+    /// 两侧各有各的编辑，Ctrl+Z 不该把对面刚改的内容一起收回去（用户为这个提过）。
+    fn edit_side(&self) -> Side {
+        let preferred = self
+            .line_edit
+            .as_ref()
+            .map(|edit| edit.side)
+            .or(self.selected_side)
+            .or(self.focus_side)
+            .unwrap_or(Side::Left);
+        let other = match preferred {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        };
+        match (self.side_dirty(preferred), self.side_dirty(other)) {
+            (true, false) => preferred,
+            (false, true) => other,
+            _ => preferred,
+        }
+    }
+
+    /// 撤销 / 重做要作用的那一侧：优先用户当前这一侧；这一侧没有可退的步骤，
+    /// 就落到另一侧（`edit_side` 会跟着「哪侧还脏」跑，刚撤完一侧就换边了）。
+    fn step_side(&self, prefer: Side, stacked: [bool; 2]) -> Option<Side> {
+        let slot = side_slot(prefer);
+        let pick = if stacked[slot] {
+            slot
+        } else if stacked[1 - slot] {
+            1 - slot
+        } else {
+            return None;
+        };
+        Some(if pick == 0 { Side::Left } else { Side::Right })
+    }
+
+    /// 这一侧有没有还没保存的改动（行内改动或表格格子改动）。
+    fn side_dirty(&self, side: Side) -> bool {
+        self.overrides.has_side(side) || self.grid_bytes[side_slot(side)].is_some()
+    }
+
+    /// 还没保存的改动总数：行内改动按处算，表格改动按侧算一格。
+    fn unsaved_len(&self) -> usize {
+        self.overrides.len() + self.grid_bytes.iter().filter(|b| b.is_some()).count()
+    }
+
+    /// 标签页 / 标题栏上的「未保存」标记：没有改动就是 `None`。
+    fn unsaved_badge(&self) -> Option<String> {
+        if self.unsaved_len() == 0 {
+            return None;
+        }
+        let sides: Vec<&'static str> = [Side::Left, Side::Right]
+            .into_iter()
+            .filter(|side| self.side_dirty(*side))
+            .map(side_label)
+            .collect();
+        Some(trf(format!("● 未保存 {}", sides.join(" / "))))
+    }
+
+    /// 改动落盘 / 换文件 / 放弃时，把两侧的撤销重做历史一起清掉。
+    fn clear_edit_history(&mut self) {
+        self.undo_edits = [Vec::new(), Vec::new()];
+        self.redo_edits = [Vec::new(), Vec::new()];
+        self.grid_undo = [Vec::new(), Vec::new()];
+        self.grid_redo = [Vec::new(), Vec::new()];
+    }
+
     fn undo(&mut self, cx: &mut Context<Self>) {
-        // 网格里的格子改动（CSV / TSV / xlsx）：一步退一份整份字节。
+        let side = self.edit_side();
+        let slot = side_slot(side);
+        // 网格里的格子改动（CSV / TSV / xlsx）：只退这一侧的整份字节，对面不动。
         if matches!(self.file, Some(FileView::Grid(_)))
-            && let Some(prev) = self.grid_undo.pop()
+            && let Some(prev) = self.grid_undo[slot].pop()
         {
-            self.grid_bytes = prev;
+            let current = self.grid_bytes[slot].clone();
+            self.grid_redo[slot].push(current);
+            self.grid_bytes[slot] = prev;
             self.sync_pending = None;
-            self.status = if self.has_grid_edits() {
-                tr("已撤销一步格子改动（还有未保存的改动）").into()
+            let left = self.overrides.side_len(side)
+                + usize::from(self.grid_bytes[slot].is_some());
+            self.status = if left == 0 {
+                trf(format!(
+                    "已撤销{}侧一格改动：这一侧没有未保存的改动了",
+                    side_label(side)
+                ))
             } else {
-                tr("已撤销：没有未保存的格子改动了").into()
-            };
+                trf(format!(
+                    "已撤销{}侧一格改动（这一侧还有 {left} 处未保存）",
+                    side_label(side)
+                ))
+            }
+            .into();
             self.refresh_grid(cx);
             return;
         }
-        // 内存里的改动优先：同步 / 行内编辑还没 Ctrl+S，撤回的一律是这些。
-        if let Some(prev) = self.undo_edits.pop() {
-            self.overrides = prev;
-            let left = self.overrides.len();
+        // 内存里的行内改动：两侧各一条栈，只把这一侧退回上一步。
+        // 注意 `edit_side` 会跟着「哪侧还脏」走（刚撤完一边它就换了），所以这里按栈自己挑侧。
+        let stacked = [
+            !self.undo_edits[side_slot(Side::Left)].is_empty(),
+            !self.undo_edits[side_slot(Side::Right)].is_empty(),
+        ];
+        if let Some(side) = self.step_side(side, stacked)
+            && let Some(prev) = self.undo_edits[side_slot(side)].pop()
+        {
+            let slot = side_slot(side);
+            let current = self.overrides.side(side);
+            self.redo_edits[slot].push(current);
+            self.overrides.put_side(side, prev);
+            let left = self.overrides.side_len(side);
             self.line_edit = None;
             self.sync_pending = None;
-            if left == 0 {
-                self.status = tr("已撤销：没有未保存的改动了").into();
+            self.status = if left == 0 {
+                trf(format!(
+                    "已撤销{}侧一步：这一侧没有未保存的改动了",
+                    side_label(side)
+                ))
             } else {
-                self.status = trf(format!("已撤销一步，还剩 {left} 处未保存的改动")).into();
+                trf(format!(
+                    "已撤销{}侧一步（这一侧还剩 {left} 处未保存）",
+                    side_label(side)
+                ))
             }
+            .into();
             self.refresh_edited(cx);
             return;
         }
+        // 两侧都没有「没落盘」的改动，才轮到目录操作（复制 / 移动 / 删除）那本账。
         let keep = self.selected.clone();
         match self.ops.undo() {
             Ok(message) => {
@@ -12395,8 +12508,40 @@ impl Fcmp {
         }
     }
 
-    /// 重做刚刚撤销的一步：路径回到撤销前的样子。
+    /// 重做刚刚撤销的一步：先还「内存里这一侧」的改动，再轮到目录操作。
     fn redo(&mut self, cx: &mut Context<Self>) {
+        let side = self.edit_side();
+        let slot = side_slot(side);
+        if matches!(self.file, Some(FileView::Grid(_)))
+            && let Some(next) = self.grid_redo[slot].pop()
+        {
+            let current = self.grid_bytes[slot].clone();
+            self.grid_undo[slot].push(current);
+            self.grid_bytes[slot] = next;
+            self.sync_pending = None;
+            self.status = trf(format!("已重做{}侧一格改动 · 未保存，Ctrl+S 才写盘", side_label(side)))
+                .into();
+            self.refresh_grid(cx);
+            return;
+        }
+        let stacked = [
+            !self.redo_edits[side_slot(Side::Left)].is_empty(),
+            !self.redo_edits[side_slot(Side::Right)].is_empty(),
+        ];
+        if let Some(side) = self.step_side(side, stacked)
+            && let Some(next) = self.redo_edits[side_slot(side)].pop()
+        {
+            let slot = side_slot(side);
+            let current = self.overrides.side(side);
+            self.undo_edits[slot].push(current);
+            self.overrides.put_side(side, next);
+            self.line_edit = None;
+            self.sync_pending = None;
+            self.status = trf(format!("已重做{}侧一步 · 未保存，Ctrl+S 才写盘", side_label(side)))
+                .into();
+            self.refresh_edited(cx);
+            return;
+        }
         let keep = self.selected.clone();
         match self.ops.redo() {
             Ok(message) => {
@@ -13590,7 +13735,7 @@ impl Fcmp {
             cx.notify();
             return false;
         }
-        self.note_edit_undo();
+        self.note_edit_undo(target);
         for (at, until, new_lines) in spans.iter().rev() {
             self.splice_edit(target, *at, *until, new_lines.clone());
         }
@@ -13769,7 +13914,7 @@ impl Fcmp {
             return false;
         }
         let changed = new_lines.len().max(until.saturating_sub(at)).max(1);
-        self.note_edit_undo();
+        self.note_edit_undo(target);
         self.splice_edit(target, at, until, new_lines);
         if clear {
             self.line_edit = None;
@@ -16791,12 +16936,12 @@ impl Fcmp {
                 ));
         }
 
-        // 未保存的改动：行改动按行数说，表格改动按格说。
-        if !self.overrides.is_empty() || self.has_grid_edits() {
+        // 未保存的改动：行改动按处说，表格改动按侧说；标签页与标题栏上还有同一个 ●。
+        if let Some(badge) = self.unsaved_badge() {
             let count = if self.has_grid_edits() {
                 tr("表格改动").to_string()
             } else {
-                trf(format!("{} 行", self.overrides.len()))
+                trf(format!("{} 处", self.overrides.len()))
             };
             bar = bar
                 .child(sep())
@@ -16805,7 +16950,7 @@ impl Fcmp {
                         .px_1()
                         .text_xs()
                         .text_color(rgb(0xe0b050))
-                        .child(SharedString::from(trf(format!("未保存 {count}")))),
+                        .child(SharedString::from(trf(format!("{badge} · {count}")))),
                 )
                 .child(glyph_button(
                     "icons/save.svg",
@@ -17489,15 +17634,21 @@ impl Fcmp {
         for (index, tab) in self.tabs.iter().enumerate() {
             let active = index == self.active && !self.home;
             // 活动标签用内存里的名字：刚改完名不用等落盘就显示新名字。
-            let title = SharedString::from(if active {
+            // 有没落盘的改动时名字前面挂一个 ●：看标签就知道「还没存」。
+            let title = if active {
                 let mut live = tab.clone();
                 live.left = self.left_path.clone();
                 live.right = self.right_path.clone();
                 live.name = self.tab_name.clone();
-                live.title()
+                let name = live.title();
+                if self.unsaved_len() > 0 {
+                    SharedString::from(format!("● {name}"))
+                } else {
+                    SharedString::from(name)
+                }
             } else {
-                tab.title()
-            });
+                SharedString::from(tab.title())
+            };
             let mut chip = div()
                 .id(("cmp-tab", index))
                 .flex()
@@ -17673,7 +17824,19 @@ impl Fcmp {
                                     .text_xs()
                                     .text_color(rgb(DIM))
                                     .child(SharedString::from(tr(trs("快速比较")))),
-                            ),
+                            )
+                            // 没落盘的改动在标题栏上说一句：Ctrl+S 之后这块自己消失。
+                            .when_some(self.unsaved_badge(), |row, badge| {
+                                row.child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(rgb(FIELD))
+                                        .text_xs()
+                                        .text_color(rgb(0xe0b050))
+                                        .child(SharedString::from(badge)),
+                                )
+                            }),
                     ),
             )
             // 主题样式：点开是三选（跟随系统 / 明色 / 暗色），图标跟着当前选择走。
@@ -21766,6 +21929,32 @@ impl Render for Fcmp {
                 self.open_settings(cx);
             }
         }
+        // `FCMP_DEBUG_DIRTY=left|right|both[-undo[-redo]]`：给当前这份文本比较塞一条
+        // 「未保存」改动，只为了让「● 未保存」这类标记能被截图验收（不写盘、不改视图）；
+        // 带 `-undo` / `-redo` 时再在随后两帧各走一次撤销 / 重做，验证「只动当前侧」。
+        if let Ok(spec) = std::env::var("FCMP_DEBUG_DIRTY") {
+            static STEP: AtomicUsize = AtomicUsize::new(0);
+            if matches!(self.file, Some(FileView::Lines { .. }))
+                && STEP.swap(1, Ordering::SeqCst) == 0
+            {
+                let sides: Vec<Side> = match spec.split('-').next().unwrap_or("left") {
+                    "right" => vec![Side::Right],
+                    "both" => vec![Side::Left, Side::Right],
+                    _ => vec![Side::Left],
+                };
+                for side in sides {
+                    self.note_edit_undo(side);
+                    self.set_line_text(side, 1, tr("（未保存的演示改动）").to_string());
+                }
+                if spec.contains("-undo") {
+                    self.undo(cx);
+                }
+                if spec.contains("-redo") {
+                    self.redo(cx);
+                }
+                cx.notify();
+            }
+        }
         let mut root = div()
             .relative()
             .flex()
@@ -22035,6 +22224,14 @@ fn side_label(side: Side) -> &'static str {
     match side {
         Side::Left => trs("左"),
         Side::Right => trs("右"),
+    }
+}
+
+/// 两侧各一条栈的下标：左 0、右 1（撤销 / 重做 / 网格字节都按这套排）。
+fn side_slot(side: Side) -> usize {
+    match side {
+        Side::Left => 0,
+        Side::Right => 1,
     }
 }
 

@@ -1161,6 +1161,7 @@ static EN: &[(&str, &str)] = &[
         "已撤销一步格子改动（还有未保存的改动）",
         "Undid one cell edit (there are still unsaved changes)",
     ),
+    ("（未保存的演示改动）", "(demo unsaved change)"),
     ("表格改动", "cell edits"),
     ("会话名", "Session name"),
     (
@@ -1902,6 +1903,34 @@ static EN_PATTERNS: &[(&str, &str)] = &[
         "已撤销一步，还剩 {} 处未保存的改动",
         "Undid one step; {} unsaved changes left",
     ),
+    (
+        "已撤销{}侧一步（这一侧还剩 {} 处未保存）",
+        "Undid one step on the {} side ({} unsaved left on this side)",
+    ),
+    (
+        "已撤销{}侧一步：这一侧没有未保存的改动了",
+        "Undid one step on the {} side: no unsaved changes left there",
+    ),
+    (
+        "已撤销{}侧一格改动（这一侧还有 {} 处未保存）",
+        "Undid one cell edit on the {} side ({} unsaved left there)",
+    ),
+    (
+        "已撤销{}侧一格改动：这一侧没有未保存的改动了",
+        "Undid one cell edit on the {} side: no unsaved changes left there",
+    ),
+    (
+        "已重做{}侧一步 · 未保存，Ctrl+S 才写盘",
+        "Redid one step on the {} side · unsaved, Ctrl+S writes it out",
+    ),
+    (
+        "已重做{}侧一格改动 · 未保存，Ctrl+S 才写盘",
+        "Redid one cell edit on the {} side · unsaved, Ctrl+S writes it out",
+    ),
+    ("● 未保存 {}", "● Unsaved {}"),
+    ("（未保存的演示改动）", "(demo unsaved change)"),
+    ("{} 处", "{} places"),
+    ("{} · {}", "{} · {}"),
     (
         "已把 {} 放到{}：另一侧还没有路径，再拖一个过来",
         "Put {} on the {}; the other side has no path yet, drag another one over",
