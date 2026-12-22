@@ -12445,8 +12445,7 @@ impl Fcmp {
             self.grid_redo[slot].push(current);
             self.grid_bytes[slot] = prev;
             self.sync_pending = None;
-            let left = self.overrides.side_len(side)
-                + usize::from(self.grid_bytes[slot].is_some());
+            let left = self.overrides.side_len(side) + usize::from(self.grid_bytes[slot].is_some());
             self.status = if left == 0 {
                 trf(format!(
                     "已撤销{}侧一格改动：这一侧没有未保存的改动了",
@@ -12519,8 +12518,11 @@ impl Fcmp {
             self.grid_undo[slot].push(current);
             self.grid_bytes[slot] = next;
             self.sync_pending = None;
-            self.status = trf(format!("已重做{}侧一格改动 · 未保存，Ctrl+S 才写盘", side_label(side)))
-                .into();
+            self.status = trf(format!(
+                "已重做{}侧一格改动 · 未保存，Ctrl+S 才写盘",
+                side_label(side)
+            ))
+            .into();
             self.refresh_grid(cx);
             return;
         }
@@ -12537,8 +12539,11 @@ impl Fcmp {
             self.overrides.put_side(side, next);
             self.line_edit = None;
             self.sync_pending = None;
-            self.status = trf(format!("已重做{}侧一步 · 未保存，Ctrl+S 才写盘", side_label(side)))
-                .into();
+            self.status = trf(format!(
+                "已重做{}侧一步 · 未保存，Ctrl+S 才写盘",
+                side_label(side)
+            ))
+            .into();
             self.refresh_edited(cx);
             return;
         }

@@ -386,13 +386,22 @@ mod tests {
         over.put_side(crate::Side::Left, SideEdits::default());
         assert!(!over.has_side(crate::Side::Left));
         assert_eq!(over.side_len(crate::Side::Left), 0);
-        assert_eq!(over.of(crate::Side::Right).get(&3), Some(&"R-new".to_string()));
+        assert_eq!(
+            over.of(crate::Side::Right).get(&3),
+            Some(&"R-new".to_string())
+        );
 
         // 重做左侧：整份快照（单行 + 整段替换）都回来了。
         over.put_side(crate::Side::Left, before);
-        assert_eq!(over.of(crate::Side::Left).get(&2), Some(&"L-new".to_string()));
+        assert_eq!(
+            over.of(crate::Side::Left).get(&2),
+            Some(&"L-new".to_string())
+        );
         assert_eq!(over.splices(crate::Side::Left).len(), 1);
-        assert_eq!(over.of(crate::Side::Right).get(&3), Some(&"R-new".to_string()));
+        assert_eq!(
+            over.of(crate::Side::Right).get(&3),
+            Some(&"R-new".to_string())
+        );
     }
 
     /// 整段替换按记录顺序回放：先记靠后的段、再记靠前的段，行号都不会错位；
