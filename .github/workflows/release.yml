@@ -33,6 +33,9 @@ jobs:
       # 加平台就在这里加一条。六个平台都用原生 runner 编，不做交叉编译：
       # platform 决定资产名后缀，archive 决定压成 zip 还是 tar.gz。
       # macOS 两条腿出的 zip 里是 FastCompare.app（见 scripts/release.ps1 的 $onMac 分支）。
+      # 标签实测（2026-12）：macos-15-intel = Intel x64，秒分配；macos-latest = macOS 26 arm64，
+      # 秒分配；而 macos-15 / macos-26 这类 arm64 固定版本标签在本账户下一直排队拿不到机器，
+      # 排队满 15 分钟会被 GitHub 直接置为 cancelled，所以 arm64 腿只能用 macos-latest。
       matrix:
         include:
           - os: windows-latest
@@ -50,7 +53,7 @@ jobs:
           - os: macos-15-intel
             platform: macos-x64
             archive: zip
-          - os: macos-15
+          - os: macos-latest
             platform: macos-arm64
             archive: zip
     steps:
