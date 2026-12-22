@@ -7,9 +7,11 @@
 # falls back to the GitHub manifest (see `docs/RELEASE.md`).
 #
 # Required repository secret: `CNB_TOKEN` — a CNB access token (https://cnb.cool/profile/token/create)
-# with `repo-code:rw` (push refs) and release write scope. Without it the job skips with a warning,
-# so a release still succeeds before the mirror is configured. Optional repository variable:
-# `CNB_REPOSITORY` (default `absln/fastcompare`).
+# with `repo-code:rw` (push refs) and release write scope. **The job fails (red) when the secret is
+# missing** instead of skipping quietly: an all-skipped job still counts as "success" in the Actions
+# list, and that once let CNB serve a stale manifest for two releases unnoticed. The GitHub release
+# itself is already published by then, so a red mirror never un-publishes anything. Optional
+# repository variable: `CNB_REPOSITORY` (default `absln/fastcompare`).
 name: Sync to CNB
 
 on:
@@ -50,11 +52,12 @@ jobs:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
         run: |
           if [ -z "${CNB_TOKEN:-}" ]; then
-            echo "::warning::CNB_TOKEN is not configured; skipping the CNB mirror (see docs/RELEASE.md)."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            # Fail loudly: a skipped mirror still reports "success" (every step green/skipped), which
+            # once left CNB serving an old manifest for two releases without anyone noticing.
+            echo "::error::CNB_TOKEN is not configured (repository secret); the CNB mirror did not run. See docs/RELEASE.md."
+            exit 1
           fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         if: steps.token.outputs.enabled == 'true'
