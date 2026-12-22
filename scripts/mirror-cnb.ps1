@@ -55,7 +55,9 @@ try {
             "FastCompare-$($Tag.TrimStart('v'))-windows-x64.zip",
             "FastCompare-$($Tag.TrimStart('v'))-windows-arm64.zip",
             "FastCompare-$($Tag.TrimStart('v'))-linux-x64.tar.gz",
-            "FastCompare-$($Tag.TrimStart('v'))-linux-arm64.tar.gz"
+            "FastCompare-$($Tag.TrimStart('v'))-linux-arm64.tar.gz",
+            "FastCompare-$($Tag.TrimStart('v'))-macos-x64.zip",
+            "FastCompare-$($Tag.TrimStart('v'))-macos-arm64.zip"
         )
         foreach ($name in $assets) {
             $path = Join-Path $work $name

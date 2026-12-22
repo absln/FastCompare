@@ -48,15 +48,25 @@ pwsh -File .\scripts\release.ps1 -Platform windows-arm64 -Archive zip
 pwsh -File .\scripts\release.ps1 -Platform linux-x64     -Archive tar.gz
 pwsh -File .\scripts\release.ps1 -Platform linux-arm64   -Archive tar.gz
 pwsh -File .\scripts\release.ps1 -Platform macos-x64     -Archive zip
-pwsh -File .\scripts\release.ps1 -Platform macos-arm64   -Archive zip
+# arm64 在 Intel 的 mac runner 上交叉编译（本账户下 arm64 托管机经常拿不到，见下）
+pwsh -File .\scripts\release.ps1 -Platform macos-arm64   -Archive zip -Target aarch64-apple-darwin
 ```
 
 - `-Platform` 只影响资产名与 `VERSION.txt`，缺省取 `$cfg.Platform`。
+- `-Target <三元组>` 走交叉编译：产物会落在 `target/<三元组>/release/`，脚本自动去那里取，
+  留空就是原生编译。现在只有 mac arm64 腿用它（Intel 机器上出 arm64 包）。
 - `-Archive` 决定压成 `zip`（`Compress-Archive`）还是 `tar.gz`（`tar -czf`，Windows 自带的 GNU tar 也能跑）。
 - `macos-*` 会走另一条打包分支：先拼出 `FastCompare.app/Contents/{MacOS,Info.plist,PkgInfo}`，
   再用 `codesign --sign -` 做一次临时签名，最后用 `zip -qry` 压（`Compress-Archive` 会把可执行位抹成
   644，解压出来的 app 点了没反应）。CI 的 macOS runner 是自带的 macOS + pwsh，无需额外依赖。
   分发上仍是非签名包：首次打开要右键 →「打开」，这是没有开发者证书前的唯一办法。
+- **macOS runner 标签的实测结论（2026-12）**：`macos-15-intel`（Intel x64）秒分配；
+  `macos-latest` / `macos-15` / `macos-26`（都是 arm64）在本账户下经常排队拿不到机器，
+  排满 15 分钟会被 GitHub 直接置 `cancelled`，注解原文是
+  “The job was not acquired by Runner of type hosted after multiple attempts” +
+  “Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.”。
+  所以两条 mac 腿都跑在 `macos-15-intel` 上，arm64 靠 `-Target aarch64-apple-darwin` 交叉编译；
+  `ci.yml` 的 mac 腿同理写死 `macos-15-intel`。
 - **同一个版本可以反复跑**：`dist/` 不清空，各平台的包与 `.sha256` 累积并存；
   每次跑都会重出清单，`make-manifest.mjs` 把 `dist/` 里本版本的所有资产一次收全，
   所以清单天然带多条 `assets`，客户端按平台串自己挑。
@@ -69,7 +79,7 @@ pwsh -File .\scripts\release.ps1 -Platform macos-arm64   -Archive zip
 | 仓库 | 平台 |
 | --- | --- |
 | DbGlass | windows-x64、windows-arm64、linux-x64、linux-arm64（UPX + CNB 镜像） |
-| FastCompare | windows-x64、windows-arm64、linux-x64、linux-arm64（Linux 腿需 apt 装 GTK/Wayland/X11，见 `release.yml`） |
+| FastCompare | windows-x64、windows-arm64、linux-x64、linux-arm64、macos-x64、macos-arm64（Linux 腿需 apt 装 GTK/Wayland/X11，见 `release.yml`；两条 mac 腿都在 `macos-15-intel` 上，arm64 是交叉编译） |
 | MarkDocs | win64、win64-arm64、linux-x64、linux-arm64（资产名仍沿用历史串 `win64`，`win64-arm64` 靠「平台串后紧跟扩展名」与 x64 区分） |
 
 加一条平台 = 矩阵里加一行 + 在那个 runner 上装好系统依赖，脚本不用改。
