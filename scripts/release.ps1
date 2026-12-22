@@ -68,7 +68,9 @@ $tag = "v$Version"
 $Platform = if ($Platform) { $Platform } else { $cfg.Platform }
 $name = "$App-$Version-$Platform"
 # exe 后缀跟着宿主走：Windows 上是 .exe，Linux 上没有
-$ext = if ($IsWindows) { '.exe' } else { '' }
+# （$IsWindows 只有 PowerShell 7 才有；用 5.1 跑本脚本时它是 $null，会去找无后缀的文件）
+$onWindows = if ($null -ne $IsWindows) { $IsWindows } else { $env:OS -eq 'Windows_NT' }
+$ext = if ($onWindows) { '.exe' } else { '' }
 Write-Step "版本 $Version（tag $tag，平台 $Platform）"
 
 $commit = (git rev-parse --short HEAD).Trim()
