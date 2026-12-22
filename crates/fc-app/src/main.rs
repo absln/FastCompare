@@ -21921,17 +21921,32 @@ impl Render for Fcmp {
             }
         }
         // `FCMP_DEBUG_SETTINGS=general|shortcuts|integration|about`：进界面就把设置窗拉起来
-        // （设置是独立窗口，截图 / 验收脚本按标题「FastCompare · 设置」找它）
+        // （设置是独立窗口，截图 / 验收脚本按标题「FastCompare · 设置」找它）。
+        // 后面可以接 `@毫秒` 延后开：验「检查更新已经有结论」这类要等后台结果的页面。
         if let Ok(spec) = std::env::var("FCMP_DEBUG_SETTINGS") {
             static OPENED: AtomicBool = AtomicBool::new(false);
             if !OPENED.swap(true, Ordering::SeqCst) {
-                self.settings_tab = match spec.as_str() {
+                let (tab, delay) = match spec.split_once('@') {
+                    Some((tab, ms)) => (tab.to_string(), ms.parse::<u64>().unwrap_or(0)),
+                    None => (spec.clone(), 0),
+                };
+                self.settings_tab = match tab.as_str() {
                     "shortcuts" => settings::SettingsTab::Shortcuts,
                     "integration" => settings::SettingsTab::Integration,
                     "about" => settings::SettingsTab::About,
                     _ => settings::SettingsTab::General,
                 };
-                self.open_settings(cx);
+                if delay == 0 {
+                    self.open_settings(cx);
+                } else {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(delay))
+                            .await;
+                        let _ = this.update(cx, |this, cx| this.open_settings(cx));
+                    })
+                    .detach();
+                }
             }
         }
         // `FCMP_DEBUG_DIRTY=left|right|both[-undo[-redo]]`：给当前这份文本比较塞一条

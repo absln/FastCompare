@@ -1323,6 +1323,7 @@ static EN: &[(&str, &str)] = &[
         "Downloading and verifying the new build",
     ),
     ("已装好，正在重启…", "Installed, restarting…"),
+    ("请求线程意外退出", "The request thread exited unexpectedly"),
 ];
 
 /// 带变量的中文句子 → 英文句子骨架（整句里 `{}` 是变量位，英文里用 `{0}`、`{1}`…）。
@@ -1907,6 +1908,8 @@ static EN_PATTERNS: &[(&str, &str)] = &[
         "已撤销{}侧一步（这一侧还剩 {} 处未保存）",
         "Undid one step on the {} side ({} unsaved left on this side)",
     ),
+    // 更新源的看门狗：一条源超时不再拖死整条链路。
+    ("{} 秒没有响应", "no response in {}s"),
     (
         "已撤销{}侧一步：这一侧没有未保存的改动了",
         "Undid one step on the {} side: no unsaved changes left there",

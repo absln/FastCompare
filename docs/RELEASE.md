@@ -161,6 +161,11 @@ pwsh -File .\scripts\release.ps1 -Push
 
 - 「自动」= CNB 清单 `https://cnb.cool/absln/fastcompare/-/releases/latest/download/latest.json`
   → Gitee raw 清单 → GitHub 清单。CNB 走腾讯云 CDN，国内几乎不超时，所以排最前。
+- 每条源都有硬性截止（15 秒）：DNS 卡住 / 握手被丢包时不会把整条链路拖死，到点记一条
+  「N 秒没有响应」继续下一条。三条全挂才报失败，错因里能看出是哪条、为什么。
+- **Gitee 镜像仓还没建**（2026-12 实测 `gitee.com/absln/fastcompare` 及其 `/raw/master/latest-gitee.json` 全 404），
+  所以现阶段 Gitee 那条必然落空、按顺序跳下一条；等仓建好并放过一次 release 就会自动生效。
+  选中 Gitee 也只是把它排最前，不会因此查不到更新。
 - 选中某一条只是把它排到最前，连不上仍然按顺序换下一条——不会因为选了 GitHub 就彻底查不到更新。
 - 安装包候选同样按 CNB → Gitee → GitHub 的顺序试，清单里给的地址永远排第一。
 - 偏好存在 `ui.txt` 的 `update_source=`，不认识的值一律当「自动」。

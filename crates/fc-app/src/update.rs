@@ -15,6 +15,8 @@
 
 use std::time::Duration;
 
+use crate::i18n::{tr, trf};
+
 /// 检查更新用的仓库。发布流水线（`.github/workflows/release.yml`）必须和这里一致。
 pub const REPO_OWNER: &str = "absln";
 pub const REPO_NAME: &str = "FastCompare";
@@ -95,8 +97,32 @@ pub const PLATFORM: &str = if cfg!(all(target_os = "windows", target_arch = "x86
     "unsupported"
 };
 
-/// 一次清单请求最多等多久：超时就当这条源失败，接着试下一条。
+/// 一条源最多等多久：到点就判这条失败，接着试下一条。
+///
+/// 光靠 HTTP 库自己的 timeout 不够：DNS 卡住、TCP 握手被丢包时 connect 迟迟不返回，
+/// 整条链路就会停在第一条源上（实测 github.com 直连能卡到十几秒以上）。所以每个源都
+/// 丢进子线程跑，主线程拿 [`with_deadline`] 的看门狗守着，到点直接换下一条。
 const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 在 `budget` 内等 `job` 的结果；到点就放弃它（那条请求线程会被丢下自生自灭，
+/// 进程退出时一起收掉——总共只有几条，不会攒起来）。
+fn with_deadline<T, F>(budget: Duration, job: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(job());
+    });
+    match rx.recv_timeout(budget) {
+        Ok(value) => Ok(value),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(trf(format!("{} 秒没有响应", budget.as_secs())))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(tr("请求线程意外退出")),
+    }
+}
 
 /// 检查 / 安装的状态，主页那一行按它换文案和按钮。
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
@@ -142,22 +168,32 @@ pub struct State {
 ///
 /// 阻塞式，调用方把它丢到后台线程 / 后台执行器上跑。
 pub fn check() -> Result<Option<String>, String> {
+    check_inner()
+}
+
+fn check_inner() -> Result<Option<String>, String> {
     // 逐个源试；只要有一个源给出了结论（有新版本 / 已是最新）就停下。
     // 全挂的时候把每个源的错因都拼出来，用户能看出是「Gitee 404」还是「GitHub 超时」。
+    // 每条都带硬性截止时间：一条卡住不能拖死整条链路。
+    let budget = TIMEOUT + Duration::from_secs(2);
     let mut errors: Vec<String> = Vec::new();
     for url in manifest_urls() {
-        match check_manifest(url) {
-            Ok(found) => return Ok(found),
-            Err(error) => errors.push(format!("{error}（{url}）")),
+        let this = url.to_string();
+        let outcome = with_deadline(budget, move || check_manifest(&this));
+        match outcome {
+            Ok(Ok(found)) => return Ok(found),
+            Ok(Err(error)) => errors.push(format!("{error}（{url}）")),
+            Err(slow) => errors.push(format!("{slow}（{url}）")),
         }
     }
     // 三份清单都读不到，最后再问一次 GitHub 的 REST API：老仓库（还没产清单）只有这条路。
-    match check_github_api() {
-        Ok(found) => Ok(found),
-        Err(api_error) => Err(format!(
+    match with_deadline(budget, check_github_api) {
+        Ok(Ok(found)) => Ok(found),
+        Ok(Err(api_error)) => Err(format!(
             "清单源：{}；GitHub API：{api_error}",
             errors.join("；")
         )),
+        Err(slow) => Err(format!("清单源：{}；GitHub API：{slow}", errors.join("；"))),
     }
 }
 
@@ -325,5 +361,34 @@ mod tests {
         set_source_pref("ftp");
         assert_eq!(source_pref(), "auto");
         assert_eq!(manifest_urls()[0], CNB_MANIFEST_URL);
+    }
+
+    /// 手动跑一次真网络（`cargo test -p fcmp-gpui live_check -- --ignored --nocapture`）。
+    #[test]
+    #[ignore]
+    fn live_check() {
+        let t = std::time::Instant::now();
+        let out = check();
+        println!("live_check {:?} in {:?}", out, t.elapsed());
+    }
+
+    /// 看门狗：快任务原样拿到结果，慢任务到点被放弃（不能把整条链路拖死）。
+    #[test]
+    fn deadline_gives_up_on_a_hung_source() {
+        let quick = with_deadline(Duration::from_secs(5), || 7u8);
+        assert_eq!(quick.unwrap(), 7);
+
+        let started = std::time::Instant::now();
+        let slow = with_deadline(Duration::from_millis(60), || {
+            std::thread::sleep(Duration::from_secs(2));
+            "never"
+        });
+        assert!(slow.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let panicked = with_deadline(Duration::from_secs(5), || {
+            let _: u8 = "x".parse().unwrap();
+        });
+        assert!(panicked.is_err());
     }
 }
