@@ -99,6 +99,9 @@
   检查更新读的是 https://github.com/absln/FastCompare/releases/latest/download/latest.json，
   这个文件由发布流水线（.github/workflows/release.yml）在打 tag 时生成，里面是
   版本号 + 压缩包地址 + sha256。清单源取不到时才回落去问 GitHub REST API。
+  国内直连 github.com 常常很慢，所以默认按 CNB → Gitee → GitHub 依次试（设置 → 关于里
+  可以改先问哪个）；每条源最多等 15 秒，卡住就换下一条，不会一直停在「正在检查更新」。
+  Gitee 镜像仓还没建，那条现在必然落空，会直接跳到下一条。
   想把自动更新关掉：删掉 release 里的 latest.json 即可——应用只剩一句「检查更新失败」，
   其余功能不受影响。
 
