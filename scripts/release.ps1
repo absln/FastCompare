@@ -19,6 +19,7 @@ param(
     [string]$Platform = "",
     [ValidateSet('zip', 'tar.gz')]
     [string]$Archive = 'zip',
+    [string]$Target = "",
     [string]$Notes = ""
 )
 
@@ -74,7 +75,10 @@ $ext = if ($onWindows) { '.exe' } else { '' }
 # macOS 不给裸二进制：要打成 .app（Info.plist + Contents/MacOS/），否则没有 Dock 图标、
 # 拿不到前台激活，arm64 上未签名的裸可执行文件还会直接被内核杀掉。
 $onMac = $Platform -like 'macos-*'
-Write-Step "版本 $Version（tag $tag，平台 $Platform）"
+# -Target 走交叉编译（如 Intel 的 mac runner 上出 aarch64 包）：cargo 的输出会落到
+# target/<triple>/release，不能再去 target/release 找。留空就是原生编译。
+$outDir = if ($Target) { "target/$Target/release" } else { 'target/release' }
+Write-Step "版本 $Version（tag $tag，平台 $Platform$(if ($Target) { "，目标 $Target" })）"
 
 $commit = (git rev-parse --short HEAD).Trim()
 $branch = (git rev-parse --abbrev-ref HEAD).Trim()
@@ -96,6 +100,7 @@ if (-not $SkipBuild) {
     # 直接 splat 进原生命令时 PowerShell 会按字符拆开，cargo 只看到一个 "-"。这里先拼成数组。
     $offlineArgs = if ($env:CI) { @() } else { @('--offline') }
     $buildArgs = @('build') + @($offlineArgs) + @('--release')
+    if ($Target) { $buildArgs += @('--target', $Target) }
     foreach ($pkg in $cfg.Packages) { $buildArgs += @('-p', $pkg) }
     cargo @buildArgs
     if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（$LASTEXITCODE）" }
@@ -116,7 +121,7 @@ if ($onMac) {
     New-Item -ItemType Directory -Force -Path $macosDir | Out-Null
     New-Item -ItemType Directory -Force -Path "$bundle/Contents/Resources" | Out-Null
     foreach ($stem in $cfg.ExeMap.Keys) {
-        $from = "target/release/$stem$ext"
+        $from = "$outDir/$stem$ext"
         if (-not (Test-Path $from)) { throw "缺产物：$from" }
         Copy-Item $from "$macosDir/$($cfg.ExeMap[$stem])"
         $produced += $from
@@ -151,7 +156,7 @@ if ($onMac) {
     }
 } else {
     foreach ($stem in $cfg.ExeMap.Keys) {
-        $from = "target/release/$stem$ext"
+        $from = "$outDir/$stem$ext"
         $to = "$($cfg.ExeMap[$stem])$ext"
         if (-not (Test-Path $from)) { throw "缺产物：$from" }
         Copy-Item $from "$stage/$to"
@@ -174,7 +179,7 @@ if ($cfg.Readme) {
 New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
 if ($cfg.DistFlat -and -not $onMac) {
     foreach ($stem in $cfg.ExeMap.Keys) {
-        Copy-Item "target/release/$stem$ext" "dist/$($cfg.ExeMap[$stem])$ext" -Force
+        Copy-Item "$outDir/$stem$ext" "dist/$($cfg.ExeMap[$stem])$ext" -Force
     }
     if ($cfg.Readme) { Copy-Item "$stage/$($cfg.ReadmeAs)" "dist/$($cfg.ReadmeAs)" -Force }
 }
@@ -217,7 +222,7 @@ if ($cfg.CopyManifestToRoot) {
 
 if ($Register -and $cfg.RegisterArgs) {
     $firstStem = @($cfg.ExeMap.Keys)[0]
-    $exeForRegister = "target/release/$firstStem$ext"
+    $exeForRegister = "$outDir/$firstStem$ext"
     Write-Step "注册：$exeForRegister $($cfg.RegisterArgs)"
     & $exeForRegister $cfg.RegisterArgs
 }
@@ -229,7 +234,7 @@ $lines = @(
     ''
 )
 foreach ($stem in $cfg.ExeMap.Keys) {
-    $item = Get-Item "target/release/$stem$ext"
+    $item = Get-Item "$outDir/$stem$ext"
     $lines += ("{0,-22} {1,12:N0} B  SHA256 {2}" -f "$($cfg.ExeMap[$stem])$ext", $item.Length, (Get-FileHash $item -Algorithm SHA256).Hash)
 }
 $lines += ("{0,-22} {1,12:N0} B  SHA256 {2}" -f $assetItem.Name, $assetItem.Length, $assetSha)

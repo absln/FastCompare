@@ -53,8 +53,12 @@ jobs:
           - os: macos-15-intel
             platform: macos-x64
             archive: zip
-          - os: macos-latest
+          # arm64 也放在 Intel 的 mac runner 上交叉编译：实测本账户下 macos-latest /
+          # macos-15（arm64）经常拿不到机器，排队满 15 分钟被 GitHub 置 cancelled，
+          # 而 macos-15-intel 每次都是秒分配。target 交给 release.ps1 的 -Target。
+          - os: macos-15-intel
             platform: macos-arm64
+            target: aarch64-apple-darwin
             archive: zip
     steps:
       - uses: actions/checkout@v4
@@ -83,13 +87,19 @@ jobs:
         shell: pwsh
         run: ./scripts/ci/locate-fxc.ps1
 
+      # 交叉编译（mac arm64 在 Intel 机器上出）要先装目标三元组的标准库。
+      - name: Add Rust target
+        if: matrix.target != ''
+        shell: pwsh
+        run: rustup target add ${{ matrix.target }}
+
       # 编译 + 打包 + 出清单，和本机 `scripts/release.ps1` 完全同一条路。
       # 失败时把日志尾巴打成注解：完整日志要登录才能下，注解匿名可读，排障不用猜。
       - name: Build and package
         shell: pwsh
         run: |
           try {
-            ./scripts/release.ps1 -Platform ${{ matrix.platform }} -Archive ${{ matrix.archive }} *>&1 |
+            ./scripts/release.ps1 -Platform ${{ matrix.platform }} -Archive ${{ matrix.archive }} -Target "${{ matrix.target }}" *>&1 |
               Tee-Object -FilePath build.log
             if ($LASTEXITCODE -ne 0) { throw "release.ps1 退出码 $LASTEXITCODE" }
           } catch {
