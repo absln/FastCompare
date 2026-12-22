@@ -1,8 +1,8 @@
 //! 设置窗：**独立窗口**（对齐 DbGlass 的选项窗）。点标题栏的 `⚙` / 按 `Ctrl+,` 拉起来，
 //! 左边分类、右边内容，底部只有「关闭」；窗口自带标题栏与最小化 / 最大化 / 关闭。
 //!
-//! 四页装完全部开关：通用（语言 / 主题样式 / 默认比较规则）、快捷键（键位就地点改）、
-//! 操作系统集成（资源管理器右键菜单）、关于（版本信息 + 检查更新与更新源）。
+//! 三页装完全部开关：通用（语言 / 主题样式 / 默认比较规则 / 操作系统集成）、
+//! 快捷键（键位就地点改）、关于（版本信息 + 检查更新与更新源）。
 //! 首页不再摆这些开关——一个入口、一处生效，改东西不用先想起来它在哪一页。
 //!
 //! 为什么要独立窗口：以前它是盖在主窗上的一块浮层，两个毛病都来自「属于主窗」——
@@ -28,21 +28,20 @@ const SETTINGS_H: f32 = 620.0;
 const SETTINGS_MIN_W: f32 = 700.0;
 const SETTINGS_MIN_H: f32 = 460.0;
 
-/// 设置窗左侧的分类
+/// 设置窗左侧的分类。操作系统集成并进了「通用」——它只有一两个开关，
+/// 单开一页要点两次才够得着，放在通用页底部分一段更顺手。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum SettingsTab {
     #[default]
     General,
     Shortcuts,
-    Integration,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 4] = [
+    const ALL: [SettingsTab; 3] = [
         SettingsTab::General,
         SettingsTab::Shortcuts,
-        SettingsTab::Integration,
         SettingsTab::About,
     ];
 
@@ -50,7 +49,6 @@ impl SettingsTab {
         match self {
             SettingsTab::General => trs("通用"),
             SettingsTab::Shortcuts => trs("快捷键"),
-            SettingsTab::Integration => trs("操作系统集成"),
             SettingsTab::About => trs("关于"),
         }
     }
@@ -59,7 +57,6 @@ impl SettingsTab {
         match self {
             SettingsTab::General => "cfg-nav-general",
             SettingsTab::Shortcuts => "cfg-nav-shortcuts",
-            SettingsTab::Integration => "cfg-nav-integration",
             SettingsTab::About => "cfg-nav-about",
         }
     }
@@ -192,7 +189,6 @@ impl Fcmp {
         let body = match tab {
             SettingsTab::General => self.cfg_general(cx),
             SettingsTab::Shortcuts => self.cfg_shortcuts(cx),
-            SettingsTab::Integration => self.cfg_integration(cx),
             SettingsTab::About => self.cfg_about(cx),
         };
 
@@ -314,6 +310,8 @@ impl Fcmp {
             .child(cfg_row(trs("主题样式"), theme_buttons))
             .child(cfg_row(trs("默认比较规则"), rule_button))
             .child(div().text_xs().text_color(rgb(DIM)).child(rule.hint()))
+            .child(cfg_divider())
+            .child(self.cfg_integration(cx))
             .into_any_element()
     }
 
@@ -345,7 +343,10 @@ impl Fcmp {
             .into_any_element()
     }
 
-    /// 操作系统集成：资源管理器 / 文件管理器里的两个右键动词
+    /// 操作系统集成：资源管理器 / 文件管理器里的两个右键动词。
+    ///
+    /// 单独成页时要点两次（先切页再点按钮）才够得着，开关又只有一两个，
+    /// 所以并进「通用」页底部分一段：上面是外观与默认规则，下面是跟系统打交道的那一格。
     fn cfg_integration(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let installed = self.menu_installed;
         let state = div()
@@ -378,6 +379,7 @@ impl Fcmp {
             .flex()
             .flex_col()
             .gap_3()
+            .child(cfg_section(trs("操作系统集成")))
             .child(cfg_row(
                 trf(format!("{}菜单", shellmenu::platform_label())),
                 state,
@@ -531,6 +533,26 @@ fn source_label(value: &str) -> String {
         "github" => "GitHub".to_string(),
         _ => tr("自动（CNB 优先）"),
     }
+}
+
+/// 一条细分隔线：把「通用」页里的几组开关分开，不用另开一页
+fn cfg_divider() -> AnyElement {
+    div()
+        .h(px(1.0))
+        .w_full()
+        .bg(rgb(BORDER))
+        .my_1()
+        .into_any_element()
+}
+
+/// 一组开关的小标题：小字号 + 半粗 + 淡色，读起来是分组标题而不是能点的链接
+fn cfg_section(title: impl Into<SharedString>) -> AnyElement {
+    div()
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(DIM))
+        .child(title.into())
+        .into_any_element()
 }
 
 /// 一行设置：左边标题，右边控件

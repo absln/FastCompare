@@ -21920,7 +21920,7 @@ impl Render for Fcmp {
                 }
             }
         }
-        // `FCMP_DEBUG_SETTINGS=general|shortcuts|integration|about`：进界面就把设置窗拉起来
+        // `FCMP_DEBUG_SETTINGS=general|shortcuts|about`：进界面就把设置窗拉起来
         // （设置是独立窗口，截图 / 验收脚本按标题「FastCompare · 设置」找它）。
         // 后面可以接 `@毫秒` 延后开：验「检查更新已经有结论」这类要等后台结果的页面。
         if let Ok(spec) = std::env::var("FCMP_DEBUG_SETTINGS") {
@@ -21932,7 +21932,6 @@ impl Render for Fcmp {
                 };
                 self.settings_tab = match tab.as_str() {
                     "shortcuts" => settings::SettingsTab::Shortcuts,
-                    "integration" => settings::SettingsTab::Integration,
                     "about" => settings::SettingsTab::About,
                     _ => settings::SettingsTab::General,
                 };
