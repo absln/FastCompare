@@ -2081,8 +2081,12 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ("自动（{}）", "Auto ({})"),
     ("左 {} / 右 {}", "Left {} / right {}"),
     (
-        "左 {} 项 / 右 {} 项，{} 毫秒 · 相同 {}，不同 {}，仅左 {}，仅右 {}{}",
-        "{} left / {} right items in {} ms · {} same, {} different, {} left only, {} right only{}",
+        "左 {} 项 / 右 {} 项，{} 毫秒 · 相同 {}，不同 {}，仅左 {}，仅右 {}{}{}",
+        "{} left / {} right items in {} ms · {} same, {} different, {} left only, {} right only{}{}",
+    ),
+    (
+        "，待确认 {} 项（按规则读过内容才定稿）",
+        ", {} awaiting content check (settled once read by the rules)",
     ),
     (
         "FCMP_DEBUG_STRUCT 认不出「{}」",

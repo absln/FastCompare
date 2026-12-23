@@ -954,3 +954,99 @@ fn the_scan_trusts_metadata_and_the_confirm_pass_settles_it() {
         "确认阶段按规则读内容：字节不同就是不同"
     );
 }
+
+/// 同名文件夹里的文件按规则都一样，这个文件夹就是相同 —— 文件夹自己的大小、
+/// 创建时间、修改时间一概不参与。还没按规则读过的那一对只能算「疑似」：扫描阶段
+/// 它不许把父目录拖进「仅差异」，只记一笔待确认（`DirStats::pending`）。
+#[test]
+fn a_folder_waits_for_the_rule_verdict_instead_of_guessing_from_timestamps() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    for side in [&left, &right] {
+        fs::create_dir_all(side.join("docs")).unwrap();
+    }
+    // 同一份文本，一侧 CRLF：字节数差几个，时间也拉开。
+    fs::write(left.join("docs/README.md"), b"# t\r\nbody\r\n").unwrap();
+    fs::write(right.join("docs/README.md"), b"# t\nbody\n").unwrap();
+    let old = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let new = UNIX_EPOCH + Duration::from_secs(1_700_090_000);
+    for (path, stamp) in [
+        (left.join("docs/README.md"), old),
+        (right.join("docs/README.md"), new),
+    ] {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+    }
+    // 文件夹自身的时间也对不上：结论不该受它影响。
+    let _ = std::fs::File::options()
+        .write(true)
+        .open(left.join("docs"))
+        .map(|f| f.set_modified(old));
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut s = dircmp::open_depth(
+        &left,
+        &right,
+        DirOptions::smart(),
+        DEFAULT_LIMIT,
+        2,
+        cancel.clone(),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    // 扫描阶段：文件行照旧挂「疑似不同」，但 docs 这个文件夹不下结论。
+    let docs = s.children("docs", 0, 10).unwrap();
+    assert_eq!(
+        by_name(&docs, "README.md").status,
+        Status::Different,
+        "还没读内容：文件行只挂疑似"
+    );
+    assert_eq!(
+        by_name(&root(&mut s), "docs").status,
+        Status::Same,
+        "疑似不算差异：文件夹得按规则读过内容再定"
+    );
+    assert_eq!(s.stats().pending, 1, "这一对记成待确认，不记成不同");
+    assert_eq!(s.stats().different, 0, "父目录没被疑似拖成不同");
+
+    // 确认阶段：按规则读一遍，文件夹依然是相同；待确认归零。
+    s.verify_contents(&cancel, &mut |_| {}, None);
+    s.reindex();
+    assert_eq!(
+        by_name(&root(&mut s), "docs").status,
+        Status::Same,
+        "内容按规则相同，文件夹就是相同"
+    );
+    assert_eq!(s.stats().pending, 0, "定稿后不再有待确认");
+    assert_eq!(s.stats().different, 0);
+    assert_eq!(s.content_of("docs/README.md"), Some(true));
+}
+
+/// 快速档不读内容，它的口径本来就是「只看大小 + 时间」：那一档里大小不同的对
+/// 直接算不同，父目录也跟着不同 —— 这里不能把别的档的新口径套上去。
+#[test]
+fn the_quick_mode_still_calls_a_size_mismatch_different() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let left = dir.path().join("left");
+    let right = dir.path().join("right");
+    for side in [&left, &right] {
+        fs::create_dir_all(side.join("docs")).unwrap();
+    }
+    fs::write(left.join("docs/a.txt"), b"one\ntwo\nthree\n").unwrap();
+    fs::write(right.join("docs/a.txt"), b"one two\n").unwrap();
+
+    let mut s = open(&left, &right, DirOptions::quick());
+    assert_eq!(
+        by_name(&root(&mut s), "docs").status,
+        Status::Different,
+        "快速档按大小下结论"
+    );
+    assert!(s.stats().different >= 1, "这一对算进「不同」的统计");
+    assert_eq!(s.stats().pending, 0, "快速档没有待确认这一说");
+}

@@ -140,6 +140,8 @@ pub struct DirStats {
     pub right_only: usize,
     /// Same bytes, different timestamp.
     pub minor: usize,
+    /// 还没按内容规则确认的「疑似差异」：扫描阶段只按大小筛出来，确认前不当差异。
+    pub pending: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]

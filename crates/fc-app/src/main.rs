@@ -4773,8 +4773,15 @@ impl Fcmp {
                                 session.content_read()
                             )),
                         };
+                        // 还没按内容规则读过的对：既不说相同也不说不同，单独报个数。
+                        // 它们是「疑似」，确认阶段跑完就归零（`DirStats::pending`）。
+                        let pending = if stats.pending > 0 {
+                            trf(format!("，待确认 {} 项（按规则读过内容才定稿）", stats.pending))
+                        } else {
+                            String::new()
+                        };
                         this.status = trf(format!(
-                            "左 {} 项 / 右 {} 项，{} 毫秒 · 相同 {}，不同 {}，仅左 {}，仅右 {}{}",
+                            "左 {} 项 / 右 {} 项，{} 毫秒 · 相同 {}，不同 {}，仅左 {}，仅右 {}{}{}",
                             session.left_total,
                             session.right_total,
                             session.elapsed_ms,
@@ -4782,7 +4789,8 @@ impl Fcmp {
                             stats.different,
                             stats.left_only,
                             stats.right_only,
-                            mode
+                            mode,
+                            pending
                         ))
                         .into();
                         // 到扫描上限时明说，别让人以为是目录自己少了（目录骨架是保留的，

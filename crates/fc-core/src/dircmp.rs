@@ -1123,8 +1123,14 @@ impl DirSession {
         hidden
     }
 
-    /// Walk the union tree bottom-up and give every folder a size/mtime verdict.
-    /// 统计与目录结论全部基于元数据 + 已缓存的逐字节结论，不读文件内容。
+    /// Walk the union tree bottom-up and give every folder a verdict.
+    /// 统计与目录结论全部基于「同名子项的结论」汇总，文件夹自己的大小 / 创建时间 /
+    /// 修改时间一概不参与：**同名文件夹里的文件按规则都一样，这个文件夹就是相同**。
+    ///
+    /// 还没按内容规则读过的那一对（扫描阶段只按大小筛出来的「疑似」）不算差异，
+    /// 记进 [`DirStats::pending`]，父目录先不因为它变成「不同」——同一份文本只差
+    /// CRLF / BOM 的对，字节数差几个，以前就是这么把整棵 docs 树误报成不同的。
+    /// 快速档不读内容，它的口径本来就是「只看大小 + 时间」，那一档照旧按大小下结论。
     ///
     /// 被过滤掉的条目当成**不存在**（UX-38）：一个目录里看得见的东西全都相同，
     /// 那这个目录就是相同的，「仅差异」里整条消失——找差异的人不该被
@@ -1180,19 +1186,43 @@ impl DirSession {
                             count_stat(&mut delta, status);
                         }
                         (Some(a), Some(b)) if !a.is_dir && !b.is_dir => {
-                            // 内容结论优先，没校验过的才退回按大小算。
-                            let same =
-                                pair_same_known(self.content.get(&child_rel), a.size, b.size);
-                            if same {
-                                count_stat(&mut delta, Status::Same);
-                                if let (Some(x), Some(y)) = (a.mtime, b.mtime)
-                                    && (x - y).abs() > MINOR_TOLERANCE_MS
-                                {
-                                    delta.minor += 1;
+                            // 内容结论优先；没校验过的才退回按大小算。
+                            match self.content.get(&child_rel).copied() {
+                                Some(true) => {
+                                    count_stat(&mut delta, Status::Same);
+                                    if let (Some(x), Some(y)) = (a.mtime, b.mtime)
+                                        && (x - y).abs() > MINOR_TOLERANCE_MS
+                                    {
+                                        delta.minor += 1;
+                                    }
                                 }
-                            } else {
-                                all_same = false;
-                                count_stat(&mut delta, Status::Different);
+                                Some(false) => {
+                                    all_same = false;
+                                    count_stat(&mut delta, Status::Different);
+                                }
+                                // 元数据只能说明「疑似」：这一对还没按内容规则读过。
+                                // 目录结论得等内容确认，先记成待确认，不把父目录拖进
+                                // 「仅差异」—— 同一份文本只差 CRLF / BOM 的对，字节数
+                                // 差几个，以前就是这么把整棵 docs 树误报成不同的。
+                                // 快速档不读内容，它的口径本来就是只看大小 + 时间，
+                                // 那一档照旧按大小下结论（`None` 走到下面的分支）。
+                                None if self.opts.content != ContentMode::Quick => {
+                                    delta.pending += 1;
+                                }
+                                None => {
+                                    let same = a.size == b.size;
+                                    if same {
+                                        count_stat(&mut delta, Status::Same);
+                                        if let (Some(x), Some(y)) = (a.mtime, b.mtime)
+                                            && (x - y).abs() > MINOR_TOLERANCE_MS
+                                        {
+                                            delta.minor += 1;
+                                        }
+                                    } else {
+                                        all_same = false;
+                                        count_stat(&mut delta, Status::Different);
+                                    }
+                                }
                             }
                         }
                         (Some(_), Some(_)) => {
@@ -1217,6 +1247,7 @@ impl DirSession {
             self.stats.left_only += delta.left_only;
             self.stats.right_only += delta.right_only;
             self.stats.minor += delta.minor;
+            self.stats.pending += delta.pending;
             self.dir_status.insert(
                 rel,
                 if all_same {
