@@ -384,23 +384,6 @@ impl Fcmp {
                 trf(format!("{}菜单", shellmenu::platform_label())),
                 state,
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(trf(format!(
-                        "装好后对一项点「{}」，再对另一项点「{}」，两个路径就开成一个会话。",
-                        shellmenu::PICK_LEGEND,
-                        shellmenu::WITH_LEGEND
-                    )))
-                    .child(tr("只写当前用户：Windows 进 HKCU，Linux 进 ~/.local/share，macOS 进 ~/Library/Services，都不需要管理员权限。"))
-                    .child(tr(
-                        "卸载只删这两条动词，不动文件关联，也不碰注册表里别的东西。",
-                    )),
-            )
             .into_any_element()
     }
 
