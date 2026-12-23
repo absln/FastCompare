@@ -309,6 +309,72 @@ fn a_cancelled_scan_stops_before_listing() {
     assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
 }
 
+/// UX-56：右键「内容比较」走的是**按规则**判定，不是无脑逐字节 ——
+/// 同一份文本只差 CRLF/LF：智能 / 二进制档说相同（本仓口径：折掉 BOM 与行尾再算
+/// 「内容一样」），CRC / SHA 这种「按原始字节出校验值」的档说不同。
+#[test]
+fn the_right_click_check_judges_by_the_rule_not_byte_by_byte() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let left = temp.path().join("lf.txt");
+    let right = temp.path().join("crlf.txt");
+    fs::write(&left, b"a\nb\nc\n").unwrap();
+    fs::write(&right, b"a\r\nb\r\nc\r\n").unwrap();
+
+    let cancel = AtomicBool::new(false);
+    // 智能 / 二进制：折掉行尾再比，两边是同一份文本。
+    for mode in [ContentMode::Smart, ContentMode::Binary] {
+        assert_eq!(
+            dircmp::DirSession::judge_by_rule(&left, &right, mode, &cancel),
+            Some(true),
+            "{mode:?} 该把只差行尾的两份文本判成相同"
+        );
+    }
+    // CRC / SHA：校验值按原始字节算，行尾不同就是不同。
+    for mode in [ContentMode::Crc, ContentMode::Sha] {
+        assert_eq!(
+            dircmp::DirSession::judge_by_rule(&left, &right, mode, &cancel),
+            Some(false),
+            "{mode:?} 按原始字节算校验值，该判成不同"
+        );
+    }
+    // 真的改了一个字：哪一档都说不同。
+    let changed = temp.path().join("changed.txt");
+    fs::write(&changed, b"a\nX\nc\n").unwrap();
+    for mode in [
+        ContentMode::Smart,
+        ContentMode::Binary,
+        ContentMode::Crc,
+        ContentMode::Sha,
+    ] {
+        assert_eq!(
+            dircmp::DirSession::judge_by_rule(&left, &changed, mode, &cancel),
+            Some(false),
+            "{mode:?} 该判成不同"
+        );
+    }
+    // 逐字节一样的对，哪一档都说相同。
+    let twin = temp.path().join("twin.txt");
+    fs::write(&twin, b"a\nb\nc\n").unwrap();
+    for mode in [
+        ContentMode::Smart,
+        ContentMode::Binary,
+        ContentMode::Crc,
+        ContentMode::Sha,
+    ] {
+        assert_eq!(
+            dircmp::DirSession::judge_by_rule(&left, &twin, mode, &cancel),
+            Some(true),
+            "{mode:?} 该判定相同"
+        );
+    }
+    // 读不出来的那一侧：判不了就返回 None，调用方保留原结论。
+    let missing = temp.path().join("nope.txt");
+    assert_eq!(
+        dircmp::DirSession::judge_by_rule(&left, &missing, ContentMode::Binary, &cancel),
+        None
+    );
+}
+
 #[test]
 fn folders_with_a_different_child_are_different() {
     let temp = tempfile::TempDir::new().unwrap();

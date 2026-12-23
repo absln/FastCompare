@@ -1594,6 +1594,8 @@ struct Fcmp {
     rule: CompareRule,
     /// 「比较规则」下拉的展开位置（窗口坐标）；`None` 表示没开。
     rule_menu: Option<(f32, f32)>,
+    /// 文件视图「比较方式」下拉的展开位置（UX-56）；`None` 表示没开。
+    file_rule_menu: Option<(f32, f32)>,
     /// 过滤弹层里的光标（行号, 该行内的字符列）：多行规则编辑靠它定位。
     filter_cursor: (usize, usize),
     /// 过滤弹层的选区锚点（不动的那端）；`None` 表示没选区。
@@ -1950,6 +1952,7 @@ impl Fcmp {
             sel_drag: None,
             rule: CompareRule::Smart,
             rule_menu: None,
+            file_rule_menu: None,
             filter_cursor: (0, 0),
             filter_anchor: None,
             filter_drag: false,
@@ -2892,6 +2895,8 @@ impl Fcmp {
             lang: i18n::lang().key().to_string(),
             // 更新源偏好（设置窗里选的）。
             update_source: update::source_pref(),
+            // 按扩展名改过的文件比较方式（UX-56）：跟界面语言、更新源这些全局设置一样存。
+            file_rules: self.saved.file_rules.clone(),
         });
     }
 
@@ -5306,7 +5311,23 @@ impl Fcmp {
         let table = self.table_settings();
         let grid = !self.grid_text;
         let struct_filter = self.struct_filter;
+        // UX-56：用户给这个扩展名改过比较方式就照那一档出视图，改过的话连
+        // 「网格 / 文本」这个开关都不看 —— 人家点名要十六进制，就别再给行视图。
+        let rule = self.pair_rule();
+        let table_any = self.table_mode_any();
         let task = cx.background_executor().spawn(async move {
+            if rule != fileview::Rule::Auto {
+                return fileview::forced(
+                    rule,
+                    &left,
+                    &right,
+                    align,
+                    &opts,
+                    html_text,
+                    &table_any,
+                    struct_filter,
+                );
+            }
             let mut json_note = None;
             // 结构化视图（FMT-02 JSON / FMT-04 Word / FMT-05 HTML）：网格模式下按路径配对，
             // `Ctrl+G` 仍可切回原文。
@@ -5436,7 +5457,32 @@ impl Fcmp {
         // 网格里没保存的格子改动：按内存内容重画，别拿磁盘原文把改动盖掉。
         let gbytes = self.grid_bytes.clone();
         let struct_filter = self.struct_filter;
+        // UX-56：同一套「按扩展名改过的比较方式」。归档成员只认自动分派 ——
+        // 十六进制 / 文本能从字节读，结构 / 表格要磁盘路径，这里不硬来。
+        let rule = self.pair_rule();
+        let table_any = self.table_mode_any();
+        let local_pair = match (&left, &right) {
+            (fileview::SideInput::Local(l), fileview::SideInput::Local(r)) => {
+                Some((l.clone(), r.clone()))
+            }
+            _ => None,
+        };
         let task = cx.background_executor().spawn(async move {
+            if rule != fileview::Rule::Auto
+                && overrides.is_empty()
+                && let Some((l, r)) = local_pair.as_ref()
+            {
+                return fileview::forced(
+                    rule,
+                    l,
+                    r,
+                    align,
+                    &opts,
+                    html_text,
+                    &table_any,
+                    struct_filter,
+                );
+            }
             let mut json_note = None;
             // 结构化视图（FMT-02 JSON / FMT-04 Word / FMT-05 HTML）：两侧都能读出内容
             // （含归档成员，Word 除外）就按路径配对。
@@ -6959,6 +7005,15 @@ impl Fcmp {
                 data.summary
             ));
         }
+        // 读出来的是哪种视图 + 摘要：`FCMP_DEBUG_FILE_RULE` 切档之后的验收就看这一行（UX-56）。
+        if let Some(view) = self.file.as_ref() {
+            debug_event(&format!(
+                "file-view kind={} rule={} status={}",
+                view.kind_label(),
+                self.pair_rule().key(),
+                self.status
+            ));
+        }
         if let Ok(spec) = std::env::var("FCMP_DEBUG_SHEET")
             && let Ok(ix) = spec.trim().parse::<usize>()
             && ix < self.sheet_names.len()
@@ -6972,6 +7027,12 @@ impl Fcmp {
             } else {
                 Side::Left
             });
+        }
+        // `FCMP_DEBUG_FILE_RULE=text|bin|struct|table|auto`：读完就换这一档（UX-56 验收）。
+        // 只认第一次 —— 换档本身会触发重读，钩子不能跟着无限循环。
+        if let Some(rule) = debug_once_file_rule() {
+            debug_event(&format!("file-rule switch={}", rule.key()));
+            return self.set_pair_rule(rule, cx);
         }
         // `FCMP_DEBUG_SELECT=3:9`：读完后拉起选区（按可见行下标，0 起），截图 / 验收用。
         // 与 `FCMP_DEBUG_APPLY` 一起用就是「只写选区覆盖的那几段」的脚本化验收。
@@ -12711,9 +12772,12 @@ impl Fcmp {
         cx.notify();
     }
 
-    /// 按内容复核一对文件（O9）：不看当前档位，直接把两侧读一遍判是否真的一样，
-    /// 结论写回会话并重画这一行——复制出来时间戳变了、内容一样的文件复核完
-    /// 就不再算差异，统计也跟着变。
+    /// 按内容复核一对文件（O9 / UX-56）：按工具栏上这一档规则（智能 / 二进制 /
+    /// CRC / SHA）把两侧读一遍判是否真的一样，结论写回会话并重画这一行——
+    /// 复制出来时间戳变了、内容一样的文件复核完就不再算差异，统计也跟着变。
+    ///
+    /// 「按规则」的意思：智能档下 Word 比正文、Excel 比单元格、文本折掉 BOM 与
+    /// CRLF/LF；想要逐字节就在工具栏把档位换成「二进制」再点这一项。
     fn verify_content_row(&mut self, rel: &str, cx: &mut Context<Self>) {
         if self.in_archive() {
             self.status = tr("归档里的成员没法单独重读，这一对复核不了").into();
@@ -12732,15 +12796,16 @@ impl Fcmp {
         }
         let rel = rel.to_string();
         let token = self.token;
-        self.status = trf(format!("正在按内容复核 {rel} …")).into();
+        let mode = self.content;
+        let rule_label = self.rule.label();
+        self.status = trf(format!("正在按「{}」规则复核 {} …", rule_label, rel)).into();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let verdict = cx
                 .background_executor()
                 .spawn(async move {
-                    fc_core::binary::compare(&left, &right)
-                        .map(|summary| (summary.identical, summary.diff_bytes))
-                        .map_err(|err| err.to_string())
+                    let flag = AtomicBool::new(false);
+                    fc_core::dircmp::DirSession::judge_by_rule(&left, &right, mode, &flag)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -12748,18 +12813,25 @@ impl Fcmp {
                     return;
                 }
                 match verdict {
-                    Ok((same, bytes)) => {
+                    Some(same) => {
                         if let Some(session) = this.session.as_mut() {
                             session.set_content(&rel, same);
                         }
                         this.rebuild_rows();
                         this.status = if same {
-                            trf(format!("{rel}：内容相同（复核完，这一行不再算差异）")).into()
+                            trf(format!(
+                                "{}：按「{}」规则内容相同（这一行不再算差异）",
+                                rel, rule_label
+                            ))
+                            .into()
                         } else {
-                            trf(format!("{rel}：内容确实不同（{bytes} 字节不一样）")).into()
+                            trf(format!("{}：按「{}」规则确实不同", rel, rule_label)).into()
                         };
                     }
-                    Err(err) => this.status = trf(format!("复核失败：{err}")).into(),
+                    None => {
+                        this.status =
+                            trf(format!("{rel} 复核不了：读盘出错，这一对保留原结论")).into()
+                    }
                 }
                 cx.notify();
             });
@@ -12767,11 +12839,11 @@ impl Fcmp {
         .detach();
     }
 
-    /// 把一个文件夹底下的文件对整棵按内容复核一遍（右键「比较内容」）。
+    /// 把一个文件夹底下的文件对整棵按内容复核一遍（右键「内容比较」，UX-56）。
     ///
-    /// 目录比较默认走快速档：只比大小 + 时间。CRLF/LF、末尾空行这类差几个字节的
-    /// 文本会被判成「不同」，一个假差异就把整棵子树拖成差异目录。这条动作不看档位，
-    /// 把子树里两侧都有的文件逐字节读一遍，结论按文件写回会话，再重算目录结论。
+    /// 口径是**按规则**，不是无脑逐字节：跟扫描确认阶段同一套（智能档下 Word 比正文、
+    /// Excel 比单元格、文本折掉 BOM 与 CRLF/LF），档位取工具栏上当前这一档。
+    /// 想要逐字节就把档位换成「二进制」再点这一项，结论照旧按文件写回会话。
     fn verify_content_dir(&mut self, rel: &str, cx: &mut Context<Self>) {
         if self.in_archive() {
             self.status = tr("归档里的成员没法单独重读，这个文件夹复核不了").into();
@@ -12809,12 +12881,23 @@ impl Fcmp {
         let total = todo.len();
         let token = self.token;
         let cancel = self.cancel_scan.clone();
-        self.status = trf(format!("正在逐字节复核 {name} 下的 {total} 个文件…")).into();
+        // 复核按工具栏上这一档规则来（智能 / 二进制 / CRC / SHA），不是无脑逐字节：
+        // 用户在智能档点「内容比较」，说的是「按规则把这几个读一遍」，不是「逐字节」。
+        let mode = self.content;
+        let rule_label = self.rule.label();
+        self.status = trf(format!(
+            "正在按「{}」规则复核 {} 下的 {} 个文件…",
+            rule_label, name, total
+        ))
+        .into();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let done = cx
                 .background_executor()
                 .spawn(async move {
+                    // 规则判定不看取消标志就返回 None，这里给一个「永不取消」的标志：
+                    // 上面的循环每读一对前都会自己看一眼真正的取消标志。
+                    let flag = AtomicBool::new(false);
                     let mut out: Vec<(String, bool)> = Vec::new();
                     for (child, _size) in todo {
                         if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
@@ -12823,8 +12906,10 @@ impl Fcmp {
                         let left = left_root.join(&child);
                         let right = right_root.join(&child);
                         // 读不出来就跳过：那一对保持原结论，不要把「读失败」当「相同」。
-                        if let Ok(summary) = fc_core::binary::compare(&left, &right) {
-                            out.push((child, summary.identical));
+                        if let Some(same) =
+                            fc_core::dircmp::DirSession::judge_by_rule(&left, &right, mode, &flag)
+                        {
+                            out.push((child, same));
                         }
                     }
                     out
@@ -12841,7 +12926,11 @@ impl Fcmp {
                 }
                 this.rebuild_rows();
                 this.status = trf(format!(
-                    "{name}：复核了 {checked} 个文件，其中 {same} 个内容相同、{} 个确实不同",
+                    "{}：按「{}」复核了 {} 个文件，其中 {} 个内容相同、{} 个确实不同",
+                    name,
+                    rule_label,
+                    checked,
+                    same,
                     checked.saturating_sub(same)
                 ))
                 .into();
@@ -14460,6 +14549,13 @@ impl Fcmp {
         if self.rule_menu.is_some() {
             if keystroke.key == "escape" {
                 self.rule_menu = None;
+                cx.notify();
+            }
+            return;
+        }
+        if self.file_rule_menu.is_some() {
+            if keystroke.key == "escape" {
+                self.file_rule_menu = None;
                 cx.notify();
             }
             return;
@@ -16437,6 +16533,52 @@ impl Fcmp {
                     .text_color(rgb(DIM))
                     .child(SharedString::from(kind)),
             )
+            // 比较方式（UX-56）：默认「自动」按扩展名挑；用户觉得挑错了（比如想看
+            // .json 的原文、或拿十六进制看一遍），在这里换成别的档，改的是这个扩展名
+            // 的默认，立刻重读这一对。
+            .child({
+                let rule = self.pair_rule();
+                let ext = self.pair_ext();
+                let tip = match &ext {
+                    Some(ext) => trf(format!("{} 文件按「{}」比较", ext, rule.label())),
+                    None => trs("按扩展名挑比较方式").to_string(),
+                };
+                div()
+                    .id("file-rule")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .px_2()
+                    .h(px(26.0))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if self.file_rule_menu.is_some() {
+                        ACCENT
+                    } else {
+                        BORDER
+                    }))
+                    .bg(rgb(FIELD))
+                    .text_xs()
+                    .text_color(rgb(FG))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .tooltip(move |_window, cx| {
+                        cx.new(|_| Hint {
+                            text: SharedString::from(tip.clone()),
+                        })
+                        .into()
+                    })
+                    .child(SharedString::from(trf(format!("规则：{} ▾", rule.label()))))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                            this.file_rule_menu =
+                                Some((f32::from(event.position.x), f32::from(event.position.y)));
+                            cx.notify();
+                        }),
+                    )
+            })
             .child(sep());
         // 键位速查入口放在最左边：工具栏右端早就挤满，塞在末尾会被裁掉看不见。
         // 键位本身走 F1，这个「?」只是给不知道 F1 的人一条路。
@@ -18371,13 +18513,13 @@ impl Fcmp {
                     };
                     if both_dirs {
                         items.push(item(
-                            trs("比较内容（这个文件夹，逐字节）"),
+                            trs("内容比较（这个文件夹，按规则）"),
                             MenuAction::VerifyContentDir,
                         ));
                     }
                 } else if both_sides {
                     items.push(item(
-                        trs("比较内容（这一对，逐字节）"),
+                        trs("内容比较（这一对，按规则）"),
                         MenuAction::VerifyContent,
                     ));
                 }
@@ -18629,6 +18771,100 @@ impl Fcmp {
                         cx.listener(|_this, _event: &gpui::ScrollEvent, _window, cx| {
                             cx.stop_propagation();
                         }),
+                    )
+                    .children(items),
+            )
+            .into_any_element()
+    }
+
+    /// 文件视图的「比较方式」下拉（UX-56）：自动 / 文本 / 结构 / 表格 / 二进制。
+    ///
+    /// 选了就改**这个扩展名的默认**（写进 `session.json`），并就地重读这一对；
+    /// 想回到按格式自动挑，再点一次「自动」即可。
+    fn file_rule_menu_overlay(&self, viewport: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
+        let Some((x, y)) = self.file_rule_menu else {
+            return div().into_any_element();
+        };
+        let current = self.pair_rule();
+        let ext = self.pair_ext();
+        let items: Vec<AnyElement> = fileview::Rule::ALL
+            .iter()
+            .map(|rule| {
+                let target = *rule;
+                let active = current == target;
+                div()
+                    .id(SharedString::from(format!("file-rule-{}", target.key())))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .px_3()
+                    .py_1()
+                    .text_sm()
+                    .text_color(rgb(if active { ACCENT } else { FG }))
+                    .when(active, |style| style.bg(rgb(FIELD_ACTIVE)))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(target.label())
+                            .child(if active { "✓" } else { "" }),
+                    )
+                    .child(div().text_xs().text_color(rgb(DIM)).child(target.hint()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.set_pair_rule(target, cx);
+                        }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        // 档名 + 一句说明：约 56 px 一档，另加一行「这次改的是哪个扩展名」。
+        let est_h = 8.0 + (fileview::Rule::ALL.len() as f32) * 56.0 + 22.0;
+        let (mx, my) = place_menu(x, y + 4.0, 330.0, est_h, viewport);
+        let head = match &ext {
+            Some(ext) => trf(format!("改的是 .{} 的默认比较方式", ext)),
+            None => trs("这一对没有扩展名，只能按格式自动挑").to_string(),
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.file_rule_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(mx))
+                    .top(px(my))
+                    .w(px(330.0))
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .shadow_lg()
+                    .on_scroll(
+                        cx.listener(|_this, _event: &gpui::ScrollEvent, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(SharedString::from(head)),
                     )
                     .children(items),
             )
@@ -20060,6 +20296,17 @@ fn debug_event(line: &str) {
     {
         let _ = writeln!(file, "[{:>6} ms] {line}", start.elapsed().as_millis());
     }
+}
+
+/// `FCMP_DEBUG_FILE_RULE` 只认一次：换比较方式会重读同一个文件，
+/// 钩子要是每次都生效就成了死循环（UX-56 验收用）。
+fn debug_once_file_rule() -> Option<fileview::Rule> {
+    use std::sync::Once;
+    static TAKEN: Once = Once::new();
+    let spec = std::env::var("FCMP_DEBUG_FILE_RULE").ok()?;
+    let mut picked = None;
+    TAKEN.call_once(|| picked = Some(fileview::Rule::from_key(spec.trim())));
+    picked
 }
 
 /// 展开集合转成稳定的列表（存盘 / 交接标签页用）。
@@ -21905,6 +22152,71 @@ impl Fcmp {
         self.reload_file_view(cx);
     }
 
+    /// 当前这一对文件的扩展名（小写、不带点）。两侧名字不同时以左侧为准，
+    /// 左侧没有扩展名（或这一侧缺文件）时用右侧的（UX-56）。
+    fn pair_ext(&self) -> Option<String> {
+        let ext_of = |path: &str| {
+            Path::new(path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.to_ascii_lowercase())
+                .filter(|ext| !ext.is_empty())
+        };
+        let first = if self.pair {
+            self.left_path.clone()
+        } else {
+            self.selected.clone().unwrap_or_default()
+        };
+        let second = if self.pair {
+            self.right_path.clone()
+        } else {
+            String::new()
+        };
+        [first, second]
+            .iter()
+            .filter(|path| !path.is_empty())
+            .find_map(|path| ext_of(path))
+    }
+
+    /// 这一对文件按哪一档比（UX-56）：用户给这个扩展名改过默认就听用户的，
+    /// 没改过就按扩展名自动分派（`Auto`）。
+    fn pair_rule(&self) -> fileview::Rule {
+        self.pair_ext()
+            .and_then(|ext| self.saved.file_rule(&ext).map(fileview::Rule::from_key))
+            .unwrap_or(fileview::Rule::Auto)
+    }
+
+    /// 表格设置，不看当前这一对是不是表格：用户点名「按表格比」时也要一份。
+    fn table_mode_any(&self) -> fileview::TableMode {
+        fileview::TableMode {
+            key: self.table_key,
+            tolerance: self.table_tolerance,
+            sheet: self.sheet_index,
+            map: parse_table_map(&self.table_map_text),
+        }
+    }
+
+    /// 工具栏里换比较方式（UX-56）：改的是**这个扩展名的默认**，写进 `session.json`，
+    /// 然后就地重读这一对 —— 不用关掉再打开。
+    fn set_pair_rule(&mut self, rule: fileview::Rule, cx: &mut Context<Self>) {
+        let Some(ext) = self.pair_ext() else {
+            self.file_rule_menu = None;
+            self.status = tr("这一对文件没有扩展名，比较方式只能按格式自动挑").into();
+            return cx.notify();
+        };
+        self.saved.set_file_rule(&ext, rule.key());
+        self.persist();
+        self.file_rule_menu = None;
+        self.status = trf(format!(
+            "{} 按「{}」比较 —— {}",
+            ext,
+            rule.label(),
+            rule.hint()
+        ))
+        .into();
+        self.reload_file_view(cx);
+    }
+
     /// 按当前路径把文件视图重读一遍（切网格 / 文本时用）。
     fn reload_file_view(&mut self, cx: &mut Context<Self>) {
         if self.pair {
@@ -22253,6 +22565,9 @@ impl Render for Fcmp {
         }
         if self.rule_menu.is_some() {
             root = root.child(self.rule_menu_overlay(viewport, cx));
+        }
+        if self.file_rule_menu.is_some() {
+            root = root.child(self.file_rule_menu_overlay(viewport, cx));
         }
         if self.lang_menu.is_some() {
             root = root.child(self.lang_menu_overlay(viewport, cx));

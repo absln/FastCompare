@@ -19,6 +19,74 @@ use crate::model::{BIG_FILE_BYTES, FileDiff, build_diff, diff_from_lines, diff_h
 /// 十六进制视图一次取多少行（后面的靠「下一处差异」或翻页补）。
 pub const HEX_PAGE: usize = 512;
 
+/// 一对文件按哪种方式比（UX-56）。
+///
+/// 默认是按扩展名自动分派（`Auto`）；用户觉得分派错了（比如想看 .json 的原文而不是
+/// 按对象属性对齐），可以在文件工具栏把**这个扩展名**改成别的档，改完记进
+/// `session.json`，以后同类文件都照这一档走。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// 按扩展名自动分派（原来的行为）。
+    Auto,
+    /// 强制逐行文本比较：不看图片 / Word / Excel / 二进制探测。
+    Text,
+    /// 强制结构化视图：JSON / HTML / Word 按对象属性（路径）对齐。
+    Struct,
+    /// 强制表格视图：CSV / TSV / xlsx 按行列格子比。
+    Table,
+    /// 强制十六进制并排：逐字节看。
+    Bin,
+}
+
+impl Rule {
+    /// 菜单里从上到下的顺序：越常用越靠前。
+    pub const ALL: [Rule; 5] = [Rule::Auto, Rule::Text, Rule::Struct, Rule::Table, Rule::Bin];
+
+    /// 存进 `session.json` 的键。
+    pub fn key(self) -> &'static str {
+        match self {
+            Rule::Auto => "auto",
+            Rule::Text => "text",
+            Rule::Struct => "struct",
+            Rule::Table => "table",
+            Rule::Bin => "bin",
+        }
+    }
+
+    /// 存档里的键还原成档位；认不出来的一律当自动。
+    pub fn from_key(key: &str) -> Rule {
+        match key {
+            "text" => Rule::Text,
+            "struct" => Rule::Struct,
+            "table" => Rule::Table,
+            "bin" => Rule::Bin,
+            _ => Rule::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Rule::Auto => trs("自动"),
+            Rule::Text => trs("文本"),
+            Rule::Struct => trs("结构"),
+            Rule::Table => trs("表格"),
+            Rule::Bin => trs("二进制"),
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Rule::Auto => trs(
+                "按扩展名挑：JSON/HTML/Word 按对象属性，CSV/xlsx 按格子，图片看图，其它按行或字节",
+            ),
+            Rule::Text => trs("一律按行读：跳过结构、表格、图片，行尾与 BOM 不参与差异"),
+            Rule::Struct => trs("按对象属性（路径）对齐：JSON / HTML / Word 的字段级差异"),
+            Rule::Table => trs("按行列格子比：CSV / TSV / xlsx 的单元格级差异"),
+            Rule::Bin => trs("十六进制并排：逐字节看，任何格式都能用"),
+        }
+    }
+}
+
 pub struct ImageSide {
     pub path: PathBuf,
     pub info: Option<ImageInfo>,
@@ -922,6 +990,97 @@ pub fn build(
     hex_view(HexSource::Files(left.to_path_buf(), right.to_path_buf()))
 }
 
+/// 用户点名要的档位（UX-56）：绕开扩展名分派，直接按这一档出视图。
+///
+/// 档位挑得不合适时不换死路：结构 / 表格读不出来就退回文本，并把原因写在摘要前后
+/// ——用户随时能在工具栏里再换回来。
+#[allow(clippy::too_many_arguments)]
+pub fn forced(
+    rule: Rule,
+    left: &Path,
+    right: &Path,
+    align: Align,
+    opts: &fc_core::DiffOptions,
+    html_text: bool,
+    table: &TableMode,
+    filter: fc_core::structview::Filter,
+) -> FileView {
+    match rule {
+        Rule::Auto => build(left, right, align, opts, html_text),
+        Rule::Bin => hex_of(left, right),
+        Rule::Text => text_of(left, right, align, opts),
+        Rule::Struct => {
+            let Some(kind) = kind_of_path(left).or_else(|| kind_of_path(right)) else {
+                return with_note(
+                    text_of(left, right, align, opts),
+                    trs("这类文件没有结构视图，按文本比较").to_string(),
+                );
+            };
+            let sides = (
+                SideInput::Local(left.to_path_buf()),
+                SideInput::Local(right.to_path_buf()),
+            );
+            match struct_grid(kind, &sides.0, &sides.1, filter) {
+                Ok(view) => view,
+                Err(err) => with_note(
+                    text_of(left, right, align, opts),
+                    trf(format!("{} 结构视图没开（{err}）", kind.label())),
+                ),
+            }
+        }
+        Rule::Table => match table_grid(left, right, table, opts) {
+            FileView::Note(note) => with_note(text_of(left, right, align, opts), note),
+            view => view,
+        },
+    }
+}
+
+/// 给逐行视图的摘要前面加一句「为什么不是你以为的那种视图」。
+fn with_note(view: FileView, note: String) -> FileView {
+    match view {
+        FileView::Lines {
+            kind,
+            mut diff,
+            cols,
+        } => {
+            diff.summary = format!("{note} · {}", diff.summary);
+            FileView::Lines { kind, diff, cols }
+        }
+        FileView::Note(text) => FileView::Note(format!("{note} · {text}")),
+        other => other,
+    }
+}
+
+/// 强制当文本逐行比：不看图片 / Word / Excel，也不做二进制探测。
+pub fn text_of(left: &Path, right: &Path, align: Align, opts: &fc_core::DiffOptions) -> FileView {
+    let read = |path: &Path| -> Option<Vec<String>> {
+        let file = fc_core::TextFile::open(path).ok()?;
+        Some(
+            (0..file.line_count())
+                .map(|ix| file.line(ix).to_string())
+                .collect(),
+        )
+    };
+    let left_lines = read(left);
+    let right_lines = read(right);
+    if left_lines.is_none() && right_lines.is_none() {
+        return FileView::Note(trs("两侧都读不出文本（不是 UTF-8，或文件读不了）").to_string());
+    }
+    let left_lines = left_lines.unwrap_or_default();
+    let right_lines = right_lines.unwrap_or_default();
+    let truncated = left_lines.len() > crate::model::ALIGN_LIMIT
+        || right_lines.len() > crate::model::ALIGN_LIMIT;
+    lines_view(
+        trs("文本（指定）"),
+        diff_from_lines(left_lines, right_lines, truncated, align, opts),
+    )
+}
+
+/// 强制十六进制并排（逐字节）。
+pub fn hex_of(left: &Path, right: &Path) -> FileView {
+    hex_view(HexSource::Files(left.to_path_buf(), right.to_path_buf()))
+}
+
 /// 二进制视图的公共构造：先取摘要，再取第一屏行。
 fn hex_view(source: HexSource) -> FileView {
     let summary = source.summary();
@@ -948,6 +1107,86 @@ mod tests {
         let mut file = std::fs::File::create(&path).expect("temp file");
         file.write_all(bytes).expect("write");
         path
+    }
+
+    /// UX-56：同一对 .json，用户选哪一档就出哪种视图 —— 结构、文本、二进制都能切，
+    /// 而不是被扩展名锁死。
+    #[test]
+    fn the_chosen_rule_beats_the_extension() {
+        // 键顺序不同、内容等价：JSON 结构视图认它们是同一份；按字节比就不一样了。
+        // 文件名必须真带 .json —— `temp()` 会把线程号拼在扩展名后面，认不出格式。
+        let dir = std::env::temp_dir();
+        let left = dir.join(format!("fcmp-rule-l-{}.json", std::process::id()));
+        let right = dir.join(format!("fcmp-rule-r-{}.json", std::process::id()));
+        std::fs::write(&left, br#"{"a": 1, "b": 2}"#).expect("write");
+        std::fs::write(&right, br#"{"b": 2, "a": 1}"#).expect("write");
+        let opts = fc_core::DiffOptions::default();
+        let table = TableMode {
+            key: 1,
+            tolerance: 0.0,
+            sheet: 0,
+            map: Vec::new(),
+        };
+        let filter = fc_core::structview::Filter::default();
+        let view = |rule| {
+            forced(
+                rule,
+                &left,
+                &right,
+                Align::Standard,
+                &opts,
+                false,
+                &table,
+                filter,
+            )
+        };
+
+        // 自动：这一层只做扩展名分派（JSON 的结构网格在上层 `open_files` 里选），
+        // 所以这里出的是行视图；点名「结构」才走对象属性。
+        assert!(matches!(view(Rule::Auto), FileView::Lines { .. }));
+        assert!(
+            matches!(view(Rule::Struct), FileView::Grid(_)),
+            "结构档该按对象属性对齐"
+        );
+        // 文本：按行读，能看到两行的差别（键顺序不是结构视图能抹掉的）。
+        match view(Rule::Text) {
+            FileView::Lines { kind, .. } => assert_eq!(kind, "文本（指定）"),
+            other => panic!("文本档该按行读，得到 {}", other.kind_label()),
+        }
+        // 二进制：十六进制并排，字节不同就是不同。
+        match view(Rule::Bin) {
+            FileView::Hex(hex) => assert!(!hex.summary.identical),
+            other => panic!("二进制档该是十六进制，得到 {}", other.kind_label()),
+        }
+        // 对 .json 点「表格」：按格子摆出来（单列也算表），不是一页空白。
+        assert!(matches!(view(Rule::Table), FileView::Grid(_)));
+        // 二进制文件点「表格」：读不出表就退回文本；连文本也读不出时留一句说明。
+        let blob_l = dir.join(format!("fcmp-rule-l-{}.bin", std::process::id()));
+        let blob_r = dir.join(format!("fcmp-rule-r-{}.bin", std::process::id()));
+        std::fs::write(&blob_l, [0u8, 159, 146, 150, 0, 1]).expect("write");
+        std::fs::write(&blob_r, [0u8, 159, 146, 150, 0, 2]).expect("write");
+        match forced(
+            Rule::Table,
+            &blob_l,
+            &blob_r,
+            Align::Standard,
+            &opts,
+            false,
+            &table,
+            filter,
+        ) {
+            FileView::Note(note) => assert!(note.contains("表格读取失败"), "got {note}"),
+            other => panic!("读不出表该留一句说明，得到 {}", other.kind_label()),
+        }
+    }
+
+    /// UX-56：档位键名要能原样存进 `session.json` 再读回来。
+    #[test]
+    fn rule_keys_round_trip() {
+        for rule in Rule::ALL {
+            assert_eq!(Rule::from_key(rule.key()), rule);
+        }
+        assert_eq!(Rule::from_key("nonsense"), Rule::Auto);
     }
 
     #[test]

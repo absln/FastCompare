@@ -261,12 +261,12 @@ static EN: &[(&str, &str)] = &[
     ("回收站", "Recycle Bin"),
     ("按内容复核这一对", "Verify this pair by content"),
     (
-        "比较内容（这一对，逐字节）",
-        "Compare contents (this pair, byte by byte)",
+        "内容比较（这一对，按规则）",
+        "Compare contents (this pair, by rule)",
     ),
     (
-        "比较内容（这个文件夹，逐字节）",
-        "Compare contents (this folder, byte by byte)",
+        "内容比较（这个文件夹，按规则）",
+        "Compare contents (this folder, by rule)",
     ),
     (
         "排除这个目录（加入过滤）",
@@ -314,6 +314,46 @@ static EN: &[(&str, &str)] = &[
         "SHA-256 逐文件 · 最稳，最慢",
         "SHA-256 per file · strongest, slowest",
     ),
+    // ---- 文件比较方式（UX-56）----
+    ("结构", "Structure"),
+    ("按扩展名挑比较方式", "Pick the compare mode by extension"),
+    (
+        "这一对没有扩展名，只能按格式自动挑",
+        "This pair has no extension; only automatic dispatch applies",
+    ),
+    (
+        "这一对文件没有扩展名，比较方式只能按格式自动挑",
+        "This pair has no extension; comparing can only be automatic",
+    ),
+    (
+        "按扩展名挑：JSON/HTML/Word 按对象属性，CSV/xlsx 按格子，图片看图，其它按行或字节",
+        "By extension: JSON/HTML/Word by properties, CSV/xlsx by cells, images as images, the rest by lines or bytes",
+    ),
+    (
+        "一律按行读：跳过结构、表格、图片，行尾与 BOM 不参与差异",
+        "Always by lines: skip structure, tables and images; line endings and BOM do not count",
+    ),
+    (
+        "按对象属性（路径）对齐：JSON / HTML / Word 的字段级差异",
+        "Align by properties (paths): field-level differences in JSON / HTML / Word",
+    ),
+    (
+        "按行列格子比：CSV / TSV / xlsx 的单元格级差异",
+        "Compare cell by cell: per-cell differences in CSV / TSV / xlsx",
+    ),
+    (
+        "十六进制并排：逐字节看，任何格式都能用",
+        "Side-by-side hex: byte by byte, works for any format",
+    ),
+    (
+        "这类文件没有结构视图，按文本比较",
+        "This kind has no structural view, comparing as text",
+    ),
+    (
+        "两侧都读不出文本（不是 UTF-8，或文件读不了）",
+        "Neither side reads as text (not UTF-8, or unreadable)",
+    ),
+    ("文本（指定）", "Text (chosen)"),
     // ---- 状态 / 通用 ----
     ("还没有比较结果", "No comparison result yet"),
     (
@@ -1328,6 +1368,13 @@ static EN: &[(&str, &str)] = &[
 
 /// 带变量的中文句子 → 英文句子骨架（整句里 `{}` 是变量位，英文里用 `{0}`、`{1}`…）。
 static EN_PATTERNS: &[(&str, &str)] = &[
+    // 文件比较方式（UX-56）：工具栏那个「规则：xx」下拉。
+    (
+        "改的是 .{} 的默认比较方式",
+        "Changing the default compare mode for .{}",
+    ),
+    ("{} 文件按「{}」比较", "{0} files compare as “{1}”"),
+    ("{} 按「{}」比较 —— {}", "{0} compares as “{1}” — {2}"),
     // 悬停提示的外壳：动作名（键位）。动作名由调用方自己翻，这里只补括号（UX-50）。
     ("{}（{}）", "{} ({})"),
     (" · 二进制校验 {} 个文件", " · binary-checked {} files"),
@@ -1443,12 +1490,12 @@ static EN_PATTERNS: &[(&str, &str)] = &[
         "{}: content is identical (re-checked, this row no longer counts as a difference)",
     ),
     (
-        "{}：复核了 {} 个文件，其中 {} 个内容相同、{} 个确实不同",
-        "{0}: checked {1} files — {2} identical, {3} really different",
+        "{}：按「{}」复核了 {} 个文件，其中 {} 个内容相同、{} 个确实不同",
+        "{0}: re-checked {2} files by “{1}” — {3} identical, {4} really different",
     ),
     (
-        "正在逐字节复核 {} 下的 {} 个文件…",
-        "Byte-comparing the {1} files under {0} …",
+        "正在按「{}」规则复核 {} 下的 {} 个文件…",
+        "Re-checking the {2} files under {1} by the “{0}” rule …",
     ),
     (
         "{}：完成（Ctrl+Z 整份退回）",
@@ -2066,7 +2113,22 @@ static EN_PATTERNS: &[(&str, &str)] = &[
         "These {} already match on this side, nothing to write",
     ),
     ("正在{}…", "{} in progress…"),
-    ("正在按内容复核 {} …", "Re-checking {} by content …"),
+    (
+        "正在按「{}」规则复核 {} …",
+        "Re-checking {} by the “{}” rule …",
+    ),
+    (
+        "{}：按「{}」规则内容相同（这一行不再算差异）",
+        "{}: identical under the “{}” rule (this row no longer counts as a difference)",
+    ),
+    (
+        "{}：按「{}」规则确实不同",
+        "{}: really different under the “{}” rule",
+    ),
+    (
+        "{} 复核不了：读盘出错，这一对保留原结论",
+        "{} cannot be re-checked: read error, this pair keeps its earlier verdict",
+    ),
     (
         "正在取消{}…（手上这一项做完就停，剩下的 {} 项不动，不会留半成品）",
         "Cancelling {}… (stops after the current item, the remaining {} stay untouched, nothing half-written)",

@@ -914,6 +914,32 @@ impl DirSession {
         self.verify_contents_inner(cancel, progress, cache, false);
     }
 
+    /// 按某一档内容规则判一对文件（目录右键「内容比较」走这条）。
+    ///
+    /// 跟 `verify_contents` 的差别：不看大小 / 修改时间对不对得上，也不吃
+    /// 「大小 + 时间一致就当相同」那条捷径 —— 用户点「内容比较」就是要真的把
+    /// 这两份按规则读一遍。快速档本身不读盘，复核时按「智能」口径读，
+    /// 否则点了等于什么都没做。
+    ///
+    /// 返回 `None` 表示判不了（读盘 / 解包出错、取消），调用方保留原结论。
+    pub fn judge_by_rule(
+        left: &Path,
+        right: &Path,
+        content: ContentMode,
+        cancel: &AtomicBool,
+    ) -> Option<bool> {
+        match content {
+            ContentMode::Quick | ContentMode::Smart => smart_same(left, right, cancel),
+            ContentMode::Binary => same_and_crc(left, right, cancel, None).map(|(same, _)| same),
+            ContentMode::Crc => {
+                crc_same(left, right, u64::MAX, cancel, None).map(|(same, _, _, _)| same)
+            }
+            ContentMode::Sha => {
+                sha_same(left, right, u64::MAX, cancel, None).map(|(same, _, _, _)| same)
+            }
+        }
+    }
+
     fn verify_contents_inner(
         &mut self,
         cancel: &Arc<AtomicBool>,

@@ -190,6 +190,10 @@ pub struct Saved {
     /// 更新源偏好：`auto` / `cnb` / `github`。空 = `auto`（CNB 优先，GitHub 兜底）。
     #[serde(default)]
     pub update_source: String,
+    /// 按扩展名改过的文件比较方式（UX-56）：`json` → `text`、`docx` → `bin` 之类。
+    /// 没记过的扩展名按格式自动分派（原来的行为），所以这里只存用户真正点名要改的。
+    #[serde(default)]
+    pub file_rules: std::collections::BTreeMap<String, String>,
 }
 
 fn default_context() -> usize {
@@ -197,6 +201,23 @@ fn default_context() -> usize {
 }
 
 impl Saved {
+    /// 某个扩展名改过的比较方式（UX-56）；没改过返回 `None` = 按格式自动分派。
+    pub fn file_rule(&self, ext: &str) -> Option<&str> {
+        self.file_rules
+            .get(ext)
+            .map(|rule| rule.as_str())
+            .filter(|rule| !rule.is_empty() && *rule != "auto")
+    }
+
+    /// 记住 / 忘掉（`auto`）某个扩展名的比较方式。
+    pub fn set_file_rule(&mut self, ext: &str, rule: &str) {
+        if rule.is_empty() || rule == "auto" {
+            self.file_rules.remove(ext);
+        } else {
+            self.file_rules.insert(ext.to_string(), rule.to_string());
+        }
+    }
+
     /// 把一条会话写进去：同 id 覆盖，否则插到最前；置顶的一律排在前面。
     pub fn upsert_session(&mut self, session: Session) {
         if let Some(existing) = self.sessions.iter_mut().find(|item| item.id == session.id) {
@@ -516,6 +537,10 @@ mod tests {
     fn round_trips_through_json() {
         let saved = Saved {
             update_source: "cnb".to_string(),
+            file_rules: std::collections::BTreeMap::from([(
+                "json".to_string(),
+                "text".to_string(),
+            )]),
             left: "C:\\a".to_string(),
             right: "C:\\b".to_string(),
             selected: "sub\\x.txt".to_string(),
