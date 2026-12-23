@@ -1204,6 +1204,25 @@ fn rule_with_kind(line: &str, kind: RuleKind) -> String {
     format!("{}{}", kind.prefix(), body)
 }
 
+/// 一侧的选择（UX-62）：光标行 + 多选集合 + 整段选的锚点。
+///
+/// 两侧各一套，活动侧那套放在 `App::selected` / `App::multi` / `App::multi_anchor`，
+/// 另一侧挂起在 `App::other_sel`，切侧时整套互换。
+#[derive(Clone, Default)]
+struct SideSel {
+    cursor: Option<String>,
+    multi: Vec<String>,
+    anchor: Option<String>,
+}
+
+/// 别的一行在「选中 / 多选 / 都不是」三态里的哪一种（画半栏底色用）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellHot {
+    None,
+    Selected,
+    Marked,
+}
+
 /// 删除确认框（UX-61）：右键只剩一个「删除…」，进来一次问清三件事。
 ///
 /// 两个删除口径是互斥的：进回收站（跨重启可捞回，不吃 Ctrl+Z）或直接删（靠应用自己
@@ -2142,6 +2161,9 @@ struct Fcmp {
     multi_side: Option<Side>,
     /// Shift 整段选的起点。
     multi_anchor: Option<String>,
+    /// 另一侧（非活动侧）的选择（UX-62）：活动侧那一套仍在 `selected` / `multi` /
+    /// `multi_anchor` 上，切侧时两套整套互换 —— 左右各选各的，互不冲掉。
+    other_sel: SideSel,
     /// 文本视图的选区（UX-07）：起止都是**可见行**下标，`Shift+↑↓` / `Shift+点` 拉，
     /// `Ctrl+R/L` 只写选中这几段，`Esc` 取消。
     sel: Option<(usize, usize)>,
@@ -2412,6 +2434,7 @@ impl Fcmp {
             multi: Vec::new(),
             multi_side: None,
             multi_anchor: None,
+            other_sel: SideSel::default(),
             sel: None,
             focus_side: None,
             stamp: Vec::new(),
@@ -3326,7 +3349,7 @@ impl Fcmp {
         self.session = None;
         self.rows.clear();
         self.expanded.clear();
-        self.selected = None;
+        self.clear_selection();
         self.file = None;
         self.preview = None;
         self.hex_start = 0;
@@ -3410,7 +3433,7 @@ impl Fcmp {
             self.pending_expanded.clear();
             self.left_path.clear();
             self.right_path.clear();
-            self.selected = None;
+            self.clear_selection();
             self.editing = None;
             self.status = tr("已关闭最后一个比较标签，回到主页").into();
             self.persist();
@@ -4926,7 +4949,7 @@ impl Fcmp {
             let (l, r) = (session.left_total, session.right_total);
             if !same_pair {
                 self.expanded.clear();
-                self.selected = None;
+                self.clear_selection();
                 self.file = None;
             }
             self.session = Some(session);
@@ -4943,7 +4966,7 @@ impl Fcmp {
             self.session = None;
             self.rows.clear();
             self.expanded.clear();
-            self.selected = None;
+            self.clear_selection();
             self.file = None;
             self.status = tr("正在读取首层…").into();
         } else if !seeded {
@@ -5407,6 +5430,65 @@ impl Fcmp {
                                 );
                             }
                         }
+                        // `FCMP_DEBUG_SEL='left:main.rs+README.md|right:notes.txt'`：
+                        // 进界面就在两侧各摆一套选择，验「左右各选各的」（UX-62）。
+                        if let Ok(spec) = std::env::var("FCMP_DEBUG_SEL") {
+                            for part in spec.split('|') {
+                                let Some((side_text, list)) = part.split_once(':') else {
+                                    continue;
+                                };
+                                let side = if side_text.trim() == "right" {
+                                    Side::Right
+                                } else {
+                                    Side::Left
+                                };
+                                this.focus_on(side);
+                                let rels: Vec<String> = list
+                                    .split('+')
+                                    .map(|one| one.trim().to_string())
+                                    .filter(|one| !one.is_empty())
+                                    .collect();
+                                this.selected = rels.first().cloned();
+                                this.multi = rels.clone();
+                                this.multi_side = if rels.is_empty() { None } else { Some(side) };
+                                this.multi_anchor = rels.first().cloned();
+                            }
+                            let (l, r) = this.picked_counts();
+                            debug_event(&format!(
+                                "sel 左光标={:?} 左多选={:?} 右光标={:?} 右多选={:?} 计={l}/{r}",
+                                this.cursor_on(Side::Left),
+                                this.multi_on(Side::Left).len(),
+                                this.cursor_on(Side::Right),
+                                this.multi_on(Side::Right).len()
+                            ));
+                        }
+                        // `FCMP_DEBUG_CLICK='1:right|2:left:ctrl'`：照真实路径合成几次行点击
+                        // （走 `on_row_click`，含换侧那一步），验「点对面不冲掉这一侧」（UX-62）。
+                        if let Ok(spec) = std::env::var("FCMP_DEBUG_CLICK") {
+                            for part in spec.split('|') {
+                                let bits: Vec<&str> = part.split(':').collect();
+                                let ix: usize = bits[0].trim().parse().unwrap_or(0);
+                                let side = match bits.get(1).map(|one| one.trim()) {
+                                    Some("right") => Side::Right,
+                                    _ => Side::Left,
+                                };
+                                let mut modifiers = gpui::Modifiers::default();
+                                match bits.get(2).map(|one| one.trim()) {
+                                    Some("ctrl") => modifiers.control = true,
+                                    Some("shift") => modifiers.shift = true,
+                                    _ => {}
+                                }
+                                this.on_row_click(ix, side, modifiers, cx);
+                                let (l, r) = this.picked_counts();
+                                debug_event(&format!(
+                                    "click {ix}:{side:?} 左光标={:?} 左多选={} 右光标={:?} 右多选={} 计={l}/{r}",
+                                    this.cursor_on(Side::Left),
+                                    this.multi_on(Side::Left).len(),
+                                    this.cursor_on(Side::Right),
+                                    this.multi_on(Side::Right).len()
+                                ));
+                            }
+                        }
                         // `FCMP_DEBUG_SORT=size:desc`：进界面就把目录表按这一列（升/降）排，
                         // 免得为了验表头排序去合成点击（UX-60）。
                         if let Ok(spec) = std::env::var("FCMP_DEBUG_SORT") {
@@ -5608,8 +5690,8 @@ impl Fcmp {
         };
         if row.is_dir {
             // 双击目录时第一次点击已经把它展开了，这里再切换一次会立刻收回去。
+            self.focus_on(side);
             self.selected = Some(row.rel.clone());
-            self.selected_side = Some(side);
             if !self.expanded.contains(&row.rel) {
                 self.expanded.insert(row.rel.clone());
                 self.rebuild_rows();
@@ -5633,7 +5715,7 @@ impl Fcmp {
             return;
         }
         // 打开就是「点的那一侧」发起：左侧那一格双击，就以左侧这份为准去找对侧同名文件。
-        self.selected_side = Some(side);
+        self.focus_on(side);
         let rel = row.rel.clone();
         let (left_root, right_root, in_archive) = match self.session.as_ref() {
             Some(session) => (
@@ -5716,14 +5798,10 @@ impl Fcmp {
             "on_row_click rel={} is_dir={} verdict={:?}",
             row.rel, row.is_dir, row.verdict
         ));
+        // 点到哪一侧，哪一侧就成了活动侧：两侧各留一套选择，换侧不冲掉对面（UX-62）。
+        self.focus_on(side);
         // Ctrl 点加选 / Shift 点整段选：只改多选集合，不展开目录、不打开文件。
         if modifiers.control || modifiers.shift {
-            // 左右是两个不同的文件系统：在另一侧点第一下时，多选从头开始。
-            if self.multi_side != Some(side) {
-                self.multi.clear();
-                self.multi_anchor = None;
-                self.multi_side = Some(side);
-            }
             if modifiers.shift {
                 match self
                     .multi_anchor
@@ -5757,14 +5835,21 @@ impl Fcmp {
             }
             self.selected = Some(row.rel.clone());
             self.selected_side = Some(side);
+            self.multi_side = Some(side);
             let count = self.multi.len();
+            let (picked_l, picked_r) = self.picked_counts();
+            let side_name = if side == Side::Left {
+                tr("左侧")
+            } else {
+                tr("右侧")
+            };
             self.status = if count > 1 {
                 trf(format!(
-                    "已选 {count} 项 · 操作条上的复制 / 移动 / 删除对全部生效"
+                    "已选 {count} 项（左 {picked_l} / 右 {picked_r}）· 复制 / 移动 / 删除只对{side_name}生效"
                 ))
                 .into()
             } else {
-                trf(format!("已选 {count} 项")).into()
+                trf(format!("已选 {count} 项（左 {picked_l} / 右 {picked_r}）")).into()
             };
             cx.notify();
             return;
@@ -5843,6 +5928,7 @@ impl Fcmp {
         self.open_gaps.clear();
         self.heat = None;
         self.file = None;
+        self.clear_selection();
         self.selected = left
             .file_name()
             .map(|name| name.to_string_lossy().to_string());
@@ -12123,7 +12209,7 @@ impl Fcmp {
     /// `side` 为 `None` 时用当前选中侧；右键菜单会明确指定点的那一侧。
     fn open_new_folder(&mut self, side: Option<Side>, cx: &mut Context<Self>) {
         if let Some(side) = side {
-            self.selected_side = Some(side);
+            self.focus_on(side);
         }
         let parent = match self.selected.clone() {
             Some(rel) => {
@@ -12148,14 +12234,14 @@ impl Fcmp {
     /// F2 / 操作条「重命名」：给选中行改名，只改它所在的那一侧。
     /// `side` 明确给定时就只改那一侧，不再「这一侧没有就换另一侧」。
     fn open_rename(&mut self, side: Option<Side>, cx: &mut Context<Self>) {
+        if let Some(side) = side {
+            self.focus_on(side);
+        }
         let Some(rel) = self.selected.clone() else {
             self.status = tr("先选中一行再重命名").into();
             cx.notify();
             return;
         };
-        if let Some(side) = side {
-            self.selected_side = Some(side);
-        }
         let Some(side) = side.or_else(|| self.write_side(&rel)) else {
             self.status = tr("还没有比较目录").into();
             cx.notify();
@@ -12705,6 +12791,95 @@ impl Fcmp {
                     ),
             )
             .into_any_element()
+    }
+
+    /// 把「活动侧」换到 `side`（UX-62）：当前这套选择先存进 `other_sel`，再把对方那套取出来。
+    ///
+    /// 两边各一套选择就靠这一次互换：所有既有的 `selected` / `multi` / `multi_anchor`
+    /// 都仍然只表示「活动侧」，不用逐处改；换侧时两套整体对调，互不覆盖。
+    fn focus_on(&mut self, side: Side) {
+        if self.selected_side == Some(side) {
+            return;
+        }
+        if self.selected_side.is_none() {
+            // 还没认过活动侧：手上这套就是这一侧的，不涉及互换。
+            self.selected_side = Some(side);
+            self.multi_side = if self.multi.is_empty() {
+                None
+            } else {
+                Some(side)
+            };
+            return;
+        }
+        let now = SideSel {
+            cursor: self.selected.take(),
+            multi: std::mem::take(&mut self.multi),
+            anchor: self.multi_anchor.take(),
+        };
+        let mut next = std::mem::replace(&mut self.other_sel, now);
+        self.selected = next.cursor.take();
+        self.multi = std::mem::take(&mut next.multi);
+        self.multi_anchor = next.anchor.take();
+        self.selected_side = Some(side);
+        self.multi_side = if self.multi.is_empty() {
+            None
+        } else {
+            Some(side)
+        };
+    }
+
+    /// 某一侧现在的光标行（不管它是活动侧还是挂起的那一侧）。
+    fn cursor_on(&self, side: Side) -> Option<&str> {
+        if self.selected_side == Some(side) {
+            self.selected.as_deref()
+        } else {
+            self.other_sel.cursor.as_deref()
+        }
+    }
+
+    /// 某一侧现在的多选集合。
+    fn multi_on(&self, side: Side) -> &[String] {
+        if self.selected_side == Some(side) {
+            &self.multi
+        } else {
+            &self.other_sel.multi
+        }
+    }
+
+    /// 这一行在这一侧算「选中」还是「多选里的一员」（画哪一栏的底色）。
+    fn hot_of(&self, row: &str, side: Side) -> CellHot {
+        if self.cursor_on(side) == Some(row) {
+            CellHot::Selected
+        } else if self.multi_on(side).iter().any(|one| one == row) {
+            CellHot::Marked
+        } else {
+            CellHot::None
+        }
+    }
+
+    /// 两侧一共选了多少项（状态行用）。
+    fn picked_counts(&self) -> (usize, usize) {
+        let pick = |side: Side| {
+            let multi = self.multi_on(side);
+            if multi.len() > 1 {
+                multi.len()
+            } else if self.cursor_on(side).is_some() {
+                1
+            } else {
+                0
+            }
+        };
+        (pick(Side::Left), pick(Side::Right))
+    }
+
+    /// 清掉两侧的选择。
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.selected_side = None;
+        self.multi.clear();
+        self.multi_side = None;
+        self.multi_anchor = None;
+        self.other_sel = SideSel::default();
     }
 
     /// 批量操作的目标：多选优先，否则就是当前这一行。
@@ -13503,10 +13678,11 @@ impl Fcmp {
             return;
         };
         // 点在哪儿就以哪儿为准：选中行、选中侧、菜单内容全都跟着这一侧走。
+        // 换侧只换活动侧，对面那一套选择原样挂着（UX-62）。
+        self.focus_on(side);
         self.selected = Some(row.rel.clone());
-        self.selected_side = Some(side);
-        // 右键点在多选之外的行上，多选就收回这一行；点在多选之内则保留整批。
-        if self.multi_side != Some(side) || !self.multi.iter().any(|one| one == &row.rel) {
+        // 右键点在多选之外的行上，这一侧的多选就收回这一行；点在多选之内则保留整批。
+        if !self.multi.iter().any(|one| one == &row.rel) {
             self.multi = vec![row.rel.clone()];
             self.multi_side = Some(side);
             self.multi_anchor = Some(row.rel.clone());
@@ -13529,7 +13705,7 @@ impl Fcmp {
 
     /// 右键点在列表空白处（UX-61）：也弹菜单，只给「这一侧的新建 / 打开目录」。
     fn open_blank_menu(&mut self, side: Side, x: f32, y: f32, cx: &mut Context<Self>) {
-        self.selected_side = Some(side);
+        self.focus_on(side);
         self.menu = Some(Menu {
             x,
             y,
@@ -13562,6 +13738,7 @@ impl Fcmp {
                 } else if menu.is_dir {
                     self.toggle_dir(&rel, cx);
                 } else if let Some(index) = self.rows.iter().position(|row| row.rel == rel) {
+                    self.focus_on(menu.side);
                     self.selected = Some(rel);
                     self.open_row_in_tab(index, menu.side, cx);
                     return;
@@ -16442,7 +16619,7 @@ impl Fcmp {
 
     /// 改完一侧路径后：另一侧也有路径就直接比较，否则只更新界面。
     fn after_path_change(&mut self, cx: &mut Context<Self>) {
-        self.selected = None;
+        self.clear_selection();
         self.file = None;
         if !self.left_path.trim().is_empty() && !self.right_path.trim().is_empty() {
             self.start_scan(cx);
@@ -20637,14 +20814,15 @@ impl Fcmp {
                 self.rows.len(),
                 cx.processor(move |this, range: Range<usize>, _window, cx| {
                     let mut items = Vec::with_capacity(range.len());
+                    // UX-62：左右各一套选择，两半各自上底色，互不影响。
+                    let hot_l = |rel: &str| this.hot_of(rel, Side::Left);
+                    let hot_r = |rel: &str| this.hot_of(rel, Side::Right);
                     for ix in range {
                         let Some(row) = this.rows.get(ix).cloned() else {
                             continue;
                         };
-                        let selected = this.selected.as_deref() == Some(row.rel.as_str());
-                        let marked =
-                            this.multi.len() > 1 && this.multi.iter().any(|one| one == &row.rel);
-                        items.push(tree_row(ix, &row, selected, marked, half_w, name_w, cx));
+                        let hot = [hot_l(&row.rel), hot_r(&row.rel)];
+                        items.push(tree_row(ix, &row, hot, half_w, name_w, cx));
                     }
                     items
                 }),
@@ -21932,8 +22110,7 @@ fn dir_type_block(row: &TreeRow, slot: usize, icon: &'static str, mark_color: u3
 fn tree_row(
     index: usize,
     row: &TreeRow,
-    selected: bool,
-    marked: bool,
+    hot: [CellHot; 2],
     half_w: f32,
     name_w: f32,
     cx: &mut Context<Fcmp>,
@@ -21999,14 +22176,18 @@ fn tree_row(
                 status: &'static str,
                 block: AnyElement,
                 size: &SharedString,
-                mtime: &SharedString|
+                mtime: &SharedString,
+                hot: CellHot|
      -> AnyElement {
         let mut half = div()
             .relative()
             .w(px(half_w))
             .h_full()
             .flex_shrink_0()
-            .overflow_hidden();
+            .overflow_hidden()
+            // 底色按这一半自己的选择状态上（UX-62）：左边选的和右边选的分开亮。
+            .when(hot == CellHot::Selected, |style| style.bg(rgb(0x25314a)))
+            .when(hot == CellHot::Marked, |style| style.bg(rgb(0x1e2a3d)));
         half = half.child(
             div()
                 .absolute()
@@ -22076,8 +22257,6 @@ fn tree_row(
         .items_center()
         .text_sm()
         .cursor_pointer()
-        .when(selected, |style| style.bg(rgb(0x25314a)))
-        .when(marked && !selected, |style| style.bg(rgb(0x1e2a3d)))
         .hover(|style| style.bg(rgb(0x1f242d)))
         .child(cell(
             row.verdict != Verdict::RightOnly,
@@ -22089,6 +22268,7 @@ fn tree_row(
             dir_type_block(row, index * 2, icon, mark_color),
             &left_size,
             &left_time,
+            hot[0],
         ))
         .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(BORDER)))
         .child(cell(
@@ -22101,6 +22281,7 @@ fn tree_row(
             dir_type_block(row, index * 2 + 1, icon, mark_color),
             &right_size,
             &right_time,
+            hot[1],
         ))
         .on_mouse_down(
             MouseButton::Left,

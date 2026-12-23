@@ -2131,6 +2131,14 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ("已选 {} 个文件", "{} files selected"),
     ("已选 {} 项", "{} items selected"),
     (
+        "已选 {} 项（左 {} / 右 {}）",
+        "{} items selected (left {} / right {})",
+    ),
+    (
+        "已选 {} 项（左 {} / 右 {}）· 复制 / 移动 / 删除只对{}生效",
+        "{} items selected (left {} / right {}) · copy / move / delete apply to the {} side",
+    ),
+    (
         "已选 {} 行 · {} · Esc 取消选区",
         "{} rows selected · {} · Esc clears the selection",
     ),
