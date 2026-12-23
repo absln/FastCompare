@@ -20313,10 +20313,86 @@ fn tree_row(
         )
         .into_any_element()
 }
-/// 文件视图的一行：左栏一行、右栏一行，行号各自独立。
+// 文件视图的一行：左栏一行、右栏一行，行号各自独立。
 // ====================================================================
 // ==== 11 差异行渲染 · 顶层渲染 · 入口 ====
 // ====================================================================
+
+// ====================================================================
+// ==== 差异行几何 · 两栏宽度与中间那道缝（UX-53） ====
+// ====================================================================
+/// 中缝宽度：要同时容下两枚 24 px 的箭头按钮（写过去 + 删掉多余行）和选中段那两枚小药丸。
+const GUT_W: f32 = 52.0;
+/// 箭头按钮宽（中缝里那个方块）。
+const CHIP_W: f32 = 24.0;
+/// 两枚箭头并排时的间隔。
+const CHIP_GAP: f32 = 2.0;
+
+/// 一行的横向几何：两栏各多宽、中缝占哪一段。
+/// 渲染与鼠标命中必须用同一个解——各写一套式子，迟早会在某个窗口宽度下歪开。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DiffGeom {
+    /// 两栏 + 中缝的标称半宽：整行宽 = half_w * 2 + 1。
+    half_w: f32,
+    /// 挖掉中缝之后一栏的实际宽度（左右同宽）。
+    cell_w: f32,
+}
+
+/// 中缝里点到的是什么。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GutterHit {
+    /// 「把这一段写到箭头所指的那一侧」。
+    Write,
+    /// 「把有内容那侧的这行删掉」。
+    Delete,
+    /// 中缝里的留白（不是按钮，别当成选中行）。
+    Empty,
+}
+
+impl DiffGeom {
+    /// 从窗口宽度算（渲染入口与鼠标命中都用它）。
+    fn new(viewport_w: f32) -> Self {
+        Self::from_half_w(((viewport_w - 1.0) / 2.0).max(320.0))
+    }
+
+    /// 已经算好半宽时用（`diff_row` 是从调用方接过来的）。
+    fn from_half_w(half_w: f32) -> Self {
+        // 总宽固定为 half_w*2+1，只是从中间挖出 GUT_W 平分给两栏。
+        let cell_w = ((half_w * 2.0 + 1.0 - GUT_W) / 2.0).max(240.0);
+        Self { half_w, cell_w }
+    }
+
+    /// 中缝的横向区间（左栏右侧那条线到右栏左侧那条线）。
+    fn gutter(&self) -> std::ops::RangeInclusive<f32> {
+        self.cell_w..=self.cell_w + GUT_W
+    }
+
+    /// 中缝里第一枚按钮的起点：两枚并排时整体居中，只有一枚时自己居中。
+    fn first_chip_x(&self, two: bool) -> f32 {
+        let span = if two { CHIP_W * 2.0 + CHIP_GAP } else { CHIP_W };
+        self.cell_w + (GUT_W - span) / 2.0
+    }
+
+    /// 点在中缝哪儿：`None` 表示压根不在中缝里（照旧按左右栏判）。
+    fn hit(&self, x: f32, has_write: bool, has_del: bool) -> Option<GutterHit> {
+        if !self.gutter().contains(&x) {
+            return None;
+        }
+        let two = has_write && has_del;
+        let first = self.first_chip_x(two);
+        let in_first = (first..=first + CHIP_W).contains(&x);
+        let second = first + CHIP_W + CHIP_GAP;
+        let in_second = (second..=second + CHIP_W).contains(&x);
+        if has_write && in_first {
+            return Some(GutterHit::Write);
+        }
+        if has_del && (in_second || (!two && in_first)) {
+            return Some(GutterHit::Delete);
+        }
+        Some(GutterHit::Empty)
+    }
+}
+
 impl Fcmp {
     /// 画一行：左侧一行 + 右侧一行。两侧各有自己的文本、行号与行内高亮，
     /// 「左边删了一行 + 右边加了一行」这种配对改动就落在同一行里：左红右绿。
@@ -20444,53 +20520,40 @@ impl Fcmp {
             (None, Some(ix)) if run_head(ix) => Some((ix, Side::Right)),
             _ => None,
         };
-        // 段内应用槽（R1-1）：每段差异的第一行、各自栏位的**行首**挂一枚箭头，指哪边就
-        // 把这一段写到哪边（左栏 `→` 送右、右栏 `←` 送左）。早先两枚都挤在行尾，
-        // 眼睛得先跑到最右边才找得到；放在行首，读这行文字时顺手就点。
+        // 段内应用槽（R1-1）：每段差异的第一行挂一枚箭头，指哪边就把这一段写到哪边。
+        // UX-51：箭头挪到**两栏中间**那条中缝里（而不是某栏的行首），理由有三条：
+        // ① 方向本来就是「从有内容那边到另一边」，画在中间才和语义对得上；
+        // ② 行首那 26 px 还给正文，长行少被挤一截；
+        // ③ 两侧行号与正文共用同一套左边距，眼睛不用为两侧各适应一次。
         // 段首可能落在左栏（删掉的行）也可能落在右栏（新增的行），两边都要认。
         // 选了一段行的时候，段首那几枚箭头先让位：屏幕上只留选区浮动条那一套
         // 「往哪边写」的入口，不用在两处箭头之间挑（UX-50）。清掉选区（Esc）它们就回来。
-        let chip_ix = if self.sel.is_some() || matches!(self.file, Some(FileView::Note(_))) {
-            None
-        } else if let Some(FileView::Lines { diff, .. }) = self.file.as_ref() {
-            [left_ix, right_ix]
+        let chip: Option<(usize, Side)> =
+            if self.sel.is_some() || matches!(self.file, Some(FileView::Note(_))) {
+                None
+            } else if let Some(FileView::Lines { diff, .. }) = self.file.as_ref() {
+                // 第二个字段是「写到哪一侧」：段首在左栏就往右送，在右栏就往左送。
+                [
+                    left_ix.map(|ix| (ix, Side::Right)),
+                    right_ix.map(|ix| (ix, Side::Left)),
+                ]
                 .into_iter()
                 .flatten()
-                .find(|ix| hunk_at(diff, *ix).is_some_and(|(start, _)| start == *ix))
-        } else {
-            None
-        };
-        // 行首这一格宽 26：没有段内箭头的行留空白占位，两栏的行号与正文才不会错开。
-        // 它只是「看得见的按钮」，真正的点击判定在行的鼠标处理里按固定区间分流
-        // （子元素的 hitbox 在列表里压不稳，别赌它）。
-        const CHIP_W: f32 = 26.0;
-        let hunk_chip = |side: Side| -> AnyElement {
-            match chip_ix {
-                Some(_) => div()
-                    .w(px(CHIP_W))
-                    .h(px(18.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .rounded_sm()
-                    .bg(rgb(0x3b4757))
-                    .border_1()
-                    .border_color(rgb(0x55637a))
-                    .text_xs()
-                    .text_color(rgb(FG))
-                    .cursor_pointer()
-                    .child(SharedString::from(match side {
-                        Side::Left => "→",
-                        Side::Right => "←",
-                    }))
-                    .into_any_element(),
-                None => div().w(px(CHIP_W)).flex_shrink_0().into_any_element(),
-            }
-        };
-        // 空白那一侧的行首箭头：指向有内容的一侧，点下去等于「把那边的这一行删掉」。
-        // 竖线箭头用另一种底色，和段首那枚「写过去」的箭头区分开，不会看混。
-        let del_chip_for = |held: Side| -> AnyElement {
+                .find(|(ix, _)| hunk_at(diff, *ix).is_some_and(|(start, _)| start == *ix))
+            } else {
+                None
+            };
+        // 中缝宽度、两栏宽度都由 `DiffGeom` 一个解给出来（渲染和鼠标命中同一份）。
+        let geom = DiffGeom::from_half_w(half_w);
+        let cell_w = geom.cell_w;
+        // 中缝里那枚箭头按钮：`to` 是「写到哪一侧」，箭头就指那边。
+        // 删行那枚（指向有内容的一侧）用另一种底色，和「写过去」区分开，不会看混。
+        let chip_box = |glyph: &'static str, delete: bool| -> AnyElement {
+            let (bg, border, fg) = if delete {
+                (0x4a3a3a, 0x7a5a5a, 0xffb3b3)
+            } else {
+                (0x3b4757, 0x55637a, FG)
+            };
             div()
                 .w(px(CHIP_W))
                 .h(px(18.0))
@@ -20499,16 +20562,13 @@ impl Fcmp {
                 .justify_center()
                 .items_center()
                 .rounded_sm()
-                .bg(rgb(0x4a3a3a))
+                .bg(rgb(bg))
                 .border_1()
-                .border_color(rgb(0x7a5a5a))
+                .border_color(rgb(border))
                 .text_xs()
-                .text_color(rgb(0xffb3b3))
+                .text_color(rgb(fg))
                 .cursor_pointer()
-                .child(SharedString::from(match held {
-                    Side::Left => "←",
-                    Side::Right => "→",
-                }))
+                .child(SharedString::from(glyph))
                 .into_any_element()
         };
         let cell = |side: Side,
@@ -20527,7 +20587,7 @@ impl Fcmp {
             };
             let (Some(diff_ix), Some(no)) = (diff_ix, no) else {
                 let mut blank = div()
-                    .w(px(half_w))
+                    .w(px(cell_w))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -20538,16 +20598,7 @@ impl Fcmp {
                 if let Some(bg) = bg {
                     blank = blank.bg(rgb(bg));
                 }
-                // 这一侧没有行（对面多出来的行）：行首那格照样留白，两栏才不错位。
-                // 但如果这一整行只有对面有内容，就在这格画一枚箭头：点它把那行删掉。
-                let del_chip = match one_sided {
-                    Some((_, held)) if held != side => Some(del_chip_for(held)),
-                    _ => None,
-                };
-                blank = match del_chip {
-                    Some(chip) => blank.child(chip),
-                    None => blank.child(div().w(px(CHIP_W)).flex_shrink_0()),
-                };
+                // 这一侧没有行（对面多出来的行）：这里就是空的一格，删行箭头统一挂在中缝。
                 return blank.child(div().flex_1()).into_any_element();
             };
             let line = entry
@@ -20628,7 +20679,7 @@ impl Fcmp {
             };
 
             let mut cell = div()
-                .w(px(half_w))
+                .w(px(cell_w))
                 .flex_shrink_0()
                 .flex()
                 .min_w_0()
@@ -20646,8 +20697,8 @@ impl Fcmp {
                         .border_b_1()
                         .border_color(rgb(BORDER))
                 });
-            // 行首箭头（段内应用）→ 书签点 → 行号 → 正文，顺序固定，两栏都一样。
-            cell = cell.child(hunk_chip(side));
+            // 顺序固定、两栏一样：书签点 → 行号 → 正文。同步箭头已经在中间那道缝里，
+            // 不再占行首，正文因此多出 26 px。
             // 书签标记（O7）：挂在行号左边，宽度固定，有没有都占位，
             // 免得左右两栏因为一行有无书签就错开。
             let booked = self.selected.as_ref().is_some_and(|rel| {
@@ -20700,6 +20751,43 @@ impl Fcmp {
 
         let id = format!("line-{pos}");
 
+        // 中缝（UX-51）：两栏之间这条竖带就是同步箭头的家。段首那一行放「写过去」的箭头
+        // （段首在左栏就 `→`，在右栏就 `←`）；只有一侧有内容的行再多放一枚「删掉那行」的
+        // 箭头（指向有内容的一侧）。删行那枚用红底，和「写过去」一眼分得开。
+        let mut gutter = div()
+            .w(px(GUT_W))
+            .h(px(20.0))
+            .flex_shrink_0()
+            .flex()
+            .justify_center()
+            .items_center()
+            .gap(px(CHIP_GAP))
+            .bg(rgb(0x161b23))
+            .border_l_1()
+            .border_r_1()
+            .border_color(rgb(BORDER));
+        if let Some((_, to)) = chip {
+            gutter = gutter.child(chip_box(
+                match to {
+                    Side::Right => "→",
+                    Side::Left => "←",
+                },
+                false,
+            ));
+        }
+        // 选了行的时候中缝只服务选区：段首箭头和删行那两枚都先让位，
+        // 屏幕上只留选区那一对「往哪边写」（UX-50）。清掉选区（Esc）它们就回来。
+        if self.sel.is_none()
+            && let Some((_, held)) = one_sided
+        {
+            gutter = gutter.child(chip_box(
+                match held {
+                    Side::Left => "←",
+                    Side::Right => "→",
+                },
+                true,
+            ));
+        }
         let mut row = div()
             .id(SharedString::from(id))
             .relative()
@@ -20707,7 +20795,7 @@ impl Fcmp {
             .w(px(half_w * 2.0 + 1.0))
             .items_center()
             .child(cell(Side::Left, left, left_bg, left_fg, left_changed))
-            .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(BORDER)))
+            .child(gutter)
             .child(cell(Side::Right, right, right_bg, right_fg, right_changed));
         // 当前定位到的那一行：最左挂一条强调色竖线，跳转到哪儿一眼就看见。
         if pos == self.line_focus {
@@ -20760,12 +20848,12 @@ impl Fcmp {
             let pill = |label: &'static str, side: Side, cx: &mut Context<Self>| {
                 div()
                     .id(SharedString::from(format!("sel-row-sync-{label}")))
-                    .px_2()
+                    .px_1p5()
                     .py_0p5()
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(FIELD))
+                    .border_color(rgb(0x4d6b8c))
+                    .bg(rgb(0x2b3a52))
                     .text_xs()
                     .text_color(rgb(FG))
                     .cursor_pointer()
@@ -20798,14 +20886,18 @@ impl Fcmp {
                     )
                     .into_any_element()
             };
+            // 选区浮动条（UX-23 / UX-51）：也跟着箭头搬到中缝里、贴在中缝正中，
+            // 和段首箭头同一个「操作区」，眼睛只在一个地方找「往哪边写」。
             row = row.child(
                 div()
                     .absolute()
-                    .left(px(9.0))
+                    .left(px(cell_w))
+                    .w(px(GUT_W))
                     .top_0()
                     .bottom_0()
                     .flex()
                     .items_center()
+                    .justify_center()
                     .gap_1()
                     .child(pill(trs("←"), Side::Left, cx))
                     .child(pill(trs("→"), Side::Right, cx)),
@@ -20816,38 +20908,32 @@ impl Fcmp {
             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 let x = f32::from(event.position.x);
                 let half = f32::from(window.viewport_size().width) / 2.0;
-                // 行首那枚 → / ←（段内应用）：左栏行首是「→ 写到右」，右栏行首是
-                // 「← 写到左」。位置跟上面 `hunk_chip` 的排版对齐：左内边距 4 px +
-                // 箭头格 26 px。只有段首那一行落在这里才算，点别处照旧选中这一行。
-                if let Some(ix) = chip_ix {
-                    // 右栏从分界线后开始；half_w 跟排版里那个式子一致（含 320 下限），
-                    // 窄窗口下不会算歪。
-                    let half_w = ((f32::from(window.viewport_size().width) - 1.0) / 2.0).max(320.0);
-                    let in_left_chip = left_ix.is_some() && (2.0..=4.0 + 26.0).contains(&x);
-                    let in_right_chip =
-                        right_ix.is_some() && (half_w + 1.0..=half_w + 31.0).contains(&x);
-                    if in_left_chip {
-                        this.write_hunk(ix, Side::Right, cx);
+                // 中缝判定：坐标交给和渲染同一个 `DiffGeom`（含 320 / 240 两个下限），
+                // 窄窗口下才不算歪。落在缝里就只认箭头，不再「顺便选中这一行」——
+                // 中缝是按钮区，不是文本区。
+                let geom = DiffGeom::new(f32::from(window.viewport_size().width));
+                if let Some(hit) = geom.hit(x, chip.is_some(), one_sided.is_some()) {
+                    // 选了行时中缝归选区那一对药丸管，不再响应段首 / 删行（它们也已经藏起来了）。
+                    if this.sel.is_some() {
                         return;
                     }
-                    if in_right_chip {
-                        this.write_hunk(ix, Side::Left, cx);
-                        return;
+                    match hit {
+                        // 段首那一行：把这整段写到箭头所指的那一侧。
+                        GutterHit::Write => {
+                            if let Some((ix, to)) = chip {
+                                this.write_hunk(ix, to, cx);
+                            }
+                        }
+                        // 只有一侧有内容的行：把有内容那侧的这行删掉，两边就一致。
+                        GutterHit::Delete => {
+                            if let Some((ix, held)) = one_sided {
+                                this.delete_run(ix, held, cx);
+                            }
+                        }
+                        // 中缝别处是留白：什么也不做（别把点击漏成选中行）。
+                        GutterHit::Empty => {}
                     }
-                }
-                // 空白那一侧的行首箭头（单侧缺行）：把有内容那侧的这行删掉，两边就一致。
-                // 判定区间和上面那枚段首箭头同一套坐标，两者不会同时落在同一格：
-                // 段首箭头只画在「有行」的那一侧，这枚只画在「空着」的那一侧。
-                if let Some((ix, held)) = one_sided {
-                    let half_w = ((f32::from(window.viewport_size().width) - 1.0) / 2.0).max(320.0);
-                    let in_left_chip = (2.0..=4.0 + 26.0).contains(&x);
-                    let in_right_chip = (half_w + 1.0..=half_w + 31.0).contains(&x);
-                    if (held == Side::Left && in_right_chip)
-                        || (held == Side::Right && in_left_chip)
-                    {
-                        this.delete_run(ix, held, cx);
-                        return;
-                    }
+                    return;
                 }
                 let side = if x < half { Side::Left } else { Side::Right };
                 // Shift+点：从当前行（或已有选区的起点）拉到这一行（UX-07）。
@@ -22321,6 +22407,65 @@ fn span_for(
 mod tests {
     use super::*;
     use crate::model::{DiffLine, FileDiff, LineKind, SectionRow};
+
+    /// 两栏 + 中缝的几何：总宽守住（两栏等分、中间那道缝正好 52），
+    /// 窗口再窄也只压到下限，不会让右栏跑到窗口外面。
+    #[test]
+    fn diff_geometry_keeps_both_panes_even_and_the_gutter_in_between() {
+        let wide = DiffGeom::new(2386.0);
+        assert_eq!(wide.half_w, (2386.0 - 1.0) / 2.0);
+        assert_eq!(wide.cell_w * 2.0 + GUT_W, wide.half_w * 2.0 + 1.0);
+        // 右栏紧接在中缝之后，两栏等宽。
+        assert_eq!(wide.gutter(), wide.cell_w..=wide.cell_w + GUT_W);
+
+        // 渲染那一侧拿到的是算好的 half_w，两边必须解出同一个 cell_w。
+        assert_eq!(DiffGeom::from_half_w(wide.half_w), wide);
+
+        // 窄窗口：半宽先落到 320 的下限，两栏再各自让出中缝的一半（320*2+1-52 = 589 → 294.5），
+        // 行比窗口宽，靠横向滚动看右边——这是原有的行为，别在这里悄悄改成挤压两栏。
+        let narrow = DiffGeom::new(400.0);
+        assert_eq!(narrow.half_w, 320.0);
+        assert_eq!(narrow.cell_w, 294.5);
+        assert_eq!(narrow.gutter(), 294.5..=346.5);
+        assert_eq!(narrow.cell_w * 2.0 + GUT_W, narrow.half_w * 2.0 + 1.0);
+    }
+
+    /// 中缝里的点击：一枚时居中、两枚时左「写过去」右「删行」，
+    /// 缝里的留白既不算写、也不算删（不能被当成「选中这一行」）。
+    #[test]
+    fn gutter_hits_land_on_the_arrow_that_is_drawn_there() {
+        let geom = DiffGeom::new(2386.0);
+        let mid = |two: bool| geom.first_chip_x(two) + CHIP_W / 2.0;
+
+        // 只有「写过去」那一枚：正中是它，两侧留白各算空。
+        let one = mid(false);
+        assert_eq!(geom.hit(one, true, false), Some(GutterHit::Write));
+        assert_eq!(
+            geom.hit(geom.cell_w + 1.0, true, false),
+            Some(GutterHit::Empty)
+        );
+        assert_eq!(
+            geom.hit(geom.cell_w + GUT_W - 1.0, true, false),
+            Some(GutterHit::Empty)
+        );
+
+        // 两枚并排：第一格写、第二格删，两格之间那道 2 px 缝是空。
+        let write = mid(true);
+        let del = geom.first_chip_x(true) + CHIP_W + CHIP_GAP + CHIP_W / 2.0;
+        assert_eq!(geom.hit(write, true, true), Some(GutterHit::Write));
+        assert_eq!(geom.hit(del, true, true), Some(GutterHit::Delete));
+        assert_eq!(
+            geom.hit(geom.first_chip_x(true) + CHIP_W + 1.0, true, true),
+            Some(GutterHit::Empty)
+        );
+
+        // 只有「删行」那一枚：它自己居中，点正中就是删。
+        assert_eq!(geom.hit(one, false, true), Some(GutterHit::Delete));
+
+        // 中缝之外不归中缝管（左右栏照旧按 x 判侧）。
+        assert_eq!(geom.hit(geom.cell_w - 1.0, true, true), None);
+        assert_eq!(geom.hit(geom.cell_w + GUT_W + 1.0, true, true), None);
+    }
 
     #[test]
     fn combos_are_written_in_a_fixed_order() {
