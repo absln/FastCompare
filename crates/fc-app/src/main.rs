@@ -259,7 +259,168 @@ impl Filter {
     }
 }
 
-/// 实时重比的行数上限（BUG-15）：超过这个行数，编辑中不再每键重算 ——
+/// 目录表的排序列：点表头换列，再点同一列翻方向。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SortKey {
+    Name,
+    /// 类型 = 扩展名（原「扩展名」列，用户口径改叫「类型」）。
+    Type,
+    Size,
+    Time,
+}
+
+impl SortKey {
+    fn label(self) -> &'static str {
+        match self {
+            SortKey::Name => trs("名称"),
+            SortKey::Type => trs("类型"),
+            SortKey::Size => trs("大小"),
+            SortKey::Time => trs("修改时间"),
+        }
+    }
+
+    /// 这一行在这一列上拿什么比：名字一律小写（`B` 与 `b` 不该分成两段）。
+    /// 大小 / 时间这一列没有文字可排，给空串——不然名字会抢在数值前面。
+    fn text(self, row: &TreeRow) -> String {
+        match self {
+            SortKey::Name => row.name.to_lowercase(),
+            SortKey::Type => {
+                if row.is_dir {
+                    String::new()
+                } else {
+                    std::path::Path::new(&row.name)
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_lowercase())
+                        .unwrap_or_default()
+                }
+            }
+            SortKey::Size | SortKey::Time => String::new(),
+        }
+    }
+
+    fn num(self, row: &TreeRow) -> u64 {
+        match self {
+            // 目录没有「总大小」这一说，一律按 0 算；有大小就算两侧里大的那个
+            // （「左边 3 KB、右边 9 MB」这一行该排在 9 MB 那一段）。
+            SortKey::Size => row.left_size.unwrap_or(0).max(row.right_size.unwrap_or(0)),
+            _ => 0,
+        }
+    }
+
+    fn time(self, row: &TreeRow) -> i64 {
+        match self {
+            SortKey::Time => row
+                .left_mtime
+                .unwrap_or(0)
+                .max(row.right_mtime.unwrap_or(0)),
+            _ => 0,
+        }
+    }
+}
+
+/// 同层两行在一列上的先后：按列值比，列值相同就按名字（名字永远升序，
+/// 这样「同大小的两行」不会因为翻方向而随机抖动）。
+///
+/// 目录永远排在文件前面，翻方向也不动这一条（文件堆里翻目录比翻文件更常见，
+/// 而目录没有大小 / 时间可比）。
+fn cmp_same_level(left: &TreeRow, right: &TreeRow, key: SortKey, asc: bool) -> std::cmp::Ordering {
+    let by_dir = right.is_dir.cmp(&left.is_dir);
+    if by_dir != std::cmp::Ordering::Equal {
+        return by_dir;
+    }
+    let head = match key {
+        SortKey::Name | SortKey::Type => key.text(left).cmp(&key.text(right)),
+        SortKey::Size => key.num(left).cmp(&key.num(right)),
+        SortKey::Time => key.time(left).cmp(&key.time(right)),
+    };
+    let head = if asc { head } else { head.reverse() };
+    head.then(left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+}
+
+/// 一行的父目录（相对路径去掉最后一段）；顶层是空串。
+fn parent_rel(rel: &str) -> &str {
+    match rel.rfind(['/', '\\']) {
+        Some(at) => &rel[..at],
+        None => "",
+    }
+}
+
+/// 把一屏行按「每一层各自按列排序」重排，子树不离家。
+///
+/// 做法不是拿整行硬比（那样「a 里的文件」和「b 目录」会互相打架，
+/// 排序比较器也不满足传递性，最后一屏会乱成一片），而是：
+/// 先按父目录分组、每组内部用 `cmp_same_level` 排，再从顶层开始按
+/// 「父行 → 它的子行」深度优先铺回去 —— 顺序永远是一棵能读的树。
+/// 扁平视图里没有父行，铺不到的组按父目录名接在后面（相当于「先按目录、再按列」）。
+fn sort_rows(rows: &mut [TreeRow], sort: (SortKey, bool)) {
+    let (key, asc) = sort;
+    let mut groups: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (ix, row) in rows.iter().enumerate() {
+        groups
+            .entry(parent_rel(&row.rel).to_string())
+            .or_default()
+            .push(ix);
+    }
+    for list in groups.values_mut() {
+        list.sort_by(|&a, &b| cmp_same_level(&rows[a], &rows[b], key, asc));
+    }
+    let mut order: Vec<usize> = Vec::with_capacity(rows.len());
+    let mut seen = vec![false; rows.len()];
+    // 深度优先：不用递归（目录可能很深），显式栈按「逆序压」保证弹出顺序正确。
+    let mut stack: Vec<usize> = groups
+        .get("")
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .collect();
+    // 扁平视图 / 单侧目录：父行不在屏幕上的组也要铺出来，按父目录名排一遍。
+    let mut orphans: Vec<(String, Vec<usize>)> = groups
+        .iter()
+        .filter(|(parent, _)| {
+            parent.as_str() != "" && !rows.iter().any(|row| row.rel == **parent && row.is_dir)
+        })
+        .map(|(parent, list)| (parent.clone(), list.clone()))
+        .collect();
+    orphans.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    while let Some(ix) = stack.pop() {
+        if seen[ix] {
+            continue;
+        }
+        seen[ix] = true;
+        order.push(ix);
+        let row = &rows[ix];
+        if row.is_dir {
+            if let Some(children) = groups.get(&row.rel) {
+                for &child in children.iter().rev() {
+                    if !seen[child] {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+    }
+    for (_, list) in orphans {
+        for ix in list {
+            if !seen[ix] {
+                seen[ix] = true;
+                order.push(ix);
+            }
+        }
+    }
+    // 兜底：谁都没铺到的行（父目录既不在屏幕上、也没进 orphans）照原顺序接在最后。
+    for ix in 0..rows.len() {
+        if !seen[ix] {
+            order.push(ix);
+        }
+    }
+    let sorted: Vec<TreeRow> = order.into_iter().map(|ix| rows[ix].clone()).collect();
+    for (slot, row) in rows.iter_mut().zip(sorted) {
+        *slot = row;
+    }
+}
+
 /// 一次全量对齐比「对面那栏跟着动」值钱不了这么多，状态行会退化成「按 Enter 重比」。
 const LIVE_LIMIT: usize = 20_000;
 
@@ -1638,9 +1799,8 @@ struct Fcmp {
     pins: Vec<(usize, usize)>,
     /// 点了第一行、等着点第二行的「手动对齐」暂存位。
     pin_pick: Option<(Side, usize)>,
-    /// 目录表格的附加列：扩展名（默认开，扫目录时一眼能看出文件类型；
-    /// CRC / 摘要列已经撤掉——判定已经按内容算过，把校验值摆一列只会挤窄名字）。
-    show_ext: bool,
+    /// 目录表格的排序：按哪一列、什么方向。点表头换列 / 再点同一列表头翻方向。
+    dir_sort: (SortKey, bool),
     /// 目录列表的扁平视图：不展开树，把所有文件按相对路径铺成一列（BC 的 Flat View）。
     flat: bool,
     /// 后台扫描已经数到多少项（扫描 / 校验进度，状态行用它显示「还活着」）。
@@ -2039,7 +2199,7 @@ impl Fcmp {
             sheet_counts_key: String::new(),
             pins: Vec::new(),
             pin_pick: None,
-            show_ext: true,
+            dir_sort: (SortKey::Name, true),
             flat: false,
             scan_progress: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             cancel_scan: None,
@@ -3334,6 +3494,23 @@ impl Fcmp {
         shift + visible[..at].chars().count()
     }
 
+    /// 点表头：换一列就按这一列升序，再点同一列翻方向。
+    fn set_sort(&mut self, key: SortKey, cx: &mut Context<Self>) {
+        self.dir_sort = match self.dir_sort {
+            (current, asc) if current == key => (key, !asc),
+            _ => (key, true),
+        };
+        self.rebuild_rows();
+        let (_, asc) = self.dir_sort;
+        self.status = trf(format!(
+            "按{}排{}",
+            key.label(),
+            if asc { "升序" } else { "降序" }
+        ))
+        .into();
+        cx.notify();
+    }
+
     fn rebuild_rows(&mut self) {
         match self.session.as_mut() {
             Some(session) => {
@@ -3364,6 +3541,8 @@ impl Fcmp {
                 self.rows
                     .retain(|row| filter.matches(row, self.ignore_minor));
                 apply_text_filter(&mut self.rows, &self.filter_text);
+                // 排序放在筛选之后：被藏起来的行不占位置，也不会把同层顺序带歪。
+                sort_rows(&mut self.rows, self.dir_sort);
                 // 脚本验收用：把「过滤之后到底还剩哪些行」原样吐出来，
                 // 光看行数说不清「独有项是不是也被留下了」。
                 if std::env::var_os("FCMP_DEBUG_DIR_ROWS").is_some() {
@@ -5022,6 +5201,26 @@ impl Fcmp {
                         // `FCMP_DEBUG_EXPAND=all`：进界面就全部展开，截图用。
                         if std::env::var("FCMP_DEBUG_EXPAND").is_ok() {
                             this.expand_all(cx);
+                        }
+                        // `FCMP_DEBUG_SORT=size:desc`：进界面就把目录表按这一列（升/降）排，
+                        // 免得为了验表头排序去合成点击（UX-60）。
+                        if let Ok(spec) = std::env::var("FCMP_DEBUG_SORT") {
+                            let (key, asc) = spec
+                                .split_once(':')
+                                .map(|(key, dir)| (key, dir != "desc"))
+                                .unwrap_or((spec.as_str(), true));
+                            let key = match key {
+                                "type" => Some(SortKey::Type),
+                                "size" => Some(SortKey::Size),
+                                "time" => Some(SortKey::Time),
+                                "name" => Some(SortKey::Name),
+                                _ => None,
+                            };
+                            if let Some(key) = key {
+                                this.dir_sort = (key, asc);
+                                this.rebuild_rows();
+                                debug_event(&format!("dir-sort {key:?} asc={asc}"));
+                            }
                         }
                         // `FCMP_DEBUG_OP=delete|undo|redo`：脚本化跑一步写操作，验收
                         // 撤销栈与重做栈（撤销会重新扫描，所以只跑一次）。
@@ -16550,17 +16749,6 @@ impl Fcmp {
                 cx,
             ))
             .child(sep())
-            // 附加列开关：扩展名默认开；校验值列已撤（判定已经按内容算过）。
-            .child(seg_text(
-                tr("扩展名"),
-                "col-ext",
-                self.show_ext,
-                |this, cx| {
-                    this.show_ext = !this.show_ext;
-                    cx.notify();
-                },
-                cx,
-            ))
             // 扁平视图：不展开树，所有文件按相对路径铺成一列（BC 的 Flat View）。
             .child(seg_text(
                 tr("扁平"),
@@ -19350,67 +19538,84 @@ impl Fcmp {
     }
 
     /// 顶部标签栏：目录 / 文件，用标签切换主区域。
-    /// 目录视图：左右两栏对齐的表格（名称 / 大小 / 修改时间 ×2）。
+    /// 目录视图：左右两栏对齐的表格（名称 / 类型 / 大小 / 修改时间 ×2）。
     fn dir_table(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let show_ext = self.show_ext;
         // 两个半栏的宽度都由窗口宽度直接算出来（不是靠 flex 分配，也不随内容伸缩）：
         // 中线严格落在窗口正中，左右第 n 列关于中线镜像。
         let half_w = ((f32::from(window.viewport_size().width) - 1.0) / 2.0).max(320.0);
         // 每一列的 x 偏移都算成一个常量，行和表头都用同一组数、并且绝对定位摆放：
         // 不再让 flex 去「协商」宽度，两半栏就是同一套坐标镜像过去的，绝不可能错开。
-        // 半栏里「非名字」部分的总宽度：状态列 + 类型图标列 + 大小 + 修改时间（+ 可选扩展名），
+        // 半栏里「非名字」部分的总宽度：状态列 + 类型图标列 + 类型 + 大小 + 修改时间，
         // 每段之间 8px 间隔，两端各留 2px。名字列拿走剩下的宽度。
-        let mut fixed =
-            2.0 + COL_STATUS + 8.0 + COL_TYPE + 8.0 + 8.0 + COL_SIZE + 8.0 + COL_TIME + 8.0;
-        if show_ext {
-            fixed += 8.0 + COL_EXT;
-        }
+        let fixed = 2.0 + COL_STATUS + 8.0 + COL_TYPE + 8.0 + 8.0 + COL_SIZE + 8.0 + COL_TIME + 8.0;
+        let fixed = fixed + 8.0 + COL_EXT;
         let name_w = (half_w - fixed).max(90.0);
         let x_status = 2.0;
         let x_slot = x_status + COL_STATUS + 8.0; // 状态 + 间隔
         let slot_w = COL_TYPE + 8.0 + name_w;
-        let mut x_size = x_slot + slot_w + 8.0;
-        let x_ext = if show_ext {
-            let x = x_size;
-            x_size += COL_EXT + 8.0;
-            Some(x)
-        } else {
-            None
-        };
+        let x_ext = x_slot + slot_w + 8.0;
+        let x_size = x_ext + COL_EXT + 8.0;
         let x_time = x_size + COL_SIZE + 8.0;
+        let (sort_key, sort_asc) = self.dir_sort;
         // 表头与数据行用同一套列宽：左半栏、右半栏各一份，互相对齐。
-        let header_half = |title: &str| -> AnyElement {
-            let mut half = div()
+        // 表头每一格都能点：换这一列排序，再点同一列翻方向（▲ / ▼ 标出当前列）。
+        let header_half = |cx_cell: &mut Context<Self>| -> AnyElement {
+            let at = |x: f32,
+                      w: f32,
+                      key: SortKey,
+                      right: bool,
+                      this_w: f32,
+                      cx: &mut Context<Self>|
+             -> AnyElement {
+                let active = sort_key == key;
+                let arrow = if active {
+                    if sort_asc { " ▲" } else { " ▼" }
+                } else {
+                    ""
+                };
+                let mut cell = div()
+                    .id(SharedString::from(format!(
+                        "sort-{}-{}",
+                        this_w as i32,
+                        key.label()
+                    )))
+                    .absolute()
+                    .left(px(x))
+                    .top_0()
+                    .bottom_0()
+                    .w(px(w))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .when(active, |style| style.text_color(rgb(FG)))
+                    .hover(|style| style.text_color(rgb(FG)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.set_sort(key, cx);
+                        }),
+                    );
+                if right {
+                    cell = cell.justify_end();
+                }
+                cell.child(SharedString::from(format!("{}{arrow}", key.label())))
+                    .into_any_element()
+            };
+            div()
                 .relative()
                 .w(px(half_w))
                 .h(px(26.0))
                 .flex_shrink_0()
                 .overflow_hidden()
                 .text_xs()
-                .text_color(rgb(DIM));
-            let at = |x: f32, w: f32, text: &str, right: bool| -> AnyElement {
-                let mut cell = div()
-                    .absolute()
-                    .left(px(x))
-                    .top_0()
-                    .bottom_0()
-                    .w(px(w))
-                    .overflow_hidden()
-                    .whitespace_nowrap();
-                if right {
-                    cell = cell.text_right();
-                }
-                cell.child(SharedString::from(text.to_string()))
-                    .into_any_element()
-            };
-            half = half
-                .child(at(x_slot, slot_w, &trf(format!("{title} · 名称")), false))
-                .child(at(x_size, COL_SIZE, trs("大小"), true))
-                .child(at(x_time, COL_TIME, trs("修改时间"), true));
-            if let Some(x) = x_ext {
-                half = half.child(at(x, COL_EXT, trs("扩展名"), true));
-            }
-            half.into_any_element()
+                .text_color(rgb(DIM))
+                .child(at(x_slot, slot_w, SortKey::Name, false, half_w, cx_cell))
+                .child(at(x_ext, COL_EXT, SortKey::Type, true, half_w, cx_cell))
+                .child(at(x_size, COL_SIZE, SortKey::Size, true, half_w, cx_cell))
+                .child(at(x_time, COL_TIME, SortKey::Time, true, half_w, cx_cell))
+                .into_any_element()
         };
 
         let header = div()
@@ -19421,10 +19626,10 @@ impl Fcmp {
             .border_b_1()
             .border_color(rgb(BORDER))
             .bg(rgb(PANEL))
-            .child(header_half(trs("左侧")))
+            .child(header_half(cx))
             .child(div().w(px(1.0)).h(px(26.0)).bg(rgb(BORDER)))
             // 右半栏同样留出状态列，两边的列位置才会关于中线镜像。
-            .child(header_half(trs("右侧")))
+            .child(header_half(cx))
             .into_any_element();
 
         let body = if self.rows.is_empty() {
@@ -19460,9 +19665,7 @@ impl Fcmp {
                         let selected = this.selected.as_deref() == Some(row.rel.as_str());
                         let marked =
                             this.multi.len() > 1 && this.multi.iter().any(|one| one == &row.rel);
-                        items.push(tree_row(
-                            ix, &row, selected, marked, show_ext, half_w, name_w, cx,
-                        ));
+                        items.push(tree_row(ix, &row, selected, marked, half_w, name_w, cx));
                     }
                     items
                 }),
@@ -20700,14 +20903,13 @@ fn dir_type_block(row: &TreeRow, slot: usize, icon: &'static str, mark_color: u3
 }
 
 /// 目录视图的一行：左栏一格 + 右栏一格，两侧列宽一致
-/// （展开图标 / 类型图标 / 名称 / 扩展名 / 大小 / 修改时间）。
+/// （展开图标 / 类型图标 / 名称 / 类型 / 大小 / 修改时间）。
 #[allow(clippy::too_many_arguments)]
 fn tree_row(
     index: usize,
     row: &TreeRow,
     selected: bool,
     marked: bool,
-    show_ext: bool,
     half_w: f32,
     name_w: f32,
     cx: &mut Context<Fcmp>,
@@ -20766,14 +20968,8 @@ fn tree_row(
     let x_status = 2.0;
     let x_slot = x_status + COL_STATUS + 8.0;
     let slot_w = COL_TYPE + 8.0 + name_w;
-    let mut x_size = x_slot + slot_w + 8.0;
-    let x_ext = if show_ext {
-        let x = x_size;
-        x_size += COL_EXT + 8.0;
-        Some(x)
-    } else {
-        None
-    };
+    let x_ext = x_slot + slot_w + 8.0;
+    let x_size = x_ext + COL_EXT + 8.0;
     let x_time = x_size + COL_SIZE + 8.0;
     let cell = |present: bool,
                 status: &'static str,
@@ -20840,9 +21036,8 @@ fn tree_row(
                 .child(text.clone())
                 .into_any_element()
         };
-        if let Some(x) = x_ext {
-            half = half.child(num(x, COL_EXT, &ext));
-        }
+        // 类型列一直显示（不再有工具栏开关）：扫目录时一眼能看出哪类文件。
+        half = half.child(num(x_ext, COL_EXT, &ext));
         half = half
             .child(num(x_size, COL_SIZE, size))
             .child(num(x_time, COL_TIME, mtime));
@@ -23889,6 +24084,48 @@ mod tests {
         assert!(!Filter::Only.matches(&row_of_verdict(Verdict::Different), false));
         assert!(Filter::Only.matches(&row_of_verdict(Verdict::LeftOnly), false));
         assert!(Filter::Only.matches(&row_of_verdict(Verdict::RightOnly), false));
+    }
+
+    /// 点表头排序：同层按列排，子树永远跟在自己的目录下面（不会被打散成一片）。
+    #[test]
+    fn sorting_keeps_children_under_their_folder() {
+        let row = |rel: &str, is_dir: bool, size: u64| TreeRow {
+            rel: rel.into(),
+            name: rel.rsplit('/').next().unwrap().to_string(),
+            depth: rel.matches('/').count(),
+            is_dir,
+            verdict: Verdict::Different,
+            left_size: Some(size),
+            right_size: Some(size),
+            left_mtime: Some(size as i64),
+            right_mtime: Some(size as i64),
+            open: false,
+            children: 0,
+        };
+        let mut rows = vec![
+            row("x.txt", false, 5),
+            row("a/q.txt", false, 1),
+            row("a", true, 0),
+            row("b", true, 0),
+            row("a/p.txt", false, 900),
+            row("y.txt", false, 50),
+        ];
+        let order =
+            |rows: &[TreeRow]| -> Vec<String> { rows.iter().map(|row| row.rel.clone()).collect() };
+
+        // 名称升序：目录先（a、b），文件按名字；子项紧跟在父目录下面。
+        sort_rows(&mut rows, (SortKey::Name, true));
+        assert_eq!(
+            order(&rows),
+            ["a", "a/p.txt", "a/q.txt", "b", "x.txt", "y.txt"]
+        );
+
+        // 大小降序：目录仍在前（a、b 按名字），文件从大到小；子项照样跟着父目录。
+        sort_rows(&mut rows, (SortKey::Size, false));
+        assert_eq!(
+            order(&rows),
+            ["a", "a/p.txt", "a/q.txt", "b", "y.txt", "x.txt"]
+        );
     }
 
     /// 内容一样、只是修改时间对不上：目录行判「相同」，不该当差异摆出来。
