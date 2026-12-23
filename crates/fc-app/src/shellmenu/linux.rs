@@ -160,7 +160,7 @@ pub(super) fn install() -> Result<(), String> {
     for entry in entries(&exe, false) {
         write_entry(&entry)?;
     }
-    remember_with_state(false);
+    remember_label(None);
     Ok(())
 }
 
@@ -168,7 +168,7 @@ pub(super) fn uninstall() -> Result<(), String> {
     for path in all_paths() {
         remove_file(&path);
     }
-    WITH_STATE.store(-1, std::sync::atomic::Ordering::Relaxed);
+    remember_label(None);
     Ok(())
 }
 
@@ -182,7 +182,11 @@ pub(super) fn is_installed() -> bool {
     kde.exists() || nemo.exists() || nautilus.exists()
 }
 
-pub(super) fn set_with_visible(visible: bool) {
+/// 第二项收放。Linux 这几套菜单都是**文件**，名字就是菜单标题（Nautilus 的脚本更是
+/// 直接拿文件名当标题），换标题要连带改名、清旧文件；这一版先维持固定文案，
+/// 等确定要在 Linux 上也跟着左侧名字走再补。
+pub(super) fn set_anchor(name: Option<&str>, _label: &str) {
+    let visible = name.is_some();
     let exe = exe_command();
     for entry in entries(&exe, true)
         .into_iter()

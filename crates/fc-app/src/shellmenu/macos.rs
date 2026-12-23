@@ -78,7 +78,7 @@ pub(super) fn install() -> Result<(), String> {
     write_bundle(&pick, "com.fcmp.pick-left", PICK_LEGEND, &exe, "--left")?;
     // 还没锚点：第二项不写，菜单里就不会出现。
     let _ = fs::remove_dir_all(dir.join(WITH_BUNDLE));
-    remember_with_state(false);
+    remember_label(None);
     refresh_services();
     Ok(())
 }
@@ -87,7 +87,7 @@ pub(super) fn uninstall() -> Result<(), String> {
     let dir = services_dir().ok_or("找不到 HOME，卸不了服务菜单")?;
     let _ = fs::remove_dir_all(dir.join(PICK_BUNDLE));
     let _ = fs::remove_dir_all(dir.join(WITH_BUNDLE));
-    WITH_STATE.store(-1, std::sync::atomic::Ordering::Relaxed);
+    remember_label(None);
     refresh_services();
     Ok(())
 }
@@ -98,12 +98,15 @@ pub(super) fn is_installed() -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn set_with_visible(visible: bool) {
+/// 第二项收放。访达的 Quick Action 是一整个 bundle，标题写在 `Info.plist` 里、
+/// 换标题要重写包 + `pbs -update`；这一版先维持固定文案，等确定要在 macOS 上也
+/// 跟着左侧名字走再补。
+pub(super) fn set_anchor(name: Option<&str>, _label: &str) {
     let Some(dir) = services_dir() else {
         return;
     };
     let with = dir.join(WITH_BUNDLE);
-    if visible {
+    if name.is_some() {
         let _ = write_bundle(
             &with,
             "com.fcmp.compare-with-left",

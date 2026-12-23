@@ -1701,6 +1701,10 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ),
     ("工作表 {}/{}：{}", "Sheet {}/{}: {}"),
     ("归档 {}", "Archive {}"),
+    // 资源管理器右键菜单的两项：「选择为比较」+「与 <左侧名字> 比较」。
+    ("选择为比较", "Select for compare"),
+    ("与左侧项比较", "Compare with the left item"),
+    ("与 {} 比较", "Compare with {}"),
     ("归档可写 · {}", "Archive is writable · {}"),
     ("归档内改名 {} → {}", "Rename inside the archive {} → {}"),
     ("归档内新建 {}", "Create inside the archive {}"),

@@ -7,28 +7,40 @@
 //!   再用 `pbs -update` 让访达立刻看见。
 //!
 //! 两个动作在所有平台上语义一致：
-//! - 「**设为左侧比较项**」→ 程序收到 `--left <路径>`，埋锚点；
-//! - 「**与左侧比较项比较**」→ `--with <路径>`，拿锚点配对。
+//! - 「**选择为比较**」→ 程序收到 `--left <路径>`，记下左侧；
+//! - 「**与 X 比较**」→ `--with <路径>`，和左侧配对。`X` 是左侧那一项的名字
+//!   （目录名 / 文件名），埋下左侧之后由 `set_anchor` 写进菜单文案。
 //!
-//! 没有锚点时第二项要藏起来：Windows 靠 `LegacyDisable`，其它平台靠「那一项的
+//! 没有左侧时第二项要藏起来：Windows 靠 `LegacyDisable`，其它平台靠「那一项的
 //! 文件在不在」——不写它，菜单里就没有它。
 
-use std::sync::atomic::{AtomicI8, Ordering};
+use std::sync::Mutex;
 
-use crate::i18n::trs;
+use crate::i18n::{trf, trs};
 
-pub const PICK_LEGEND: &str = "用 fcmp 设为左侧比较项";
-pub const WITH_LEGEND: &str = "与 fcmp 左侧比较项比较";
+/// 第一项：把选中的文件 / 目录记为左侧。
+pub const PICK_LEGEND: &str = "选择为比较";
+/// 第二项的兜底文案：还不知道左侧是谁时用（真埋下左侧之后换 `with_legend` 那份带名字的）。
+pub const WITH_LEGEND: &str = "与左侧项比较";
 
-/// 上一次调用 `set_with_visible` 的状态：-1 未知，0 隐藏，1 显示。
-pub(crate) static WITH_STATE: AtomicI8 = AtomicI8::new(-1);
-
-pub(crate) fn remember_with_state(visible: bool) {
-    WITH_STATE.store(if visible { 1 } else { 0 }, Ordering::Relaxed);
+/// 第二项带左侧名字的文案：「与 MarkDocs 比较」。名字空着就退回兜底文案。
+///
+/// 菜单文案是**由本程序写进菜单**的（Windows 是注册表的动词默认值，Linux / macOS
+/// 是菜单文件），所以「按左侧的目录名换标题」不需要做 COM 外壳扩展：埋左侧那一刻
+/// 把名字写进去，资源管理器下次右键就念新的。
+pub fn with_legend(name: Option<&str>) -> String {
+    match name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => trf(format!("与 {name} 比较")),
+        None => trs(WITH_LEGEND).to_string(),
+    }
 }
 
-pub(crate) fn last_with_state() -> i8 {
-    WITH_STATE.load(Ordering::Relaxed)
+/// 当前写进菜单的第二项文案（`None` = 已经藏起来了）。
+static WITH_LABEL: Mutex<Option<String>> = Mutex::new(None);
+
+/// 记下「菜单里现在写着什么」：装完 / 卸掉 / 换左侧之后调用，别让下一趟白写一遍。
+pub(crate) fn remember_label(label: Option<String>) {
+    *WITH_LABEL.lock().unwrap_or_else(|err| err.into_inner()) = label;
 }
 
 /// 当前进程的绝对路径：菜单里写的命令必须能独立跑起来。
@@ -289,14 +301,16 @@ pub fn is_installed() -> bool {
     imp::is_installed()
 }
 
-/// 「与左侧比较」只在真的有左侧锚点时露出来；状态没变就不碰磁盘。
-pub fn set_with_visible(visible: bool) {
-    let want: i8 = if visible { 1 } else { 0 };
-    if last_with_state() == want {
+/// 「与 X 比较」只在真的有左侧时才露出来，文案跟着左侧的名字走。
+/// 写进菜单的那句话没变就不碰磁盘 / 注册表。
+pub fn set_anchor(name: Option<&str>) {
+    let label = with_legend(name);
+    let mut last = WITH_LABEL.lock().unwrap_or_else(|err| err.into_inner());
+    if last.as_deref() == Some(label.as_str()) {
         return;
     }
-    imp::set_with_visible(visible);
-    remember_with_state(visible);
+    imp::set_anchor(name, &label);
+    *last = Some(label);
 }
 
 #[cfg(test)]
@@ -305,8 +319,14 @@ mod tests {
 
     #[test]
     fn legends_name_both_verbs() {
-        assert!(PICK_LEGEND.contains("左侧"));
-        assert!(WITH_LEGEND.contains("左侧"));
+        // 第一项只说做什么，不再把程序名写进菜单。
+        assert_eq!(PICK_LEGEND, "选择为比较");
+        // 第二项有左侧名字就念名字，没有就退回兜底文案。
+        assert_eq!(with_legend(Some("RustGrid")), "与 RustGrid 比较");
+        assert_eq!(with_legend(Some("  ")), WITH_LEGEND);
+        assert_eq!(with_legend(None), WITH_LEGEND);
+        assert!(!PICK_LEGEND.contains("fcmp"));
+        assert!(!WITH_LEGEND.contains("fcmp"));
     }
 
     #[test]

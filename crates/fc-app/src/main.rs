@@ -54,11 +54,28 @@ use gpui::{
 use highlight::{Lang, changed_mask, pieces};
 use i18n::{tr, trf, trs};
 use model::{LineKind, MAX_ROWS, SectionRow, TreeRow, Verdict, build_rows};
-use shellmenu::{PICK_LEGEND, WITH_LEGEND};
+use shellmenu::{PICK_LEGEND, with_legend};
 
 /// 界面里所有颜色都从这里出：暗色主题原样，明色主题把亮度翻过来（见 `theme`）。
 fn rgb(hex: u32) -> gpui::Rgba {
     gpui::rgb(theme::color(hex))
+}
+
+/// 资源管理器里「与 X 比较」的那个 `X`：目录取目录名、文件取文件名。
+/// 路径末尾的分隔符先去掉，免得 `D:\dev\RustGrid\` 变成空名字；
+/// 整条路径取不出最后一段（比如根 `D:\`）就退回整条路径。
+fn anchor_name(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    match trimmed.rsplit(['\\', '/']).next() {
+        Some(tail) if !tail.is_empty() => tail,
+        _ => {
+            if trimmed.is_empty() {
+                path
+            } else {
+                trimmed
+            }
+        }
+    }
 }
 
 use fc_core::align::Align;
@@ -2091,8 +2108,14 @@ impl Fcmp {
                 let _ = shellmenu::uninstall();
                 app.menu_installed = shellmenu::is_installed();
             }
-            Ok("visible-on") => shellmenu::set_with_visible(true),
-            Ok("visible-off") => shellmenu::set_with_visible(false),
+            // `FCMP_DEBUG_SHELL=visible-on|<名字>` / `visible-off`：验收「与 X 比较」的标题。
+            // 走 `accept_paths` 那条真实链路：埋下左侧之后，后面存会话时也不会把它冲掉。
+            Ok(spec) if spec.starts_with("visible-on") => {
+                if let Some(name) = spec.split_once(':').map(|(_, name)| name) {
+                    app.accept_paths(vec![format!("left\t{name}")], cx);
+                }
+            }
+            Ok("visible-off") => shellmenu::set_anchor(None),
             _ => {}
         }
 
@@ -2280,8 +2303,9 @@ impl Fcmp {
             if let Some(path) = line.strip_prefix("left\t") {
                 self.pending_left = Some(path.to_string());
                 self.status = trf(format!(
-                    "已把 {path} 记为左侧：去{}里对另一项点「{WITH_LEGEND}」",
-                    shellmenu::platform_label()
+                    "已把 {path} 记为左侧：去{}里对另一项点「{}」",
+                    shellmenu::platform_label(),
+                    with_legend(Some(anchor_name(path)))
                 ))
                 .into();
             } else if let Some(path) = line.strip_prefix("with\t") {
@@ -2310,7 +2334,8 @@ impl Fcmp {
                 }
             }
         }
-        shellmenu::set_with_visible(self.pending_left.is_some());
+        // 菜单第二项的标题跟着左侧走：「与 <左侧名字> 比较」；没有左侧就藏起来。
+        shellmenu::set_anchor(self.pending_left.as_deref().map(anchor_name));
         if !paired {
             cx.notify();
         }
@@ -2687,13 +2712,18 @@ impl Fcmp {
                 self.menu_installed = !self.menu_installed;
                 self.status = if self.menu_installed {
                     trf(format!(
-                        "已加进右键菜单：先对一项点「{PICK_LEGEND}」，再对另一项点「{WITH_LEGEND}」"
+                        "已加进右键菜单：先对一项点「{PICK_LEGEND}」，再对另一项点「{}」",
+                        with_legend(self.pending_left.as_deref().map(anchor_name))
                     ))
                     .into()
                 } else {
                     trf(format!("已从{}菜单移除", shellmenu::platform_label())).into()
                 };
-                shellmenu::set_with_visible(self.menu_installed && self.pending_left.is_some());
+                shellmenu::set_anchor(if self.menu_installed {
+                    self.pending_left.as_deref().map(anchor_name)
+                } else {
+                    None
+                });
             }
             Err(err) => self.status = err.into(),
         }
@@ -2827,8 +2857,8 @@ impl Fcmp {
                 }
             })
             .collect();
-        // 资源管理器里「与左侧比较」只在有左侧锚点时露出来。
-        shellmenu::set_with_visible(self.pending_left.is_some());
+        // 资源管理器里「与 <左侧名字> 比较」只在有左侧时露出来。
+        shellmenu::set_anchor(self.pending_left.as_deref().map(anchor_name));
         // 当前这对路径的规则也一起写回它的会话条目：重启后从会话打开还是这套规则（O12）。
         let rules = self.current_rules();
         let mut sessions = self.saved.sessions.clone();
