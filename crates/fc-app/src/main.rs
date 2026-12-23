@@ -222,9 +222,13 @@ impl Filter {
         let verdict = row.verdict;
         match self {
             Filter::All => true,
-            Filter::Diff => {
-                verdict == Verdict::Different || (verdict == Verdict::Minor && !ignore_minor)
-            }
+            // 「仅差异」= 没一样的都算差异：改过的是差异，一侧才有也是差异 ——
+            // 只留「有差异」会把独有项藏起来，翻半天找不到少的那份文件。
+            Filter::Diff => match verdict {
+                Verdict::Same => false,
+                Verdict::Minor => !ignore_minor,
+                Verdict::Different | Verdict::LeftOnly | Verdict::RightOnly => true,
+            },
             Filter::Only => matches!(verdict, Verdict::LeftOnly | Verdict::RightOnly),
             Filter::LeftOnly => verdict == Verdict::LeftOnly,
             Filter::RightOnly => verdict == Verdict::RightOnly,
@@ -3360,6 +3364,22 @@ impl Fcmp {
                 self.rows
                     .retain(|row| filter.matches(row, self.ignore_minor));
                 apply_text_filter(&mut self.rows, &self.filter_text);
+                // 脚本验收用：把「过滤之后到底还剩哪些行」原样吐出来，
+                // 光看行数说不清「独有项是不是也被留下了」。
+                if std::env::var_os("FCMP_DEBUG_DIR_ROWS").is_some() {
+                    let list: Vec<String> = self
+                        .rows
+                        .iter()
+                        .take(60)
+                        .map(|row| format!("{}={:?}", row.rel, row.verdict))
+                        .collect();
+                    debug_event(&format!(
+                        "dir-rows filter={} 共 {} 行｜{}",
+                        filter.label(),
+                        self.rows.len(),
+                        list.join(" ")
+                    ));
+                }
             }
             None => self.rows.clear(),
         }
@@ -23849,6 +23869,26 @@ mod tests {
             "一样的行不该默认出现"
         );
         assert!(Filter::default().matches(&different, false));
+    }
+
+    /// 「仅差异」= 没一样的都算差异：一侧才有的文件也得摆出来，
+    /// 否则「左边少了一份」这种最常见的问题在默认视图里根本看不见。
+    #[test]
+    fn diff_only_keeps_unique_rows_too() {
+        for verdict in [Verdict::Different, Verdict::LeftOnly, Verdict::RightOnly] {
+            assert!(
+                Filter::Diff.matches(&row_of_verdict(verdict), false),
+                "{verdict:?} 该出现在「仅差异」里"
+            );
+        }
+        assert!(!Filter::Diff.matches(&row_of_verdict(Verdict::Same), false));
+        // 次要差异仍按「忽略次要差异」这一档走。
+        assert!(Filter::Diff.matches(&row_of_verdict(Verdict::Minor), false));
+        assert!(!Filter::Diff.matches(&row_of_verdict(Verdict::Minor), true));
+        // 「仅独有」收窄到只有独有，各自互不串门。
+        assert!(!Filter::Only.matches(&row_of_verdict(Verdict::Different), false));
+        assert!(Filter::Only.matches(&row_of_verdict(Verdict::LeftOnly), false));
+        assert!(Filter::Only.matches(&row_of_verdict(Verdict::RightOnly), false));
     }
 
     /// 内容一样、只是修改时间对不上：目录行判「相同」，不该当差异摆出来。
