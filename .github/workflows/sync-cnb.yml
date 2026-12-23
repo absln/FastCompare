@@ -6,12 +6,13 @@
 # release stays canonical: a failure here only leaves the CNB mirror behind, and the app's updater
 # falls back to the GitHub manifest (see `docs/RELEASE.md`).
 #
-# Required repository secret: `CNB_TOKEN` — a CNB access token (https://cnb.cool/profile/token/create)
-# with `repo-code:rw` (push refs) and release write scope. **The job fails (red) when the secret is
-# missing** instead of skipping quietly: an all-skipped job still counts as "success" in the Actions
-# list, and that once let CNB serve a stale manifest for two releases unnoticed. The GitHub release
-# itself is already published by then, so a red mirror never un-publishes anything. Optional
-# repository variable: `CNB_REPOSITORY` (default `absln/fastcompare`).
+# Required secret `CNB_TOKEN` — a CNB access token (https://cnb.cool/profile/token/create) with
+# `repo-code:rw` (push refs) and release write scope. It can live either as a repository secret or
+# as a secret inside an Environment named `CNB_TOKEN` (the job below declares that environment).
+# **The job fails (red) when the secret is missing** instead of skipping quietly: an all-skipped job
+# still counts as "success" in the Actions list, and that once let CNB serve a stale manifest for two
+# releases unnoticed. The GitHub release itself is already published by then, so a red mirror never
+# un-publishes anything. Optional repository variable: `CNB_REPOSITORY` (default `absln/fastcompare`).
 name: Sync to CNB
 
 on:
@@ -41,6 +42,12 @@ jobs:
   sync:
     name: Mirror ${{ inputs.tag }} to CNB
     runs-on: ubuntu-latest
+    # CNB_TOKEN 放哪都能work：仓库级 Secrets（Settings → Secrets and variables → Actions → Secrets）
+    # 会被调用方传进来；只建在 Environment（Settings → Environments，名字得正好是 CNB_TOKEN）里的，
+    # 靠这一行让 job 进入该 environment 才能取到——实测：调用方传空值时，这里声明 environment
+    # 仍能拿到 environment secret 的值。`uses:` 型 job 本身不允许写 environment，所以只能写在这里。
+    # 注意 environment 里若有 Required reviewers / wait timer 等保护规则，这个作业会等人点批准。
+    environment: CNB_TOKEN
     # Tags and releases are mirrored per tag; overlapping runs would race each other's uploads.
     concurrency:
       group: sync-cnb-${{ inputs.tag }}
