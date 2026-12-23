@@ -375,6 +375,114 @@ fn place_menu(x: f32, y: f32, w: f32, h: f32, viewport: (f32, f32)) -> (f32, f32
     (left, top)
 }
 
+/// 右键「内容比较」可选的四档：只列真想读盘的档位（「快速」不读盘，放在这里没意义）。
+fn verify_choices() -> [(ContentMode, &'static str, &'static str); 4] {
+    [
+        (
+            ContentMode::Smart,
+            trs("智能"),
+            trs("Word 比正文、Excel 比单元格、文本折换行符，其余逐字节 · 推荐"),
+        ),
+        (
+            ContentMode::Binary,
+            trs("二进制"),
+            trs("整份逐字节比，不解析格式 · 最快下结论"),
+        ),
+        (
+            ContentMode::Crc,
+            trs("校验和"),
+            trs("逐字节比并缓存 CRC32 · 重扫不再读盘"),
+        ),
+        (
+            ContentMode::Sha,
+            trs("强校验"),
+            trs("SHA-256 逐文件 · 最稳，最慢"),
+        ),
+    ]
+}
+
+/// 把两棵树里**两侧都有、名字相同、且都是文件**的条目递归收下来（UX-57）。
+///
+/// 目录本身不参与比较：同名目录只负责往下走，一个文件都不落空就不算差异来源。
+/// 只看磁盘，不看界面展开到哪一层；已经被按内容验过「相同」的文件跳过，
+/// 被过滤规则排掉的条目也跳过（跟列表里看不到的保持一致）。
+fn collect_pairs(
+    left: &Path,
+    right: &Path,
+    rel: &str,
+    skip: &pattern::Patterns,
+    already_same: &[String],
+) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::new();
+    walk_pairs(left, right, rel, skip, already_same, &mut out, 0);
+    out.sort();
+    out
+}
+
+fn walk_pairs(
+    left: &Path,
+    right: &Path,
+    rel: &str,
+    skip: &pattern::Patterns,
+    already_same: &[String],
+    out: &mut Vec<(String, u64)>,
+    depth: usize,
+) {
+    // 防御性上限：符号链接成环时不至于跑到天荒地老（目录比较本身最多也就几十层）。
+    if depth > 64 {
+        return;
+    }
+    let (Ok(left_entries), Ok(right_entries)) = (std::fs::read_dir(left), std::fs::read_dir(right))
+    else {
+        return;
+    };
+    let rights: std::collections::HashMap<String, PathBuf> = right_entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().to_string(),
+                entry.path(),
+            )
+        })
+        .collect();
+    for entry in left_entries.filter_map(|entry| entry.ok()) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let child_rel = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{}", rel.trim_end_matches('/'), name)
+        };
+        let Some(right_path) = rights.get(&name) else {
+            continue;
+        };
+        let left_path = entry.path();
+        let left_is_dir = left_path.is_dir();
+        if left_is_dir != right_path.is_dir() {
+            continue;
+        }
+        if !skip.keeps(&child_rel, left_is_dir) {
+            continue;
+        }
+        if left_is_dir {
+            walk_pairs(
+                &left_path,
+                right_path,
+                &child_rel,
+                skip,
+                already_same,
+                out,
+                depth + 1,
+            );
+            continue;
+        }
+        if already_same.iter().any(|one| one == &child_rel) {
+            continue;
+        }
+        let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        out.push((child_rel, size));
+    }
+}
+
 /// `full` 落在 `dir` 里面时返回相对路径（统一用 `/` 分隔）；不在里面返回 `None`。
 /// 用来把文件对标签的结论回填给来源目录标签（两侧路径 = 目录 + 同一个相对路径）。
 fn rel_under(dir: &str, full: &str) -> Option<String> {
@@ -855,6 +963,18 @@ struct Menu {
     side: Side,
     /// 点击的那一侧到底有没有这个东西（只有一侧才有的行，另一侧是空的）。
     present: bool,
+}
+
+/// 右键「内容比较」之后先弹的「按哪一档规则读」（UX-57）。
+///
+/// 以前这一项直接按工具栏上当前那档开跑；现在先问一句，选完才去读盘，
+/// 而且**不改**工具栏的全局档位——这一次读盘用哪档是就地决定的。
+#[derive(Clone)]
+struct VerifyMenu {
+    x: f32,
+    y: f32,
+    rel: String,
+    is_dir: bool,
 }
 
 /// 右键菜单上的动作。
@@ -1596,6 +1716,8 @@ struct Fcmp {
     rule_menu: Option<(f32, f32)>,
     /// 文件视图「比较方式」下拉的展开位置（UX-56）；`None` 表示没开。
     file_rule_menu: Option<(f32, f32)>,
+    /// 右键「内容比较」的规则下拉（UX-57）；`None` 表示没开。
+    verify_menu: Option<VerifyMenu>,
     /// 过滤弹层里的光标（行号, 该行内的字符列）：多行规则编辑靠它定位。
     filter_cursor: (usize, usize),
     /// 过滤弹层的选区锚点（不动的那端）；`None` 表示没选区。
@@ -1953,6 +2075,7 @@ impl Fcmp {
             rule: CompareRule::Smart,
             rule_menu: None,
             file_rule_menu: None,
+            verify_menu: None,
             filter_cursor: (0, 0),
             filter_anchor: None,
             filter_drag: false,
@@ -12687,6 +12810,15 @@ impl Fcmp {
         right.exists().then_some(right)
     }
 
+    /// 某一行的绝对路径，**严格按点的那一侧**拼（UX-57）。
+    ///
+    /// 左右是两套文件系统，同名文件往往两边都有。以前「在资源管理器中显示」走的是
+    /// `abs_path`（优先左），所以在右栏右键一个两边都有的目录，打开的还是左边那个。
+    fn abs_path_on(&self, rel: &str, side: Side) -> Option<PathBuf> {
+        let path = self.base(side)?.join(rel);
+        path.exists().then_some(path)
+    }
+
     /// 复制路径：一行就一行，多选就一次全给，一行一条（Windows 换行），
     /// 并且严格按「点的是哪一侧」拼：左边点出来的是左边那棵树的路径。
     fn copy_paths(&mut self, rels: &[String], side: Side, cx: &mut Context<Self>) {
@@ -12772,13 +12904,39 @@ impl Fcmp {
         cx.notify();
     }
 
-    /// 按内容复核一对文件（O9 / UX-56）：按工具栏上这一档规则（智能 / 二进制 /
-    /// CRC / SHA）把两侧读一遍判是否真的一样，结论写回会话并重画这一行——
+    /// 右键「内容比较」先弹规则下拉（UX-57）：这一步只记下位置与目标，选完才去读盘。
+    fn open_verify_menu(
+        &mut self,
+        rel: &str,
+        is_dir: bool,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_archive() {
+            self.status = tr("归档里的成员没法单独重读，这一对复核不了").into();
+            return cx.notify();
+        }
+        self.verify_menu = Some(VerifyMenu {
+            x,
+            y,
+            rel: rel.to_string(),
+            is_dir,
+        });
+        cx.notify();
+    }
+
+    /// 按内容复核一对文件（O9 / UX-56）：把两侧读一遍判是否真的一样，结论写回会话并重画这一行——
     /// 复制出来时间戳变了、内容一样的文件复核完就不再算差异，统计也跟着变。
     ///
-    /// 「按规则」的意思：智能档下 Word 比正文、Excel 比单元格、文本折掉 BOM 与
-    /// CRLF/LF；想要逐字节就在工具栏把档位换成「二进制」再点这一项。
-    fn verify_content_row(&mut self, rel: &str, cx: &mut Context<Self>) {
+    /// 读盘用哪一档由右键弹出的下拉当场选定（UX-57），不动工具栏的全局档位。
+    fn verify_content_row(
+        &mut self,
+        rel: &str,
+        mode: ContentMode,
+        rule_label: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         if self.in_archive() {
             self.status = tr("归档里的成员没法单独重读，这一对复核不了").into();
             return cx.notify();
@@ -12796,8 +12954,6 @@ impl Fcmp {
         }
         let rel = rel.to_string();
         let token = self.token;
-        let mode = self.content;
-        let rule_label = self.rule.label();
         self.status = trf(format!("正在按「{}」规则复核 {} …", rule_label, rel)).into();
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -12839,12 +12995,19 @@ impl Fcmp {
         .detach();
     }
 
-    /// 把一个文件夹底下的文件对整棵按内容复核一遍（右键「内容比较」，UX-56）。
+    /// 把一个文件夹底下的文件对整棵按内容复核一遍（右键「内容比较」，UX-56 / UX-57）。
     ///
-    /// 口径是**按规则**，不是无脑逐字节：跟扫描确认阶段同一套（智能档下 Word 比正文、
-    /// Excel 比单元格、文本折掉 BOM 与 CRLF/LF），档位取工具栏上当前这一档。
-    /// 想要逐字节就把档位换成「二进制」再点这一项，结论照旧按文件写回会话。
-    fn verify_content_dir(&mut self, rel: &str, cx: &mut Context<Self>) {
+    /// 三件事说清楚：
+    /// 1. 读盘用哪一档由右键弹出的下拉当场选定，不动工具栏的全局档位；
+    /// 2. **目录本身不参与比较** —— 同名目录只负责递归下去，判断只发生在成对的文件上；
+    /// 3. 清单直接扫磁盘，不看界面展开到哪一层，所以没展开过的子目录也一并读完。
+    fn verify_content_dir(
+        &mut self,
+        rel: &str,
+        mode: ContentMode,
+        rule_label: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         if self.in_archive() {
             self.status = tr("归档里的成员没法单独重读，这个文件夹复核不了").into();
             return cx.notify();
@@ -12859,17 +13022,30 @@ impl Fcmp {
             return cx.notify();
         }
         // 已经按内容验过「相同」的那些不用再读一遍：复核要解决的是假差异。
-        let todo: Vec<(String, u64)> = self
+        let skip = self
+            .session
+            .as_ref()
+            .map(|session| session.exclusions().clone())
+            .unwrap_or_default();
+        let done_content: Vec<String> = self
             .session
             .as_ref()
             .map(|session| {
                 session
                     .files_under(rel)
                     .into_iter()
-                    .filter(|(child, _)| session.content_of(child) != Some(true))
+                    .filter(|(child, _)| session.content_of(child) == Some(true))
+                    .map(|(child, _)| child)
                     .collect()
             })
             .unwrap_or_default();
+        let todo: Vec<(String, u64)> = collect_pairs(
+            &left_root.join(rel),
+            &right_root.join(rel),
+            rel,
+            &skip,
+            &done_content,
+        );
         let name = rel.to_string();
         if todo.is_empty() {
             self.status = trf(format!(
@@ -12881,10 +13057,6 @@ impl Fcmp {
         let total = todo.len();
         let token = self.token;
         let cancel = self.cancel_scan.clone();
-        // 复核按工具栏上这一档规则来（智能 / 二进制 / CRC / SHA），不是无脑逐字节：
-        // 用户在智能档点「内容比较」，说的是「按规则把这几个读一遍」，不是「逐字节」。
-        let mode = self.content;
-        let rule_label = self.rule.label();
         self.status = trf(format!(
             "正在按「{}」规则复核 {} 下的 {} 个文件…",
             rule_label, name, total
@@ -13025,16 +13197,20 @@ impl Fcmp {
                 };
                 return self.exclude_rows(&rels, cx);
             }
-            MenuAction::VerifyContent => return self.verify_content_row(&rel, cx),
-            MenuAction::VerifyContentDir => return self.verify_content_dir(&rel, cx),
-            MenuAction::Reveal => match self.abs_path(&rel) {
+            MenuAction::VerifyContent => {
+                return self.open_verify_menu(&rel, false, menu.x, menu.y, cx);
+            }
+            MenuAction::VerifyContentDir => {
+                return self.open_verify_menu(&rel, true, menu.x, menu.y, cx);
+            }
+            MenuAction::Reveal => match self.abs_path_on(&rel, menu.side) {
                 Some(path) => {
                     cx.reveal_path(&path);
                     self.status = trf(format!("已在资源管理器中定位 {rel}")).into();
                 }
                 None => self.status = tr("找不到这一行的路径").into(),
             },
-            MenuAction::PickLeft => match self.abs_path(&rel) {
+            MenuAction::PickLeft => match self.abs_path_on(&rel, menu.side) {
                 Some(path) => {
                     let text = path.to_string_lossy().to_string();
                     self.status =
@@ -13043,36 +13219,38 @@ impl Fcmp {
                 }
                 None => self.status = tr("找不到这一行的路径").into(),
             },
-            MenuAction::CompareWith => match (self.pending_left.clone(), self.abs_path(&rel)) {
-                (Some(left), Some(right)) => {
-                    let right = right.to_string_lossy().to_string();
-                    self.sync_tab();
-                    self.tabs.push(Tab {
-                        left: left.clone(),
-                        right: right.clone(),
-                        name: String::new(),
-                        selected: None,
-                        expanded: Vec::new(),
-                        blank: false,
-                        pins: Vec::new(),
-                        rules: self.current_rules(),
-                        grid_cols: Vec::new(),
-                        grid_cols_rel: String::new(),
-                        cache: None,
-                    });
-                    self.active = self.tabs.len() - 1;
-                    self.reset_compare();
-                    // 新开的这一对文件没有会话名：标签照路径显示（UX-50）。
-                    self.tab_name.clear();
-                    self.left_path = left;
-                    self.right_path = right;
-                    self.preselect = None;
-                    self.pending_left = None;
-                    self.start_scan(cx);
-                    return;
+            MenuAction::CompareWith => {
+                match (self.pending_left.clone(), self.abs_path_on(&rel, menu.side)) {
+                    (Some(left), Some(right)) => {
+                        let right = right.to_string_lossy().to_string();
+                        self.sync_tab();
+                        self.tabs.push(Tab {
+                            left: left.clone(),
+                            right: right.clone(),
+                            name: String::new(),
+                            selected: None,
+                            expanded: Vec::new(),
+                            blank: false,
+                            pins: Vec::new(),
+                            rules: self.current_rules(),
+                            grid_cols: Vec::new(),
+                            grid_cols_rel: String::new(),
+                            cache: None,
+                        });
+                        self.active = self.tabs.len() - 1;
+                        self.reset_compare();
+                        // 新开的这一对文件没有会话名：标签照路径显示（UX-50）。
+                        self.tab_name.clear();
+                        self.left_path = left;
+                        self.right_path = right;
+                        self.preselect = None;
+                        self.pending_left = None;
+                        self.start_scan(cx);
+                        return;
+                    }
+                    _ => self.status = tr("先对另一行选「选为左侧比较」").into(),
                 }
-                _ => self.status = tr("先对另一行选「选为左侧比较」").into(),
-            },
+            }
         }
         cx.notify();
     }
@@ -14556,6 +14734,13 @@ impl Fcmp {
         if self.file_rule_menu.is_some() {
             if keystroke.key == "escape" {
                 self.file_rule_menu = None;
+                cx.notify();
+            }
+            return;
+        }
+        if self.verify_menu.is_some() {
+            if keystroke.key == "escape" {
+                self.verify_menu = None;
                 cx.notify();
             }
             return;
@@ -18871,6 +19056,111 @@ impl Fcmp {
             .into_any_element()
     }
 
+    /// 右键「内容比较」的规则下拉（UX-57）：先定这一次读盘用哪档，再去读。
+    ///
+    /// 只列真读盘的四档；选完就按这一档扫（文件夹会**自动递归读完整棵子树**，
+    /// 目录本身不比较，只比成对的文件），但**不改**工具栏上的全局档位。
+    fn verify_menu_overlay(&self, viewport: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
+        let Some(menu) = self.verify_menu.clone() else {
+            return div().into_any_element();
+        };
+        let choices = verify_choices();
+        let items: Vec<AnyElement> = choices
+            .iter()
+            .map(|(mode, label, hint)| {
+                let mode = *mode;
+                let label = *label;
+                let hint = *hint;
+                let rel = menu.rel.clone();
+                let is_dir = menu.is_dir;
+                let active = self.content == mode;
+                div()
+                    .id(SharedString::from(format!("verify-{:?}", mode)))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .px_3()
+                    .py_1()
+                    .text_sm()
+                    .text_color(rgb(if active { ACCENT } else { FG }))
+                    .when(active, |style| style.bg(rgb(FIELD_ACTIVE)))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(label)
+                            .child(if active { "✓" } else { "" }),
+                    )
+                    .child(div().text_xs().text_color(rgb(DIM)).child(hint))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.verify_menu = None;
+                            if is_dir {
+                                this.verify_content_dir(&rel, mode, label, cx);
+                            } else {
+                                this.verify_content_row(&rel, mode, label, cx);
+                            }
+                        }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let head = if menu.is_dir {
+            trf(format!(
+                "内容比较 {}：按哪一档规则读里面的文件（目录本身不算差异）",
+                menu.rel
+            ))
+        } else {
+            trf(format!("内容比较 {}：按哪一档规则读这一对", menu.rel))
+        };
+        let est_h = 8.0 + (choices.len() as f32) * 56.0 + 22.0;
+        let (mx, my) = place_menu(menu.x, menu.y + 4.0, 340.0, est_h, viewport);
+        div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.verify_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(mx))
+                    .top(px(my))
+                    .w(px(340.0))
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .shadow_lg()
+                    .on_scroll(
+                        cx.listener(|_this, _event: &gpui::ScrollEvent, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(SharedString::from(head)),
+                    )
+                    .children(items),
+            )
+            .into_any_element()
+    }
+
     /// 着色语言下拉：第一项「自动」按扩展名，其余是手动指定。
     fn lang_menu_overlay(&self, viewport: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
         let Some((x, y)) = self.lang_menu else {
@@ -22569,6 +22859,9 @@ impl Render for Fcmp {
         if self.file_rule_menu.is_some() {
             root = root.child(self.file_rule_menu_overlay(viewport, cx));
         }
+        if self.verify_menu.is_some() {
+            root = root.child(self.verify_menu_overlay(viewport, cx));
+        }
         if self.lang_menu.is_some() {
             root = root.child(self.lang_menu_overlay(viewport, cx));
         }
@@ -23800,5 +24093,54 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(half.title(), "doc.txt");
+    }
+
+    /// 右键「内容比较」扫的是整棵磁盘树（UX-57）：同名目录只负责往下走，目录本身
+    /// 不进清单；单侧才有的目录整棵不看，被过滤掉的和已经验过相同的也不再读。
+    #[test]
+    fn the_right_click_scan_walks_the_whole_tree_and_leaves_folders_out() {
+        let root = std::env::temp_dir().join(format!("fcmp-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (left, right) = (root.join("L"), root.join("R"));
+        for side in [&left, &right] {
+            std::fs::create_dir_all(side.join("a/b")).unwrap();
+            std::fs::write(side.join("top.txt"), b"1").unwrap();
+            std::fs::write(side.join("a/mid.txt"), b"22").unwrap();
+            std::fs::write(side.join("a/b/deep.txt"), b"333").unwrap();
+        }
+        // 单侧才有的目录：目录本身不比，里面也没成对的文件。
+        std::fs::create_dir_all(left.join("only-left/inner")).unwrap();
+        std::fs::write(left.join("only-left/inner/x.txt"), b"x").unwrap();
+
+        let skip = pattern::Patterns::parse("top.txt");
+        let already = vec!["a/mid.txt".to_string()];
+        let pairs = collect_pairs(&left, &right, "", &skip, &already);
+        let names: Vec<&str> = pairs.iter().map(|(rel, _)| rel.as_str()).collect();
+        // 只剩下最深的那个：过滤掉的、验过相同的、单侧独有的都不在，目录一个也没有。
+        assert_eq!(names, vec!["a/b/deep.txt"]);
+        assert_eq!(pairs[0].1, 3);
+
+        // 子目录那一层起扫：清单里的相对路径要接在这个前缀后面。
+        let nested = collect_pairs(&left.join("a"), &right.join("a"), "a", &skip, &[]);
+        let nested: Vec<&str> = nested.iter().map(|(rel, _)| rel.as_str()).collect();
+        assert_eq!(nested, vec!["a/b/deep.txt", "a/mid.txt"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 规则下拉只列真读盘的四档：复核这件事上「快速」（只比时间，不读一个字节）没有意义。
+    #[test]
+    fn the_verify_menu_never_offers_the_no_read_rule() {
+        let modes: Vec<ContentMode> = verify_choices().iter().map(|(mode, _, _)| *mode).collect();
+        assert_eq!(
+            modes,
+            vec![
+                ContentMode::Smart,
+                ContentMode::Binary,
+                ContentMode::Crc,
+                ContentMode::Sha
+            ]
+        );
+        assert!(!modes.contains(&ContentMode::Quick));
     }
 }

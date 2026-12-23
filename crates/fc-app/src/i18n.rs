@@ -294,6 +294,11 @@ static EN: &[(&str, &str)] = &[
     ("快速", "Fast"),
     ("校验和", "Checksum"),
     ("强校验", "Strong"),
+    ("二进制", "Binary"),
+    (
+        "整份逐字节比，不解析格式 · 最快下结论",
+        "Whole-file byte compare, no format parsing · quickest verdict",
+    ),
     (
         "逐对比内容，大小与时间只当参考 · 推荐",
         "Compare content for every pair; size & time are hints · recommended",
@@ -1368,6 +1373,15 @@ static EN: &[(&str, &str)] = &[
 
 /// 带变量的中文句子 → 英文句子骨架（整句里 `{}` 是变量位，英文里用 `{0}`、`{1}`…）。
 static EN_PATTERNS: &[(&str, &str)] = &[
+    // 右键「内容比较」的规则下拉（UX-57）。
+    (
+        "内容比较 {}：按哪一档规则读里面的文件（目录本身不算差异）",
+        "Compare contents of {0}: which rule should read the files inside (folders themselves never count as a difference)",
+    ),
+    (
+        "内容比较 {}：按哪一档规则读这一对",
+        "Compare contents of {0}: which rule should read this pair",
+    ),
     // 文件比较方式（UX-56）：工具栏那个「规则：xx」下拉。
     (
         "改的是 .{} 的默认比较方式",
