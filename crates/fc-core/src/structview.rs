@@ -91,7 +91,8 @@ pub fn table_of(kind: Kind, rows: &[FlatRow]) -> Table {
     }
 }
 
-/// 结构化视图的比较设置：主键 = 路径列（下标 1），有表头，不认容差。
+/// 结构化视图的比较设置：主键 = 路径列（下标 1），有表头，不认容差，
+/// 一格就是原样文本（`"x "` 与 `"x"` 是两个值）。
 pub fn options() -> TableOptions {
     TableOptions {
         key: Some(1),
@@ -99,6 +100,7 @@ pub fn options() -> TableOptions {
         has_header: true,
         ignore_case: false,
         map: Vec::new(),
+        exact_text: true,
     }
 }
 
@@ -526,6 +528,8 @@ pub fn html_rows(bytes: &[u8]) -> Result<Rows, String> {
         "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
         "source", "track", "wbr",
     ];
+    // 带 BOM 的 HTML 一样常见：那条 `\u{feff}` 会变成一个文本节点，白算一处差异。
+    let bytes = strip_bom(bytes);
     let text = String::from_utf8_lossy(bytes);
     let mut out = Rows::default();
     if text.contains('\u{fffd}') {
@@ -789,8 +793,20 @@ pub fn patch_values(
     }
 }
 
+/// 去掉开头的 UTF-8 BOM（有人存了两遍，那就去两遍 —— 反正 BOM 不承载内容）。
+fn strip_bom(mut bytes: &[u8]) -> &[u8] {
+    const BOM: &[u8] = &[0xef, 0xbb, 0xbf];
+    while let Some(rest) = bytes.strip_prefix(BOM) {
+        bytes = rest;
+    }
+    bytes
+}
+
 /// 单个 JSON 文档摊平成行。语法错就返回人能读懂的位置说明。
 pub fn json_rows(bytes: &[u8]) -> Result<JsonSide, String> {
+    // 带 UTF-8 BOM 的文件（Windows 上的记事本、PowerShell 默认就这么存）以前在这里
+    // 直接解析失败、整份退回文本视图，于是「内容一样、只是多三字节 BOM」也报差异。
+    let bytes = strip_bom(bytes);
     let text = String::from_utf8_lossy(bytes);
     let mut parser = Parser {
         src: &text,
@@ -889,7 +905,7 @@ impl Parser<'_> {
                     label: label.to_string(),
                     path: path.to_string(),
                     kind: "字符串".to_string(),
-                    value: inner,
+                    value: readable_string(&inner),
                     span: (start, end),
                 });
                 Ok(())
@@ -941,7 +957,9 @@ impl Parser<'_> {
                 None => return Err(self.error("对象没有闭合的 }")),
             }
             let key_start = self.pos;
-            let key = self.string_literal()?;
+            // 键也按语义写法归一：`"\u540d\u79f0"` 和 `"名称"` 是同一个键，
+            // 否则路径一对不上，整支都被算成「仅左 / 仅右」。
+            let key = readable_string(&self.string_literal()?);
             let key_end = self.pos;
             self.skip_ws();
             if self.peek() != Some(b':') {
@@ -1071,6 +1089,81 @@ impl Parser<'_> {
             return Err(self.error("这里应该有一个值"));
         }
         Ok(self.src[start..self.pos].to_string())
+    }
+}
+
+/// 把字符串字面量里的**不影响含义**的转义写成原字符（`\u4e2d` → `中`、`\/` → `/`）。
+///
+/// 只解这两种：JSON 允许同一段文本用不同写法表示，用户说「属性值相同就没有差异」，
+/// 那么 `"x\/y"` 和 `"x/y"` 必须判成同一格。`\"`、`\\` 和 `\n` 这类留着原文 ——
+/// 编辑器改的就是这一段文本，真解出来反而让人不知道该写什么（控制字符还会把网格撑坏）。
+fn readable_string(inner: &str) -> String {
+    if !inner.contains('\\') {
+        return inner.to_string();
+    }
+    let bytes = inner.as_bytes();
+    let mut out = String::with_capacity(inner.len());
+    let mut at = 0usize;
+    while at < bytes.len() {
+        if bytes[at] != b'\\' || at + 1 >= bytes.len() {
+            let ch = inner[at..].chars().next().unwrap_or('\\');
+            out.push(ch);
+            at += ch.len_utf8();
+            continue;
+        }
+        match bytes[at + 1] {
+            b'/' => {
+                out.push('/');
+                at += 2;
+            }
+            b'u' => match json_unicode_escape(inner, at) {
+                Some((ch, next)) => {
+                    out.push(ch);
+                    at = next;
+                }
+                None => {
+                    out.push('\\');
+                    at += 1;
+                }
+            },
+            _ => {
+                out.push('\\');
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+/// `inner[at..]` 以 `\uXXXX`（可能配上一对代理）开头时解出一个字符，返回（字符, 下一个位置）。
+fn json_unicode_escape(inner: &str, at: usize) -> Option<(char, usize)> {
+    let bytes = inner.as_bytes();
+    let hex = |start: usize| -> Option<u32> {
+        let part = inner.get(start..start + 4)?;
+        if !part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(part, 16).ok()
+    };
+    let first = hex(at + 2)?;
+    // 高代理后面紧跟一个 `\uXXXX` 低代理：两个码元拼成一个字符。
+    if (0xd800..0xdc00).contains(&first) {
+        if bytes.get(at + 6) == Some(&b'\\') && bytes.get(at + 7) == Some(&b'u') {
+            if let Some(second) = hex(at + 8) {
+                if (0xdc00..0xe000).contains(&second) {
+                    let code = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+                    if let Some(ch) = char::from_u32(code) {
+                        return Some((ch, at + 12));
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    match char::from_u32(first) {
+        // 控制字符（`\u0009` 之类）留着原样，网格一格一行。
+        Some(ch) if !ch.is_control() => Some((ch, at + 6)),
+        _ => None,
     }
 }
 

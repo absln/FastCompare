@@ -1488,6 +1488,7 @@ fn table_options(cli: &Cli) -> fc_core::table::TableOptions {
             .as_deref()
             .map(fc_core::table::parse_column_map)
             .unwrap_or_default(),
+        exact_text: false,
     }
 }
 

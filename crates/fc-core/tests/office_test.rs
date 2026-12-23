@@ -268,6 +268,7 @@ fn xlsx_rows_pair_by_key_with_tolerance() {
             has_header: true,
             ignore_case: false,
             map: Vec::new(),
+            exact_text: false,
         },
     );
     assert_eq!(exact.same, 1, "键 2 那一行完全一样");
@@ -283,6 +284,7 @@ fn xlsx_rows_pair_by_key_with_tolerance() {
             has_header: true,
             ignore_case: false,
             map: Vec::new(),
+            exact_text: false,
         },
     );
     assert_eq!(loose.same, 2, "容差 0.01 下两行都算相同");

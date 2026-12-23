@@ -388,6 +388,7 @@ pub fn table_view(
         has_header: true,
         ignore_case: opts.ignore_case,
         map: mode.map.clone(),
+        exact_text: false,
     };
     let table_diff = fc_core::table::compare(&left_table, &right_table, &table_opts);
     let (left_aligned, right_aligned) =
@@ -469,6 +470,7 @@ pub fn table_grid_sides(
         has_header: true,
         ignore_case: opts.ignore_case,
         map: mode.map.clone(),
+        exact_text: false,
     };
     let table_diff = fc_core::table::compare(&left_table, &right_table, &table_opts);
     let summary = table_summary(&left_sheet, &right_sheet, right_matched, mode, &table_diff);
@@ -632,6 +634,7 @@ pub fn sheet_counts(
         has_header: true,
         ignore_case,
         map: mode.map.clone(),
+        exact_text: false,
     };
     let mut out = Vec::new();
     for (ix, (name, mut left_table)) in left_sheets.into_iter().enumerate() {

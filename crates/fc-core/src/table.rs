@@ -288,6 +288,11 @@ pub struct TableOptions {
     /// 用户指定的列映射（左列, 右列，0 起）。空 = 自动：有表头按表头名配，否则按位置。
     /// 表头被改过名（`金额` ↔ `Amount`）时自动配不上，就靠这一条手工指。
     pub map: Vec<(usize, usize)>,
+    /// 单元格按**原样**比，不去首尾空白（`UX-58`）。
+    ///
+    /// 表格 / CSV 里首尾空格多半是排版噪音，去掉再比（默认）；但结构化视图的一格就是
+    /// 一个 JSON / HTML 属性值，`"x "` 和 `"x"` 本来就是两个值，不能糊在一起。
+    pub exact_text: bool,
 }
 
 impl Default for TableOptions {
@@ -298,6 +303,7 @@ impl Default for TableOptions {
             has_header: true,
             ignore_case: false,
             map: Vec::new(),
+            exact_text: false,
         }
     }
 }
@@ -479,8 +485,14 @@ fn split_address(address: &str) -> (u32, u32) {
 }
 
 /// 一格的判等：先看数值，数值都在容差内算相同；否则按文本比。
-fn cell_kind(left: &str, right: &str, tolerance: f64) -> (CellKind, Option<f64>) {
-    let (l, r) = (left.trim(), right.trim());
+///
+/// `exact_text` 为真时连首尾空白一起比（结构化视图的值就是原样文本）。
+fn cell_kind(left: &str, right: &str, tolerance: f64, exact_text: bool) -> (CellKind, Option<f64>) {
+    let (l, r) = if exact_text {
+        (left, right)
+    } else {
+        (left.trim(), right.trim())
+    };
     if let (Some(a), Some(b)) = (number_of(l), number_of(r)) {
         let delta = (a - b).abs();
         if delta == 0.0 {
@@ -695,7 +707,7 @@ pub fn compare(left: &Table, right: &Table, opts: &TableOptions) -> TableDiff {
             );
             let kind = match (left_col, right_col) {
                 (Some(_), Some(_)) => {
-                    let (kind, _) = cell_kind(&l, &r, opts.tolerance);
+                    let (kind, _) = cell_kind(&l, &r, opts.tolerance, opts.exact_text);
                     if kind == CellKind::WithinTolerance {
                         diff.within_tolerance += 1;
                     }
