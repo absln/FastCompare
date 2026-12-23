@@ -67,6 +67,12 @@ pwsh -File .\scripts\release.ps1 -Platform macos-arm64   -Archive zip -Target aa
   “Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.”。
   所以两条 mac 腿都跑在 `macos-15-intel` 上，arm64 靠 `-Target aarch64-apple-darwin` 交叉编译；
   `ci.yml` 的 mac 腿同理写死 `macos-15-intel`。
+- **两条 mac 腿必须串行，不能并排排队（2026-12 实测）**：本账户同一时刻只给一台 macOS runner，
+  两条腿并排时先到的那台跑起来、后到的那条排满 15 分钟被置 `cancelled`，整个 run 连带
+  `publish` 一起跳过（v0.1.13 第一次就这么丢了 macos-arm64）。所以 `release.yml` 里 mac 不再进
+  `build` 矩阵，而是单独的 `build-mac` 作业：一台 Intel 机器上先出 x64、再出 arm64，两包合成
+  一个 artifact；`publish` 的 `needs` 是 `[build, build-mac]`。重发同版本时要等上一台 mac runner
+  真的释放了再打 tag，否则新作业照样在队列里等满 15 分钟。
 - **同一个版本可以反复跑**：`dist/` 不清空，各平台的包与 `.sha256` 累积并存；
   每次跑都会重出清单，`make-manifest.mjs` 把 `dist/` 里本版本的所有资产一次收全，
   所以清单天然带多条 `assets`，客户端按平台串自己挑。
@@ -79,7 +85,7 @@ pwsh -File .\scripts\release.ps1 -Platform macos-arm64   -Archive zip -Target aa
 | 仓库 | 平台 |
 | --- | --- |
 | DbGlass | windows-x64、windows-arm64、linux-x64、linux-arm64（UPX + CNB 镜像） |
-| FastCompare | windows-x64、windows-arm64、linux-x64、linux-arm64、macos-x64、macos-arm64（Linux 腿需 apt 装 GTK/Wayland/X11，见 `release.yml`；两条 mac 腿都在 `macos-15-intel` 上，arm64 是交叉编译） |
+| FastCompare | windows-x64、windows-arm64、linux-x64、linux-arm64、macos-x64、macos-arm64（Linux 腿需 apt 装 GTK/Wayland/X11，见 `release.yml`；mac 两个包由同一个 `build-mac` 作业在 `macos-15-intel` 上串行出，arm64 是交叉编译） |
 | MarkDocs | win64、win64-arm64、linux-x64、linux-arm64（资产名仍沿用历史串 `win64`，`win64-arm64` 靠「平台串后紧跟扩展名」与 x64 区分） |
 
 加一条平台 = 矩阵里加一行 + 在那个 runner 上装好系统依赖，脚本不用改。
