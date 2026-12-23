@@ -426,18 +426,21 @@ mod tests {
     }
 
     #[test]
-    fn bang_is_just_a_literal_character() {
-        // UX-26：过滤只有「命中即排除」，`!` 不再取反、也不再放回。
-        assert!(keeps("!*.md", "README.md", false), "带 ! 的规则不该反转");
+    fn bang_means_explicit_exclude_like_the_default() {
+        // UX-61：`!` 是「明确排除」，和不写前缀一个意思（`#` 才是关掉、`+` 才是包含）。
+        assert!(!keeps("!*.md", "README.md", false));
         assert!(keeps("!*.md", "main.rs", false));
-        // 真的是名字以 `!` 开头才命中：照样排除，没有「放回」。
-        assert!(!keeps("!*.md", "!note.md", false));
-        assert!(keeps("!note.md", "note.md", false));
-        assert!(!keeps("!note.md", "!note.md", false));
-        // 组合起来也一样：命中任意一条就是排除。
+        // 名字真的以 `!` 开头也能排除：`!` 只说口径，不当字面字符。
+        assert!(!keeps("!note.md", "note.md", false));
+        // 组合起来也一样：命中任意一条排除就是排除；`+` 才反过来留。
         assert!(!keeps("*.rs !main.rs", "main.rs", false));
         assert!(!keeps("*.rs !main.rs", "lib.rs", false));
         assert!(keeps("*.rs !main.rs", "README.md", false));
+        // 三档：排除 / 包含 / 关掉。
+        assert!(keeps("+*.rs", "main.rs", false));
+        assert!(!keeps("+*.rs", "main.c", false));
+        assert!(keeps("+*.rs #*.rs !test_*.rs", "main.rs", false));
+        assert!(!keeps("+*.rs #*.rs !test_*.rs", "test_main.rs", false));
     }
 
     fn file(left: Option<u64>, right: Option<u64>, mtime: Option<i64>) -> TreeRow {

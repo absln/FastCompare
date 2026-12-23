@@ -1,16 +1,30 @@
 //! 过滤框的通配语法：`*`、`?`、`**`、行首 `/` 锚定、行尾 `/` 只匹配目录。
 //!
-//! 只有一种读法：**写出来的模式就是「排除」**，命中就藏起来（UX-26 统一口径）。
-//! 不提供 `!` 取反，也不提供「只看匹配」白名单——`!` 按字面字符匹配，写 `!*.md`
-//! 只会藏掉名字以 `!` 开头、`.md` 结尾的文件。不写任何规则 = 不过滤。
-//! 过滤框里一行一条规则，空格或逗号分隔也认；只看规则本身，不读磁盘上的 `.gitignore`。
+//! 一行一条规则，每条规则有三种口径（UX-61）：
+//! - 不写前缀 = **排除**（老写法，命中就藏起来）；
+//! - `!` 开头 = 同样排除（写清楚「这条是排除」用）；
+//! - `+` 开头 = **包含**：只要写了任意一条 `+`，文件就必须命中其中一条才留下
+//!   （白名单），目录照旧留着好让树能下去；
+//! - `#` 开头 = **不生效**（临时关掉一条规则，不必删掉它）。
+//!
+//! 空格或逗号分隔也认；只看规则本身，不读磁盘上的 `.gitignore`。
 //!
 //! 这套规则同时给两个人用：界面拿它藏行，引擎拿它算目录结论（UX-38）——
 //! 被排除的条目既不显示、也不参与父目录「是不是相同」的判定。
 
+/// 一条规则的口径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// 命中就藏起来。
+    Exclude,
+    /// 白名单：写了一条 `+` 之后，没命中任何 `+` 的文件都不显示。
+    Include,
+}
+
 /// 一条规则。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Rule {
+    kind: Kind,
     dir_only: bool,
     anchored: bool,
     /// 已经按 `/` 切好的各段，小写。
@@ -21,15 +35,30 @@ struct Rule {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Patterns {
     rules: Vec<Rule>,
+    /// 有没有 `+` 规则：有就按白名单走（文件必须命中一条才留下）。
+    include: bool,
 }
 
 impl Patterns {
     pub fn parse(text: &str) -> Self {
         let mut rules = Vec::new();
+        let mut include = false;
         for raw in text.split([' ', ',', ';', '\t', '\n']) {
             let mut token = raw.trim();
             if token.is_empty() || token == "/" {
                 continue;
+            }
+            let mut kind = Kind::Exclude;
+            if let Some(rest) = token.strip_prefix('#') {
+                // 关掉的一条：整个跳过（但别把 `#` 当路径的一部分）。
+                let _ = rest;
+                continue;
+            }
+            if let Some(rest) = token.strip_prefix('+') {
+                kind = Kind::Include;
+                token = rest;
+            } else if let Some(rest) = token.strip_prefix('!') {
+                token = rest;
             }
             let mut anchored = false;
             if let Some(rest) = token.strip_prefix('/') {
@@ -50,20 +79,28 @@ impl Patterns {
             if segments.is_empty() {
                 continue;
             }
+            if kind == Kind::Include {
+                include = true;
+            }
             rules.push(Rule {
+                kind,
                 dir_only,
                 anchored,
                 segments,
             });
         }
-        Self { rules }
+        Self { rules, include }
     }
 
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
 
-    /// 命中任意一条规则就排除（藏起来）；没写规则、或哪条都没命中就留下。
+    /// 这条路径要不要留下。
+    ///
+    /// 口径：先看白名单（有 `+` 规则时，文件必须命中一条），再看排除（命中任一条
+    /// 就藏起来）。目录永远留着——目录被藏掉，引擎就不会往下走，`+*.rs` 这种
+    /// 「只看源码」的写法会把整个树都读不到。
     ///
     /// 这条函数在扫描 / 建行里是**每个条目都要过一遍**的热路径（几十万条目 ×
     /// 十几条规则），所以不切分、不转小写、不分配：先用「规则的最后一段必须对上
@@ -76,18 +113,20 @@ impl Patterns {
             .rsplit(['/', '\\'])
             .find(|seg| !seg.is_empty())
             .unwrap_or(rel);
+        // 白名单：目录不算（否则整棵树都进不去），文件必须命中一条 `+`。
+        if self.include && !is_dir {
+            let hit = self.rules.iter().any(|rule| {
+                rule.kind == Kind::Include && rule.hits_if(rule_precheck(rule, is_dir, name), rel)
+            });
+            if !hit {
+                return false;
+            }
+        }
         for rule in &self.rules {
-            if rule.dir_only && !is_dir {
+            if rule.kind != Kind::Exclude {
                 continue;
             }
-            let Some(last) = rule.segments.last() else {
-                continue;
-            };
-            // 规则要吃掉整条路径，最后一段必然对上「条目自己的名字」。
-            if last != "**" && !segment_match_ci(last, name) {
-                continue;
-            }
-            if rule.hits(rel) {
+            if rule.hits_if(rule_precheck(rule, is_dir, name), rel) {
                 return false;
             }
         }
@@ -95,7 +134,23 @@ impl Patterns {
     }
 }
 
+/// 预筛：规则的 `dir_only` 与「最后一段必须对上名字」，对不上就不用往下算。
+fn rule_precheck(rule: &Rule, is_dir: bool, name: &str) -> bool {
+    if rule.dir_only && !is_dir {
+        return false;
+    }
+    match rule.segments.last() {
+        Some(last) => last == "**" || segment_match_ci(last, name),
+        None => false,
+    }
+}
+
 impl Rule {
+    /// 预筛通过之后再算「整条路径命中没有」。
+    fn hits_if(&self, prechecked: bool, rel: &str) -> bool {
+        prechecked && self.hits(rel)
+    }
+
     fn hits(&self, rel: &str) -> bool {
         let path: Vec<&str> = rel
             .split(['/', '\\'])
@@ -248,18 +303,36 @@ mod tests {
         assert!(keeps("target/", "target", false));
     }
 
+    /// UX-61：前缀决定这条规则的三种口径 —— 不写 / `!` = 排除，`+` = 包含，
+    /// `#` = 这一条先关掉。
     #[test]
-    fn bang_is_just_a_literal_character() {
-        // UX-26：过滤只有「命中即排除」，`!` 不再取反、也不再放回。
-        assert!(keeps("!*.md", "README.md", false), "带 ! 的规则不该反转");
-        assert!(keeps("!*.md", "main.rs", false));
-        // 真的是名字以 `!` 开头才命中：照样排除，没有「放回」。
-        assert!(!keeps("!*.md", "!note.md", false));
-        assert!(keeps("!note.md", "note.md", false));
-        assert!(!keeps("!note.md", "!note.md", false));
-        // 组合起来也一样：命中任意一条就是排除。
+    fn a_rule_prefix_picks_exclude_include_or_off() {
+        // 不写前缀就是排除（老写法照旧）。
+        assert!(!keeps("*.md", "README.md", false));
+        // `!` 写清楚也是排除，效果一样。
+        assert!(!keeps("!*.md", "README.md", false));
+        assert!(!keeps("!note.md", "note.md", false));
         assert!(!keeps("*.rs !main.rs", "main.rs", false));
         assert!(!keeps("*.rs !main.rs", "lib.rs", false));
         assert!(keeps("*.rs !main.rs", "README.md", false));
+        // `#` 关掉一条：写什么都当没写（`#` 要紧贴规则，空一格就成了另一条规则）。
+        assert!(keeps("#*.md", "README.md", false));
+        assert!(keeps("#target/", "target", true));
+        assert!(Patterns::parse("#*.md").is_empty());
+    }
+
+    /// `+` 是白名单：文件必须命中一条 `+` 才留下，目录照旧留着好让树能下去。
+    #[test]
+    fn include_rules_keep_only_what_they_match() {
+        assert!(keeps("+*.rs", "src/main.rs", false));
+        assert!(!keeps("+*.rs", "src/main.c", false));
+        assert!(keeps("+*.rs", "src", true), "目录不能用白名单挡掉");
+        // 白名单里还能再排除掉几条。
+        assert!(!keeps("+*.rs !test_*.rs", "src/test_main.rs", false));
+        assert!(keeps("+*.rs !test_*.rs", "src/main.rs", false));
+        // 两条 `+` 是「或」：命中任一就留下。
+        assert!(keeps("+*.rs\n+*.md", "README.md", false));
+        assert!(keeps("+*.rs\n+*.md", "src/main.rs", false));
+        assert!(!keeps("+*.rs\n+*.md", "build.sh", false));
     }
 }

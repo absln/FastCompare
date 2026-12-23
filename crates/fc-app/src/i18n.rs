@@ -172,6 +172,42 @@ fn fill(zh_pat: &str, en_pat: &str, text: &str) -> Option<String> {
 
 /// 中文原句 → 英文（查表用；整句固定、不带变量的都放这里）。
 static EN: &[(&str, &str)] = &[
+    // ---- 三态过滤与删除确认（UX-61） ----
+    ("不生效", "Off"),
+    ("排", "Ex"),
+    ("含", "In"),
+    ("无", "Off"),
+    ("包含", "Include"),
+    ("形状", "Shape"),
+    ("口径", "Rule"),
+    ("整条路径", "Full path"),
+    ("只要名字", "Name only"),
+    ("按扩展名", "By extension"),
+    ("加入过滤", "Add filter"),
+    ("加入过滤…", "Add to filter…"),
+    ("选为比较项", "Pick for compare"),
+    ("重命名…", "Rename…"),
+    ("新建文件夹…", "New folder…"),
+    ("删到回收站", "Move to trash"),
+    (
+        "从系统回收站还能捞回来；Ctrl+Z 不生效",
+        "Recoverable from the system trash; Ctrl+Z does not apply",
+    ),
+    ("直接删除", "Delete directly"),
+    (
+        "先备份到临时槽，Ctrl+Z 可以撤回",
+        "Backs up to a temp slot first, so Ctrl+Z can bring it back",
+    ),
+    (
+        "连被过滤掉的文件一起删（整个目录一起没）",
+        "Also delete files hidden by the filter (the whole folder goes)",
+    ),
+    ("删除归档内的项", "Delete items in the archive"),
+    ("这一侧还没有目录", "This side has no folder yet"),
+    (
+        "这个目录里没有可删的文件（都被过滤掉了）",
+        "Nothing to delete in this folder (everything is filtered out)",
+    ),
     // ---- 窗口 / 外壳 ----
     ("快速比较", "Fast Compare"),
     ("文件与目录比较", "File & Folder Compare"),
@@ -430,8 +466,8 @@ static EN: &[(&str, &str)] = &[
         "↑ / ↓ (Shift to extend, Ctrl+A for all)",
     ),
     (
-        "↑↓ 换行 · ←→ 走光标 · Enter 换行 · Ctrl+Enter / Esc 关闭 · 命中即排除（不支持 ! 取反）· 支持 size>1M、newer:7d、older:30d · 右键「排除」自动加一行",
-        "↑↓ change line · ←→ move caret · Enter new line · Ctrl+Enter / Esc close · matches are excluded (no ! negation) · supports size>1M, newer:7d, older:30d · right-click Exclude appends a line",
+        "↑↓ 换行 · ←→ 走光标 · Enter 换行 · Ctrl+Enter / Esc 关闭 · 行首三档：排 / 含（+）/ 无（#），点小标记切换 · 支持 size>1M、newer:7d、older:30d",
+        "↑↓ change line · ←→ move caret · Enter new line · Ctrl+Enter / Esc close · three grades at the start of a line: Ex / In (+) / Off (#), click the badge to switch · supports size>1M, newer:7d, older:30d",
     ),
     ("⇤ 首段", "⇤ First block"),
     ("+ 新增一行", "+ Add a line"),
@@ -1373,6 +1409,28 @@ static EN: &[(&str, &str)] = &[
 
 /// 带变量的中文句子 → 英文句子骨架（整句里 `{}` 是变量位，英文里用 `{0}`、`{1}`…）。
 static EN_PATTERNS: &[(&str, &str)] = &[
+    // 三态过滤与合并后的删除确认（UX-61）。
+    ("删除这 {} 项…", "Delete these {0} items…"),
+    ("删除{}这 {} 项？", "Delete these {0} {1} items?"),
+    ("删除{}这一项？", "Delete this item in the {0}?"),
+    ("删除{}这个目录…", "Delete this folder in the {0}…"),
+    ("删除{}这份…", "Delete this copy in the {0}…"),
+    ("加入过滤（这 {} 项）…", "Add to filter (these {0} items)…"),
+    ("加入过滤：{}", "Add to filter: {0}"),
+    ("将写入：{}", "Will write: {0}"),
+    ("已给{}加入过滤：{}", "Added to the {0} filter: {1}"),
+    ("第 {} 条规则改成「{}」", "Rule {0} is now “{1}”"),
+    (
+        "在资源管理器中打开{}目录",
+        "Open the {0} folder in the file manager",
+    ),
+    ("复制{}到{}", "Copy{0} to the {1}"),
+    ("移动{}到{}", "Move{0} to the {1}"),
+    ("{} 等 {} 项", "{0} and {1} items"),
+    (" {} 项", " {0} items"),
+    ("{} 项", "{0} items"),
+    ("与「{}」比较", "Compare with “{0}”"),
+    ("没有可删的项：{}", "Nothing to delete: {0}"),
     // 点目录表头排序（UX-60）。
     ("按{}排{}", "Sort by {0} ({1})"),
     // 右键「内容比较」的规则下拉（UX-57）。
@@ -2514,7 +2572,7 @@ mod tests {
             missing.is_empty(),
             "缺英文的模板 {} 条：{:?}",
             missing.len(),
-            &missing[..missing.len().min(8)]
+            &missing[..missing.len().min(12)]
         );
     }
 }

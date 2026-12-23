@@ -383,7 +383,7 @@ fn sort_rows(rows: &mut [TreeRow], sort: (SortKey, bool)) {
         })
         .map(|(parent, list)| (parent.clone(), list.clone()))
         .collect();
-    orphans.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    orphans.sort_by_key(|(parent, _)| parent.to_lowercase());
     while let Some(ix) = stack.pop() {
         if seen[ix] {
             continue;
@@ -410,8 +410,8 @@ fn sort_rows(rows: &mut [TreeRow], sort: (SortKey, bool)) {
         }
     }
     // 兜底：谁都没铺到的行（父目录既不在屏幕上、也没进 orphans）照原顺序接在最后。
-    for ix in 0..rows.len() {
-        if !seen[ix] {
+    for (ix, hit) in seen.iter().enumerate() {
+        if !hit {
             order.push(ix);
         }
     }
@@ -1128,6 +1128,8 @@ struct Menu {
     side: Side,
     /// 点击的那一侧到底有没有这个东西（只有一侧才有的行，另一侧是空的）。
     present: bool,
+    /// 点在列表空白处（不是某一行）：菜单只给「新建 / 打开这一侧」这类全局项（UX-61）。
+    blank: bool,
 }
 
 /// 右键「内容比较」之后先弹的「按哪一档规则读」（UX-57）。
@@ -1142,6 +1144,109 @@ struct VerifyMenu {
     is_dir: bool,
 }
 
+/// 一条过滤规则的口径（UX-61）：排除 / 包含 / 先关掉。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RuleKind {
+    Exclude,
+    Include,
+    Off,
+}
+
+impl RuleKind {
+    /// 行首前缀：排除不写（老写法），包含 `+`，关掉 `#`。
+    fn prefix(self) -> &'static str {
+        match self {
+            RuleKind::Exclude => "",
+            RuleKind::Include => "+",
+            RuleKind::Off => "#",
+        }
+    }
+
+    /// 规则框里那枚小标记上的字。
+    fn badge(self) -> &'static str {
+        match self {
+            RuleKind::Exclude => trs("排"),
+            RuleKind::Include => trs("含"),
+            RuleKind::Off => trs("无"),
+        }
+    }
+
+    /// 点一下换下一档：排除 → 包含 → 无 → 排除。
+    fn next(self) -> Self {
+        match self {
+            RuleKind::Exclude => RuleKind::Include,
+            RuleKind::Include => RuleKind::Off,
+            RuleKind::Off => RuleKind::Exclude,
+        }
+    }
+}
+
+/// 读一行规则的口径（只看行首那一个字符）。
+fn rule_kind_of(line: &str) -> RuleKind {
+    let line = line.trim_start();
+    if line.starts_with('+') {
+        RuleKind::Include
+    } else if line.starts_with('#') {
+        RuleKind::Off
+    } else {
+        RuleKind::Exclude
+    }
+}
+
+/// 把一行规则改成指定口径（先剥掉旧前缀，再按新口径加）。
+fn rule_with_kind(line: &str, kind: RuleKind) -> String {
+    let body = line.trim_start();
+    let body = body
+        .strip_prefix('+')
+        .or_else(|| body.strip_prefix('#'))
+        .or_else(|| body.strip_prefix('!'))
+        .unwrap_or(body);
+    format!("{}{}", kind.prefix(), body)
+}
+
+/// 删除确认框（UX-61）：右键只剩一个「删除…」，进来一次问清三件事。
+///
+/// 两个删除口径是互斥的：进回收站（跨重启可捞回，不吃 Ctrl+Z）或直接删（靠应用自己
+/// 的备份槽，Ctrl+Z 能恢复）。目录还能选「连被过滤掉的文件一起删」。
+#[derive(Clone)]
+struct DeleteConfirm {
+    x: f32,
+    y: f32,
+    rels: Vec<String>,
+    side: Side,
+    /// 这批里有目录：才有「含过滤项」这一问。
+    has_dir: bool,
+    /// 进回收站（true）还是直接删（false）。
+    to_recycle: bool,
+    /// 目录删除时是否把过滤掉的文件也一起删（默认是，整棵子树没了就是没了）。
+    with_filtered: bool,
+}
+
+/// 「加入过滤」确认框里可选的三形状（文件三种、目录两种）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FilterShape {
+    /// 整条相对路径 / 完整文件名。
+    Full,
+    /// 只写名字（`a.txt` 这样在任意层都命中）。
+    Name,
+    /// `*.扩展名`（只有文件有）。
+    Ext,
+}
+
+/// 「加入过滤…」确认框（UX-61）：右键菜单不再直接塞一条规则，先问一句形状与口径。
+#[derive(Clone)]
+struct FilterPick {
+    /// 菜单弹出的位置，确认框照着这个位置摆。
+    x: f32,
+    y: f32,
+    /// 这次要加规则的路径（可能是一批）。
+    rels: Vec<String>,
+    /// 名字筛选用的、这些路径的侧（只影响状态行措辞）。
+    side: Side,
+    shape: FilterShape,
+    kind: RuleKind,
+}
+
 /// 右键菜单上的动作。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
@@ -1152,7 +1257,6 @@ enum MenuAction {
     MoveToRight,
     MoveToLeft,
     Delete,
-    Recycle,
     Rename,
     NewFolder,
     CopyPath,
@@ -1801,6 +1905,10 @@ struct Fcmp {
     pin_pick: Option<(Side, usize)>,
     /// 目录表格的排序：按哪一列、什么方向。点表头换列 / 再点同一列表头翻方向。
     dir_sort: (SortKey, bool),
+    /// 正在等的「加入过滤」确认框（UX-61）：右键点了之后先问一句按哪种形状加。
+    filter_pick: Option<FilterPick>,
+    /// 正在等的删除确认框（UX-61）：回收站 / 直接删 / 含过滤项在这儿选。
+    delete_confirm: Option<DeleteConfirm>,
     /// 目录列表的扁平视图：不展开树，把所有文件按相对路径铺成一列（BC 的 Flat View）。
     flat: bool,
     /// 后台扫描已经数到多少项（扫描 / 校验进度，状态行用它显示「还活着」）。
@@ -1892,6 +2000,8 @@ struct Fcmp {
     /// 过滤弹层每一行文字在窗口里的位置：渲染时由 canvas 记下，
     /// 鼠标点进某一行就能把光标落到点中的那个字符上（而不是永远跳到行尾）。
     filter_row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    /// 目录列表那一块的实际矩形（右键点空白处要用它换算「点到第几行之后了」）。
+    dir_list_box: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// 目录行的写操作与撤销栈。
     ops: Ops,
     /// 预览面板；Esc 关闭。
@@ -2200,6 +2310,8 @@ impl Fcmp {
             pins: Vec::new(),
             pin_pick: None,
             dir_sort: (SortKey::Name, true),
+            filter_pick: None,
+            delete_confirm: None,
             flat: false,
             scan_progress: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             cancel_scan: None,
@@ -2244,6 +2356,7 @@ impl Fcmp {
             filter_anchor: None,
             filter_drag: false,
             filter_row_bounds: Rc::new(RefCell::new(Vec::new())),
+            dir_list_box: Rc::new(Cell::new(None)),
             ops: Ops::persistent(),
             preview: None,
             hex_start: 0,
@@ -3607,15 +3720,18 @@ impl Fcmp {
             .text_xs()
             .text_color(rgb(if empty { DIM } else { FG }))
             .cursor_text()
-            // 有规则时在左边挂一枚小标记：过滤只有「排除」一种读法（UX-26）。
+            // 有规则时在左边挂一枚小标记：有 `+` 规则就是白名单（包含），否则是排除。
             .when(!empty, |this| {
+                let include = rules
+                    .iter()
+                    .any(|line| rule_kind_of(line) == RuleKind::Include);
                 this.child(
                     div()
                         .px_1()
                         .rounded_sm()
-                        .bg(rgb(0x4a2a24))
-                        .text_color(rgb(0xf0a08a))
-                        .child(tr("排除")),
+                        .bg(rgb(if include { 0x1e3a2f } else { 0x4a2a24 }))
+                        .text_color(rgb(if include { 0x7fd6a2 } else { 0xf0a08a }))
+                        .child(if include { tr("包含") } else { tr("排除") }),
                 )
             })
             .child(
@@ -3883,6 +3999,38 @@ impl Fcmp {
                             }
                         }),
                     )
+                    // 行首那枚小标记：点一下换口径（排 → 含 → 无），规则框里就能看出
+                    // 这一条是排除、白名单还是先关掉（UX-61）。
+                    .child({
+                        let kind = rule_kind_of(line);
+                        div()
+                            .id(SharedString::from(format!("filter-kind-{ix}")))
+                            .flex_shrink_0()
+                            .w(px(16.0))
+                            .mr_1()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(match kind {
+                                RuleKind::Exclude => 0x4a2a24,
+                                RuleKind::Include => 0x1e3a2f,
+                                RuleKind::Off => 0x2a2f38,
+                            }))
+                            .text_color(rgb(match kind {
+                                RuleKind::Exclude => 0xf0a08a,
+                                RuleKind::Include => 0x7fd6a2,
+                                RuleKind::Off => DIM,
+                            }))
+                            .child(kind.badge())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _event, window, cx| {
+                                    cx.stop_propagation();
+                                    this.set_rule_kind(ix, cx);
+                                    window.focus(&this.focus, cx);
+                                }),
+                            )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -4108,7 +4256,7 @@ impl Fcmp {
                             .text_xs()
                             .text_color(rgb(DIM))
                             .child(
-                                tr("↑↓ 换行 · ←→ 走光标 · Enter 换行 · Ctrl+Enter / Esc 关闭 · 命中即排除（不支持 ! 取反）· 支持 size>1M、newer:7d、older:30d · 右键「排除」自动加一行"),
+                                tr("↑↓ 换行 · ←→ 走光标 · Enter 换行 · Ctrl+Enter / Esc 关闭 · 行首三档：排 / 含（+）/ 无（#），点小标记切换 · 支持 size>1M、newer:7d、older:30d"),
                             ),
                     ),
             )
@@ -5201,6 +5349,63 @@ impl Fcmp {
                         // `FCMP_DEBUG_EXPAND=all`：进界面就全部展开，截图用。
                         if std::env::var("FCMP_DEBUG_EXPAND").is_ok() {
                             this.expand_all(cx);
+                        }
+                        // `FCMP_DEBUG_RULES=+*.rs|#*.md`：进界面就把过滤规则换成这几条（`|` 分隔），
+                        // 验收三态过滤与「加入过滤」弹框，不用合成点击（UX-61）。
+                        if let Ok(spec) = std::env::var("FCMP_DEBUG_RULES") {
+                            this.filter_text = spec.replace('|', "\n");
+                            this.rebuild_rows();
+                            let kinds: Vec<String> = rule_lines(&this.filter_text)
+                                .iter()
+                                .map(|line| format!("{line}={:?}", rule_kind_of(line)))
+                                .collect();
+                            debug_event(&format!("rules {}", kinds.join(" ")));
+                        }
+                        // `FCMP_DEBUG_MENU=0:left`：进界面就在这一行弹右键菜单，截图用（UX-61）。
+                        if let Ok(spec) = std::env::var("FCMP_DEBUG_MENU") {
+                            let mut parts = spec.split(':');
+                            let ix: usize = parts
+                                .next()
+                                .and_then(|one| one.trim().parse().ok())
+                                .unwrap_or(0);
+                            let side = match parts.next().unwrap_or("left") {
+                                "right" => Side::Right,
+                                _ => Side::Left,
+                            };
+                            this.open_menu(ix, side, 360.0, 260.0, cx);
+                        }
+                        // `FCMP_DEBUG_PICK=1`：把「加入过滤…」确认框直接摆出来。
+                        if std::env::var("FCMP_DEBUG_PICK").is_ok() {
+                            if let Some(row) = this.rows.first().cloned() {
+                                // open_filter_pick 是从菜单里进来的，先把菜单摆上，位置也照菜单。
+                                this.menu = Some(Menu {
+                                    x: 620.0,
+                                    y: 300.0,
+                                    rel: row.rel.clone(),
+                                    is_dir: row.is_dir,
+                                    side: Side::Left,
+                                    present: true,
+                                    blank: false,
+                                });
+                                this.open_filter_pick(
+                                    vec![row.rel.clone()],
+                                    row.is_dir,
+                                    Side::Left,
+                                    cx,
+                                );
+                            }
+                        }
+                        // `FCMP_DEBUG_DELETE=1`：把删除确认框直接摆出来。
+                        if std::env::var("FCMP_DEBUG_DELETE").is_ok() {
+                            if let Some(row) = this.rows.first().cloned() {
+                                this.open_delete_confirm(
+                                    vec![row.rel.clone()],
+                                    Side::Left,
+                                    620.0,
+                                    300.0,
+                                    cx,
+                                );
+                            }
                         }
                         // `FCMP_DEBUG_SORT=size:desc`：进界面就把目录表按这一列（升/降）排，
                         // 免得为了验表头排序去合成点击（UX-60）。
@@ -13084,45 +13289,6 @@ impl Fcmp {
         cx.notify();
     }
 
-    /// 排除：把这一行（或多选整批）写成过滤框里的一条规则，目录 / 文件立刻从
-    /// 比较结果里消失；规则原文就在过滤框里，点开删掉就恢复。
-    /// 规则一律写 `/rel`（UX-21：过滤框只有「命中即排除」一种读法，不再用 `!` 取反），
-    /// 且**一行一条**：往末尾追加时另起一行，不拼在上一行后面。
-    fn exclude_rows(&mut self, rels: &[String], cx: &mut Context<Self>) {
-        let mut added = 0usize;
-        for rel in rels {
-            // 锚定根目录的整条路径；空格在过滤语法里是分隔符，用 `?`（任意单字符）顶掉，语义不变。
-            let token = format!("/{}", rel.replace('\\', "/").replace(' ', "?"));
-            let exists = self
-                .filter_text
-                .split(['\n', '\r'])
-                .map(|one| one.trim().trim_start_matches('!'))
-                .any(|one| one == token);
-            if exists {
-                continue;
-            }
-            // 一行一条：末尾是半截内容时先换行，再写这一条。
-            if !self.filter_text.is_empty() && !self.filter_text.ends_with('\n') {
-                self.filter_text.push('\n');
-            }
-            self.filter_text.push_str(&token);
-            added += 1;
-        }
-        if added == 0 {
-            self.status = tr("这些项已经被排除了").into();
-            return cx.notify();
-        }
-        // 排除是从比较结果里拿掉，不需要重新扫盘。
-        self.rebuild_rows();
-        // 这条规则也要跟着会话存下来，重启后还是排除状态。
-        self.persist();
-        self.status = trf(format!(
-            "已排除 {added} 项（过滤框里多了 {added} 条规则，点开过滤框删掉即恢复）"
-        ))
-        .into();
-        cx.notify();
-    }
-
     /// 右键「内容比较」先弹规则下拉（UX-57）：这一步只记下位置与目标，选完才去读盘。
     fn open_verify_menu(
         &mut self,
@@ -13356,6 +13522,22 @@ impl Fcmp {
             is_dir: row.is_dir,
             side,
             present,
+            blank: false,
+        });
+        cx.notify();
+    }
+
+    /// 右键点在列表空白处（UX-61）：也弹菜单，只给「这一侧的新建 / 打开目录」。
+    fn open_blank_menu(&mut self, side: Side, x: f32, y: f32, cx: &mut Context<Self>) {
+        self.selected_side = Some(side);
+        self.menu = Some(Menu {
+            x,
+            y,
+            rel: String::new(),
+            is_dir: true,
+            side,
+            present: false,
+            blank: true,
         });
         cx.notify();
     }
@@ -13375,7 +13557,9 @@ impl Fcmp {
 
         match action {
             MenuAction::Open => {
-                if menu.is_dir {
+                if menu.blank {
+                    // 空白处没有「打开」这一项，真点到也不算错。
+                } else if menu.is_dir {
                     self.toggle_dir(&rel, cx);
                 } else if let Some(index) = self.rows.iter().position(|row| row.rel == rel) {
                     self.selected = Some(rel);
@@ -13388,14 +13572,14 @@ impl Fcmp {
             MenuAction::CopyToLeft => return self.run_op(Action::CopyToLeft, cx),
             MenuAction::MoveToRight => return self.run_op(Action::MoveToRight, cx),
             MenuAction::MoveToLeft => return self.run_op(Action::MoveToLeft, cx),
-            MenuAction::Delete => return self.run_op(Action::Delete, cx),
-            MenuAction::Recycle => {
-                let rels = if self.selected.as_deref() == Some(rel.as_str()) {
+            // 删除（UX-61）：只留一个入口，进来先问「回收站 / 可撤回 / 含过滤项」。
+            MenuAction::Delete => {
+                let rels = if self.multi.len() > 1 && self.multi.iter().any(|one| one == &rel) {
                     self.batch_rels()
                 } else {
                     vec![rel.clone()]
                 };
-                return self.recycle_rows(&rels, menu.side, cx);
+                return self.open_delete_confirm(rels, menu.side, menu.x, menu.y, cx);
             }
             MenuAction::Rename => return self.open_rename(Some(menu.side), cx),
             MenuAction::NewFolder => return self.open_new_folder(Some(menu.side), cx),
@@ -13408,13 +13592,14 @@ impl Fcmp {
                 };
                 return self.copy_paths(&rels, menu.side, cx);
             }
+            // 加入过滤（UX-61）：先开确认框选形状与口径，点「加入」才写规则。
             MenuAction::Exclude => {
                 let rels = if self.multi.len() > 1 && self.multi.iter().any(|one| one == &rel) {
                     self.batch_rels()
                 } else {
                     vec![rel.clone()]
                 };
-                return self.exclude_rows(&rels, cx);
+                return self.open_filter_pick(rels, menu.is_dir, menu.side, cx);
             }
             MenuAction::VerifyContent => {
                 return self.open_verify_menu(&rel, false, menu.x, menu.y, cx);
@@ -18791,22 +18976,747 @@ impl Fcmp {
             .into_any_element()
     }
 
-    /// 目录行的右键菜单：整屏一个透明接收层负责关掉，菜单本体按坐标弹出。
+    /// 点规则行首的小标记：排除 → 包含 → 无 → 排除，改完立刻重扫并落盘（UX-61）。
+    fn set_rule_kind(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let mut lines: Vec<String> = rule_lines(&self.filter_text)
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        let Some(line) = lines.get(ix) else {
+            return;
+        };
+        let next = rule_kind_of(line).next();
+        lines[ix] = rule_with_kind(line, next);
+        self.filter_text = lines.join("\n");
+        // 光标留在这一行，接着改别的字不会被弹走。
+        let end = rule_line_span(&self.filter_text, ix).1;
+        self.filter_cursor = rule_line_col(&self.filter_text, end);
+        self.filter_anchor = None;
+        self.rebuild_rows();
+        self.persist();
+        self.status = trf(format!(
+            "第 {} 条规则改成「{}」",
+            ix + 1,
+            match next {
+                RuleKind::Exclude => tr("排除"),
+                RuleKind::Include => tr("包含"),
+                RuleKind::Off => tr("不生效"),
+            }
+        ))
+        .into();
+        cx.notify();
+    }
+
+    /// 打开删除确认框（UX-61）：右键菜单、Del 键都走这里，先问清楚再删。
+    fn open_delete_confirm(
+        &mut self,
+        rels: Vec<String>,
+        side: Side,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if rels.is_empty() {
+            return;
+        }
+        let has_dir = rels.iter().any(|rel| {
+            self.rows
+                .iter()
+                .find(|row| &row.rel == rel)
+                .map(|row| row.is_dir)
+                .unwrap_or(false)
+        });
+        self.delete_confirm = Some(DeleteConfirm {
+            x,
+            y,
+            rels,
+            side,
+            has_dir,
+            // 默认进回收站：能跨重启捞回来，最不容易出事。
+            to_recycle: true,
+            with_filtered: true,
+        });
+        cx.notify();
+    }
+
+    /// 真正执行删除：进回收站走系统回收站，直接删走备份槽（Ctrl+Z 可恢复）。
+    fn apply_delete_confirm(&mut self, cx: &mut Context<Self>) {
+        let Some(confirm) = self.delete_confirm.take() else {
+            return;
+        };
+        let mut rels = confirm.rels.clone();
+        if !confirm.with_filtered {
+            // 只删当前列表里看得见的那几项：目录本身留到最后，空的才收掉。
+            let mut narrowed: Vec<String> = Vec::new();
+            for rel in &rels {
+                let is_dir = self
+                    .rows
+                    .iter()
+                    .find(|row| &row.rel == rel)
+                    .map(|row| row.is_dir)
+                    .unwrap_or(false);
+                if !is_dir {
+                    narrowed.push(rel.clone());
+                    continue;
+                }
+                let inside: Vec<String> = self
+                    .rows
+                    .iter()
+                    .filter(|row| !row.is_dir && row.rel.starts_with(&format!("{rel}/")))
+                    .map(|row| row.rel.clone())
+                    .collect();
+                for one in inside {
+                    if !narrowed.contains(&one) {
+                        narrowed.push(one);
+                    }
+                }
+            }
+            if narrowed.is_empty() {
+                self.status = tr("这个目录里没有可删的文件（都被过滤掉了）").into();
+                cx.notify();
+                return;
+            }
+            rels = narrowed;
+        }
+        if confirm.to_recycle {
+            self.recycle_rows(&rels, confirm.side, cx);
+            return;
+        }
+        self.delete_rels(&rels, confirm.side, cx);
+    }
+
+    /// 直接删除（不进回收站）：排成一批磁盘作业，删之前先备份到临时槽，Ctrl+Z 能恢复。
+    fn delete_rels(&mut self, rels: &[String], side: Side, cx: &mut Context<Self>) {
+        let Some(base) = self.base(side) else {
+            self.status = tr("这一侧还没有目录").into();
+            cx.notify();
+            return;
+        };
+        let mut hits = Vec::new();
+        let mut errors = Vec::new();
+        for rel in rels {
+            if self.side_has(&base, rel) {
+                hits.push(rel.clone());
+            } else {
+                errors.push(rel.clone());
+            }
+        }
+        if hits.is_empty() {
+            self.status = trf(format!("没有可删的项：{}", errors.join("、"))).into();
+            cx.notify();
+            return;
+        }
+        if archive_ops::is_archive(&base) {
+            let keep = hits.first().cloned();
+            self.start_jobs(
+                vec![Job::Remove {
+                    target: base,
+                    rels: hits,
+                }],
+                tr("删除归档内的项"),
+                keep,
+                cx,
+            );
+            return;
+        }
+        let preselect = hits.first().cloned();
+        let plan = DiskPlan::new(
+            DiskKind::Delete,
+            base,
+            None,
+            hits,
+            trs("删除"),
+            preselect,
+            Vec::new(),
+        );
+        self.multi.clear();
+        self.multi_anchor = None;
+        self.start_disk_plan(plan, cx);
+    }
+
+    /// 删除确认框：两个互斥口径 + （目录才有）含过滤项，删 / 取消。
+    fn delete_confirm_overlay(&self, viewport: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
+        let Some(confirm) = self.delete_confirm.clone() else {
+            return div().into_any_element();
+        };
+        let where_ = if confirm.side == Side::Left {
+            tr("左侧")
+        } else {
+            tr("右侧")
+        };
+        let title = if confirm.rels.len() > 1 {
+            trf(format!("删除{}这 {} 项？", where_, confirm.rels.len()))
+        } else {
+            trf(format!("删除{}这一项？", where_))
+        };
+        let first = confirm.rels.first().cloned().unwrap_or_default();
+        let radio = |label: String, note: &'static str, on: bool, id: &'static str| -> AnyElement {
+            div()
+                .id(id)
+                .flex()
+                .items_start()
+                .gap_2()
+                .py_0p5()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .mt(px(2.0))
+                        .size(px(12.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgb(if on { ACCENT } else { BORDER }))
+                        .when(on, |this| this.bg(rgb(ACCENT))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(FG))
+                                .child(SharedString::from(label)),
+                        )
+                        .child(div().text_xs().text_color(rgb(DIM)).child(note)),
+                )
+                .into_any_element()
+        };
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(FG))
+                    .child(SharedString::from(title)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(SharedString::from(if confirm.rels.len() > 1 {
+                        trf(format!("{} 等 {} 项", first, confirm.rels.len()))
+                    } else {
+                        first.clone()
+                    })),
+            )
+            .child(
+                div()
+                    .id("del-opt-recycle")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            if let Some(confirm) = this.delete_confirm.as_mut() {
+                                confirm.to_recycle = true;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(radio(
+                        tr("删到回收站").to_string(),
+                        trs("从系统回收站还能捞回来；Ctrl+Z 不生效"),
+                        confirm.to_recycle,
+                        "del-radio-recycle",
+                    )),
+            )
+            .child(
+                div()
+                    .id("del-opt-direct")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            if let Some(confirm) = this.delete_confirm.as_mut() {
+                                confirm.to_recycle = false;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(radio(
+                        tr("直接删除").to_string(),
+                        trs("先备份到临时槽，Ctrl+Z 可以撤回"),
+                        !confirm.to_recycle,
+                        "del-radio-direct",
+                    )),
+            );
+        if confirm.has_dir {
+            body = body.child(
+                div()
+                    .id("del-opt-filtered")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            if let Some(confirm) = this.delete_confirm.as_mut() {
+                                confirm.with_filtered = !confirm.with_filtered;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .size(px(12.0))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(if confirm.with_filtered {
+                                ACCENT
+                            } else {
+                                BORDER
+                            }))
+                            .when(confirm.with_filtered, |this| this.bg(rgb(ACCENT))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(FG))
+                            .child(tr("连被过滤掉的文件一起删（整个目录一起没）")),
+                    ),
+            );
+        }
+        let (mx, my) = place_menu(confirm.x, confirm.y, 380.0, 210.0, viewport);
+        // 里面那块矩形也传进关闭判断里：点框内不算「点外面」。
+        let (bx, by) = (mx, my);
+        div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    let x = f32::from(event.position.x);
+                    let y = f32::from(event.position.y);
+                    let _ = window;
+                    let inside = x >= bx && x <= bx + 380.0 && y >= by && y <= by + 210.0;
+                    if !inside {
+                        this.delete_confirm = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .id("delete-confirm")
+                    .absolute()
+                    .left(px(mx))
+                    .top(px(my))
+                    .w(px(380.0))
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(body)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("del-cancel")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .bg(rgb(FIELD))
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .child(tr("取消"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            this.delete_confirm = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("del-ok")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(0xb4352c))
+                                    .text_xs()
+                                    .text_color(rgb(0xffe9e6))
+                                    .cursor_pointer()
+                                    .child(tr("删除"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            this.apply_delete_confirm(cx);
+                                        }),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 打开「加入过滤…」确认框：形状 / 口径先在框里选，点「加入」才真写规则。
+    fn open_filter_pick(
+        &mut self,
+        rels: Vec<String>,
+        is_dir: bool,
+        side: Side,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.menu.clone() else {
+            return;
+        };
+        self.menu = None;
+        self.filter_pick = Some(FilterPick {
+            x: menu.x,
+            y: menu.y,
+            rels,
+            side,
+            // 目录没有扩展名，给个能用的默认形状；文件默认整条路径。
+            shape: if is_dir {
+                FilterShape::Name
+            } else {
+                FilterShape::Full
+            },
+            kind: RuleKind::Exclude,
+        });
+        cx.notify();
+    }
+
+    /// 把确认框里的选择变成规则写进过滤框。
+    fn apply_filter_pick(&mut self, cx: &mut Context<Self>) {
+        let Some(pick) = self.filter_pick.clone() else {
+            return;
+        };
+        let mut rules: Vec<String> = Vec::new();
+        for rel in &pick.rels {
+            let rule = match pick.shape {
+                FilterShape::Full => rel.replace('\\', "/"),
+                FilterShape::Name => rel
+                    .rsplit(['/', '\\'])
+                    .find(|seg| !seg.is_empty())
+                    .unwrap_or(rel)
+                    .to_string(),
+                FilterShape::Ext => {
+                    let ext = std::path::Path::new(rel)
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if ext.is_empty() {
+                        rel.rsplit(['/', '\\'])
+                            .find(|seg| !seg.is_empty())
+                            .unwrap_or(rel)
+                            .to_string()
+                    } else {
+                        format!("*.{ext}")
+                    }
+                }
+            };
+            let rule = rule_with_kind(&rule, pick.kind);
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        if !self.filter_text.is_empty() && !self.filter_text.ends_with('\n') {
+            self.filter_text.push('\n');
+        }
+        self.filter_text.push_str(&rules.join("\n"));
+        self.filter_pick = None;
+        self.rebuild_rows();
+        self.persist();
+        let where_ = if pick.side == Side::Left {
+            tr("左侧")
+        } else {
+            tr("右侧")
+        };
+        self.status = trf(format!("已给{where_}加入过滤：{}", rules.join("、"))).into();
+        cx.notify();
+    }
+
+    /// 「加入过滤…」确认框：形状三选一（目录两种）+ 口径两选一，点「加入」写规则。
+    fn filter_pick_overlay(&self, viewport: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
+        let Some(pick) = self.filter_pick.clone() else {
+            return div().into_any_element();
+        };
+        let is_file = pick.rels.iter().any(|rel| {
+            !rel.is_empty()
+                && self
+                    .rows
+                    .iter()
+                    .find(|row| &row.rel == rel)
+                    .map(|row| !row.is_dir)
+                    .unwrap_or(false)
+        });
+        let sample = pick.rels.first().cloned().unwrap_or_default();
+        let preview = |pick: &FilterPick| -> String {
+            match pick.shape {
+                FilterShape::Full => sample.replace('\\', "/"),
+                FilterShape::Name => sample
+                    .rsplit(['/', '\\'])
+                    .find(|seg| !seg.is_empty())
+                    .unwrap_or(&sample)
+                    .to_string(),
+                FilterShape::Ext => {
+                    let ext = std::path::Path::new(&sample)
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if ext.is_empty() {
+                        sample.clone()
+                    } else {
+                        format!("*.{ext}")
+                    }
+                }
+            }
+        };
+        let mut shapes: Vec<AnyElement> = Vec::new();
+        for shape in [FilterShape::Full, FilterShape::Name, FilterShape::Ext] {
+            if shape == FilterShape::Ext && !is_file {
+                continue;
+            }
+            let active = pick.shape == shape;
+            shapes.push(
+                div()
+                    .id(SharedString::from(format!("pick-shape-{shape:?}")))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if active { ACCENT } else { BORDER }))
+                    .bg(rgb(if active { FIELD_ACTIVE } else { FIELD }))
+                    .text_xs()
+                    .text_color(rgb(if active { ACCENT } else { FG }))
+                    .cursor_pointer()
+                    .child(match shape {
+                        FilterShape::Full => tr("整条路径"),
+                        FilterShape::Name => tr("只要名字"),
+                        FilterShape::Ext => tr("按扩展名"),
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            if let Some(pick) = this.filter_pick.as_mut() {
+                                pick.shape = shape;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let mut kind_chips: Vec<AnyElement> = Vec::new();
+        for kind in [RuleKind::Exclude, RuleKind::Include] {
+            let active = pick.kind == kind;
+            kind_chips.push(
+                div()
+                    .id(SharedString::from(format!("pick-kind-{kind:?}")))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if active { ACCENT } else { BORDER }))
+                    .bg(rgb(if active { FIELD_ACTIVE } else { FIELD }))
+                    .text_xs()
+                    .text_color(rgb(if active { ACCENT } else { FG }))
+                    .cursor_pointer()
+                    .child(match kind {
+                        RuleKind::Exclude => tr("排除"),
+                        RuleKind::Include => tr("包含"),
+                        RuleKind::Off => tr("不生效"),
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            if let Some(pick) = this.filter_pick.as_mut() {
+                                pick.kind = kind;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let (mx, my) = place_menu(pick.x, pick.y, 420.0, 190.0, viewport);
+        div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.filter_pick = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("filter-pick")
+                    .absolute()
+                    .left(px(mx))
+                    .top(px(my))
+                    .w(px(420.0))
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_sm()
+                    .child(
+                        div()
+                            .text_color(rgb(FG))
+                            .child(SharedString::from(trf(format!(
+                                "加入过滤：{}",
+                                if pick.rels.len() > 1 {
+                                    trf(format!("{} 项", pick.rels.len()))
+                                } else {
+                                    sample.clone()
+                                }
+                            )))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(52.0))
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .child(tr("形状")),
+                            )
+                            .child(div().flex().gap_1().children(shapes)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(52.0))
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .child(tr("口径")),
+                            )
+                            .child(div().flex().gap_1().children(kind_chips)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(SharedString::from(trf(format!(
+                                "将写入：{}",
+                                rule_with_kind(&preview(&pick), pick.kind)
+                            )))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("pick-cancel")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .bg(rgb(FIELD))
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .child(tr("取消"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            this.filter_pick = None;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("pick-ok")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(ACCENT))
+                                    .text_xs()
+                                    .text_color(rgb(0x10151c))
+                                    .cursor_pointer()
+                                    .child(tr("加入过滤"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            this.apply_filter_pick(cx);
+                                        }),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 目录列表的右键菜单（UX-61 重排）：整屏一个透明接收层负责关掉，菜单本体按坐标弹出。
+    ///
+    /// 每项都是「图标 + 文案 + 右侧快捷键」；删除只留一条，点进去再问「回收站 / 可撤回 /
+    /// 含过滤项」；「选为比较项」和「与…比较」不再写左右，先选的算左边。
     fn menu_overlay(&self, viewport: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
         let Some(menu) = self.menu.clone() else {
             return div().into_any_element();
         };
 
-        let item = |label: &str, action: MenuAction| -> AnyElement {
+        // 一项 = 左图标 + 文案 + 右侧灰掉的快捷键（没有快捷键就空着）。
+        let item = |icon: &'static str,
+                    label: String,
+                    key: &'static str,
+                    action: MenuAction|
+         -> AnyElement {
+            if label.is_empty() {
+                return div().into_any_element();
+            }
             div()
                 .id(SharedString::from(format!("menu-{label}")))
+                .flex()
+                .items_center()
+                .gap_2()
                 .px_3()
                 .py_1()
                 .text_sm()
                 .text_color(rgb(FG))
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
-                .child(SharedString::from(label.to_string()))
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(icon),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .child(SharedString::from(label)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(key),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _event, _window, cx| this.menu_action(action, cx)),
@@ -18816,17 +19726,12 @@ impl Fcmp {
         let sep = || -> AnyElement {
             div()
                 .my_1()
+                .mx_2()
                 .h(px(1.0))
-                .w_full()
                 .bg(rgb(BORDER))
                 .into_any_element()
         };
 
-        let open_label = if menu.is_dir {
-            tr("展开 / 收起")
-        } else {
-            tr("打开比较")
-        };
         let side_name = if menu.side == Side::Left {
             tr("左侧")
         } else {
@@ -18837,57 +19742,109 @@ impl Fcmp {
         } else {
             tr("左侧")
         };
+        // 这一行本来就在多选里 → 菜单写清楚「全部 N 条」一起动。
+        let picked = if self.multi.len() > 1 && self.multi.iter().any(|one| one == &menu.rel) {
+            self.batch_rels().len()
+        } else {
+            1
+        };
         let mut items: Vec<AnyElement> = Vec::new();
-        if menu.present {
-            items.push(item(&open_label, MenuAction::Open));
+        if menu.blank {
+            // 点在列表空白处：只有「在这一侧新建」和「打开这一侧的目录」两件事可做。
+            items.push(item(
+                "＋",
+                tr("新建文件夹…").to_string(),
+                "Ctrl+Shift+N",
+                MenuAction::NewFolder,
+            ));
+            items.push(item(
+                "▤",
+                trf(format!("在资源管理器中打开{side_name}目录")),
+                "",
+                MenuAction::Reveal,
+            ));
+        } else if menu.present {
             if !menu.is_dir {
-                items.push(item(trs("预览内容"), MenuAction::Preview));
+                items.push(item(
+                    "▶",
+                    tr("打开比较").to_string(),
+                    "双击",
+                    MenuAction::Open,
+                ));
+                items.push(item(
+                    "◇",
+                    tr("预览内容").to_string(),
+                    "",
+                    MenuAction::Preview,
+                ));
+                items.push(sep());
             }
-            items.push(sep());
-            // 只有「从这一侧送到对侧」：点在左边就复制到右侧，点在右边就复制到左侧，
-            // 不会再出现「复制到左侧」而左侧其实什么都没有这种鬼话。
-            if menu.side == Side::Left {
-                items.push(item(trs("复制到右侧"), MenuAction::CopyToRight));
-                items.push(item(trs("移动到右侧"), MenuAction::MoveToRight));
+            // 只有「从这一侧送到对侧」：点在左边就复制到右侧，点在右边就复制到左侧。
+            let to_other = other_name;
+            let (copy_act, move_act) = if menu.side == Side::Left {
+                (MenuAction::CopyToRight, MenuAction::MoveToRight)
             } else {
-                items.push(item(trs("复制到左侧"), MenuAction::CopyToLeft));
-                items.push(item(trs("移动到左侧"), MenuAction::MoveToLeft));
-            }
+                (MenuAction::CopyToLeft, MenuAction::MoveToLeft)
+            };
+            let count_note = if picked > 1 {
+                trf(format!(" {picked} 项"))
+            } else {
+                String::new()
+            };
+            items.push(item(
+                "▣",
+                trf(format!("复制{count_note}到{to_other}")),
+                "",
+                copy_act,
+            ));
+            items.push(item(
+                "▷",
+                trf(format!("移动{count_note}到{to_other}")),
+                "",
+                move_act,
+            ));
             items.push(sep());
             items.push(item(
-                &trf(format!("删除{side_name}这份（可撤销）")),
+                "✕",
+                if picked > 1 {
+                    trf(format!("删除这 {picked} 项…"))
+                } else if menu.is_dir {
+                    trf(format!("删除{side_name}这个目录…"))
+                } else {
+                    trf(format!("删除{side_name}这份…"))
+                },
+                "Del",
                 MenuAction::Delete,
             ));
             items.push(item(
-                &trf(format!("把{side_name}这份删到回收站")),
-                MenuAction::Recycle,
-            ));
-            items.push(item(
-                &trf(format!("重命名{side_name}这份…")),
+                "✎",
+                tr("重命名…").to_string(),
+                "F2",
                 MenuAction::Rename,
             ));
-            if menu.is_dir {
-                items.push(item(
-                    &trf(format!("在{side_name}这里新建文件夹…")),
-                    MenuAction::NewFolder,
-                ));
-            }
-            items.push(sep());
-            // 这一行本来就在多选里 → 菜单写清楚「全部 N 条」都会被复制。
-            let picked = if self.multi.len() > 1 && self.multi.iter().any(|one| one == &menu.rel) {
-                self.batch_rels().len()
-            } else {
-                1
-            };
             items.push(item(
-                &if picked > 1 {
+                "＋",
+                tr("新建文件夹…").to_string(),
+                "Ctrl+Shift+N",
+                MenuAction::NewFolder,
+            ));
+            items.push(sep());
+            items.push(item(
+                "▥",
+                if picked > 1 {
                     trf(format!("复制 {picked} 条路径"))
                 } else {
                     tr("复制路径").to_string()
                 },
+                "",
                 MenuAction::CopyPath,
             ));
-            items.push(item(trs("在资源管理器中显示"), MenuAction::Reveal));
+            items.push(item(
+                "▤",
+                tr("在资源管理器中显示").to_string(),
+                "",
+                MenuAction::Reveal,
+            ));
             // 两侧都有这个文件时才谈得上「复核这一对」；归档里没有可直接重读的路径。
             let both_sides = self
                 .rows
@@ -18897,7 +19854,6 @@ impl Fcmp {
                 .unwrap_or(false);
             if !self.in_archive() {
                 if menu.is_dir {
-                    // 文件夹：整棵子树逐字节复核一遍，假差异（CRLF/LF、末尾空行）当场消失。
                     let both_dirs = match (self.base(Side::Left), self.base(Side::Right)) {
                         (Some(left), Some(right)) => {
                             left.join(&menu.rel).is_dir() && right.join(&menu.rel).is_dir()
@@ -18906,72 +19862,95 @@ impl Fcmp {
                     };
                     if both_dirs {
                         items.push(item(
-                            trs("内容比较（这个文件夹，按规则）"),
+                            "≣",
+                            tr("内容比较（这个文件夹，按规则）").to_string(),
+                            "",
                             MenuAction::VerifyContentDir,
                         ));
                     }
                 } else if both_sides {
                     items.push(item(
-                        trs("内容比较（这一对，按规则）"),
+                        "≣",
+                        tr("内容比较（这一对，按规则）").to_string(),
+                        "",
                         MenuAction::VerifyContent,
                     ));
                 }
             }
             items.push(sep());
-            // 排除：不改磁盘，只往「文件过滤」里加一条 ! 规则，立刻从比较结果里消失。
+            // 过滤：不改磁盘，只往「文件过滤」里加规则（UX-61 先问形状与口径）。
             items.push(item(
-                &if picked > 1 {
-                    trf(format!("排除这 {picked} 项（加入过滤）"))
-                } else if menu.is_dir {
-                    tr("排除这个目录（加入过滤）").to_string()
+                "⊘",
+                if picked > 1 {
+                    trf(format!("加入过滤（这 {picked} 项）…"))
                 } else {
-                    tr("排除这个文件（加入过滤）").to_string()
+                    tr("加入过滤…").to_string()
                 },
+                "",
                 MenuAction::Exclude,
             ));
         } else {
             // 点的是空的那一半：只能把对侧的东西搬过来，或者在这边新建。
-            if menu.side == Side::Left {
-                items.push(item(
-                    &trf(format!("把{other_name}这份复制到这里")),
-                    MenuAction::CopyToLeft,
-                ));
-                items.push(item(
-                    &trf(format!("把{other_name}这份移动到这里")),
-                    MenuAction::MoveToLeft,
-                ));
+            let (copy_act, move_act) = if menu.side == Side::Left {
+                (MenuAction::CopyToLeft, MenuAction::MoveToLeft)
             } else {
-                items.push(item(
-                    &trf(format!("把{other_name}这份复制到这里")),
-                    MenuAction::CopyToRight,
-                ));
-                items.push(item(
-                    &trf(format!("把{other_name}这份移动到这里")),
-                    MenuAction::MoveToRight,
-                ));
-            }
+                (MenuAction::CopyToRight, MenuAction::MoveToRight)
+            };
+            items.push(item(
+                "▣",
+                trf(format!("把{other_name}这份复制到这里")),
+                "",
+                copy_act,
+            ));
+            items.push(item(
+                "▷",
+                trf(format!("把{other_name}这份移动到这里")),
+                "",
+                move_act,
+            ));
             items.push(sep());
             items.push(item(
-                &trf(format!("在{side_name}这里新建文件夹…")),
+                "＋",
+                trf(format!("在{side_name}这里新建文件夹…")),
+                "Ctrl+Shift+N",
                 MenuAction::NewFolder,
             ));
         }
-        items.push(sep());
-        let this_abs = self
-            .abs_path(&menu.rel)
-            .map(|p| p.to_string_lossy().to_string());
-        let can_pick = self.pending_left.as_deref() != this_abs.as_deref();
-        if can_pick {
-            items.push(item(trs("选为左侧比较"), MenuAction::PickLeft));
-        }
-        if self.pending_left.is_some() && can_pick {
-            items.push(item(trs("与此比较（新标签）"), MenuAction::CompareWith));
+        if !menu.blank {
+            items.push(sep());
+            let this_abs = self
+                .abs_path(&menu.rel)
+                .map(|p| p.to_string_lossy().to_string());
+            let can_pick = self.pending_left.as_deref() != this_abs.as_deref();
+            if can_pick {
+                items.push(item(
+                    "◐",
+                    tr("选为比较项").to_string(),
+                    "空格",
+                    MenuAction::PickLeft,
+                ));
+            }
+            if let Some(left) = self.pending_left.clone() {
+                if can_pick {
+                    // 与谁比：把暂存那一条的名字写出来，「与 Fast Compare 比较」。
+                    let name = std::path::Path::new(&left)
+                        .file_name()
+                        .map(|one| one.to_string_lossy().to_string())
+                        .unwrap_or_else(|| left.clone());
+                    items.push(item(
+                        "◑",
+                        trf(format!("与「{name}」比较")),
+                        "空格",
+                        MenuAction::CompareWith,
+                    ));
+                }
+            }
         }
 
-        // 菜单实际高度随条目数变，按「每项约 28 px + 上下留白 8 px」估一个；
-        // 落点统一交给 `place_menu`：贴右边 / 贴底边时翻到另一侧，不裁半个菜单。
-        let est_h = 8.0 + (items.len() as f32) * 26.0;
-        let (mx, my) = place_menu(menu.x, menu.y, 236.0, est_h, viewport);
+        // 菜单实际高度随条目数变，按「每项约 26 px」估一个；落点统一交给 `place_menu`。
+        let est_h = 10.0 + (items.len() as f32) * 26.0;
+        let menu_w = 268.0;
+        let (mx, my) = place_menu(menu.x, menu.y, menu_w, est_h, viewport);
 
         div()
             .absolute()
@@ -18990,7 +19969,7 @@ impl Fcmp {
                     .absolute()
                     .left(px(mx))
                     .top(px(my))
-                    .w(px(236.0))
+                    .w(px(menu_w))
                     .max_h(px((viewport.1 - 8.0).max(120.0)))
                     .overflow_y_scroll()
                     .py_1()
@@ -19676,6 +20655,8 @@ impl Fcmp {
             .into_any_element()
         };
 
+        let list_box = self.dir_list_box.clone();
+        let rows_len = self.rows.len();
         div()
             .flex()
             .flex_col()
@@ -19690,7 +20671,50 @@ impl Fcmp {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(body),
+                    .relative()
+                    .child(body)
+                    .child(
+                        gpui::canvas(
+                            move |bounds, _window, _cx| {
+                                list_box.set(Some(bounds));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h_full(),
+                    )
+                    // 右键落在列表空白处（最后一行下面）也要出菜单（UX-61）：
+                    // 行自己已经处理过自己的右键，这里只在「y 超过所有行」时接手。
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            let x = f32::from(event.position.x);
+                            let y = f32::from(event.position.y);
+                            let half = f32::from(window.viewport_size().width) / 2.0;
+                            let side = if x < half { Side::Left } else { Side::Right };
+                            let box_ = this.dir_list_box.get();
+                            let below = match box_ {
+                                Some(box_) => {
+                                    let top = f32::from(box_.origin.y);
+                                    let content_h = rows_len as f32 * 24.0;
+                                    // 内容比视口短时才有空白：点在最后一行下方就算空白处。
+                                    // （内容比视口长时列表自己会滚，下面没有真正的空白。）
+                                    y >= top + content_h
+                                }
+                                None => false,
+                            };
+                            debug_event(&format!(
+                                "dir-list right down at {x},{y} side={side:?} below={below}"
+                            ));
+                            if below {
+                                cx.stop_propagation();
+                                this.open_blank_menu(side, x, y, cx);
+                            }
+                        }),
+                    ),
             )
             .into_any_element()
     }
@@ -23065,6 +24089,12 @@ impl Render for Fcmp {
         if self.menu.is_some() {
             root = root.child(self.menu_overlay(viewport, cx));
         }
+        if self.filter_pick.is_some() {
+            root = root.child(self.filter_pick_overlay(viewport, cx));
+        }
+        if self.delete_confirm.is_some() {
+            root = root.child(self.delete_confirm_overlay(viewport, cx));
+        }
         if self.filter_menu.is_some() {
             root = root.child(self.filter_menu_overlay(viewport, cx));
         }
@@ -24206,18 +25236,26 @@ mod tests {
         assert!(!shown.iter().any(|row| row.rel == "sub/a.txt"));
     }
 
-    /// UX-26：过滤统一「命中即排除」——带 `!` 的规则按字面匹配、不反转；
-    /// 旧环境变量 `FCMP_FILTER_INCLUDE` / `FCMP_DEBUG_FILTER_INCLUDE` 设了也没有「只看匹配」可切。
+    /// UX-61：过滤有三档——不写前缀就是排除、`!` 也是排除（明确写法）、`+` 是包含、
+    /// `#` 是关掉这条；旧环境变量 `FCMP_FILTER_INCLUDE` 设了也不再影响结果。
     #[test]
-    fn bang_rules_do_not_reverse_and_filter_include_env_is_ignored() {
+    fn bang_excludes_plus_includes_and_hash_turns_off() {
         let mut rows = vec![row_of("README.md"), row_of("main.rs"), row_of("!note.md")];
         apply_text_filter(&mut rows, "!*.md");
         let kept: Vec<&str> = rows.iter().map(|row| row.rel.as_str()).collect();
-        assert_eq!(
-            kept,
-            vec!["README.md", "main.rs"],
-            "! 规则不反转，只藏 ! 开头的 md"
-        );
+        assert_eq!(kept, vec!["main.rs"], "! 是明确排除，md 全藏");
+
+        // 包含：只留命中的那一类，其余全藏。
+        let mut rows = vec![row_of("README.md"), row_of("main.rs")];
+        apply_text_filter(&mut rows, "+*.rs");
+        let kept: Vec<&str> = rows.iter().map(|row| row.rel.as_str()).collect();
+        assert_eq!(kept, vec!["main.rs"], "包含只留命中的");
+
+        // 关掉：`#` 开头的那条不生效，剩下的照排。
+        let mut rows = vec![row_of("README.md"), row_of("main.rs")];
+        apply_text_filter(&mut rows, "#*.rs");
+        let kept: Vec<&str> = rows.iter().map(|row| row.rel.as_str()).collect();
+        assert_eq!(kept, vec!["README.md", "main.rs"], "# 关掉的规则不生效");
 
         // 无论旧变量设成什么，都没有「只看匹配」这条分支：`*.rs` 只排除 rs，其余照留。
         // SAFETY：单测内部改环境变量，没有别的线程在读它；用完立刻清掉。
