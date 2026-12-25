@@ -24421,6 +24421,8 @@ fn main() {
     gpui_platform::application()
         .with_assets(icons::Icons)
         .run(|cx: &mut App| {
+            // gpui-kit 组件库（Select 下拉等）必须在开窗前初始化，注册它的样式 / 主题资源。
+            gpui_kit::init(cx);
             let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
             cx.on_window_closed(|cx, _window_id| {
                 if cx.windows().is_empty() {
