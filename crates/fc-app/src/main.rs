@@ -2048,6 +2048,8 @@ struct Fcmp {
     settings_window: Option<gpui::WindowHandle<settings::SettingsWindow>>,
     /// 设置窗当前分类。
     settings_tab: settings::SettingsTab,
+    /// 「关于」页的更新源下拉是否展开（点外面就收）。
+    update_source_open: bool,
     /// 会话面板里正在给当前比较起名字。
     naming: bool,
     /// 会话编辑表单：名字、两侧路径、过滤规则一起改（`None` = 没开）。
@@ -2393,6 +2395,7 @@ impl Fcmp {
             show_settings: false,
             settings_window: None,
             settings_tab: settings::SettingsTab::default(),
+            update_source_open: false,
             naming: false,
             session_form: None,
             name_text: String::new(),
@@ -2688,7 +2691,10 @@ impl Fcmp {
         app.start_watch(cx);
         // 启动后静默查一次新版（UX-52）：网络不通、仓库里还没有 release 都不打扰用户，
         // 只在主页那一行留下「已是最新」或「有新版本」。
-        app.start_update_check(false, cx);
+        // 调试钩子摆了假状态时不查：真查完会把假状态盖掉（截图验收就没法截了）。
+        if std::env::var("FCMP_DEBUG_UPDATE").is_err() {
+            app.start_update_check(false, cx);
+        }
         app
     }
 
@@ -18833,9 +18839,11 @@ impl Fcmp {
                     ),
             )
             // 设置：在三个窗口按钮左边。属于客户区，套 `window_control_area` 会吞掉点击。
+            // 查到新版本时图标右上角挂一个小圆点，和 DbGlass 一样「有新版本就在这儿显示」。
             .child(
                 div()
                     .id("title-settings")
+                    .relative()
                     .flex()
                     .flex_shrink_0()
                     .items_center()
@@ -18843,10 +18851,26 @@ impl Fcmp {
                     .w(px(40.0))
                     .h_full()
                     .text_sm()
-                    .text_color(rgb(DIM))
+                    .text_color(rgb(if self.update.status.is_available() {
+                        ACCENT
+                    } else {
+                        DIM
+                    }))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(FG)))
                     .child("⚙")
+                    .when(self.update.status.is_available(), |element| {
+                        element.child(
+                            div()
+                                .absolute()
+                                .top(px(6.0))
+                                .right(px(9.0))
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(rgb(ACCENT)),
+                        )
+                    })
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.open_settings(cx);
                     })),
@@ -22409,6 +22433,14 @@ impl DiffGeom {
         }
         Some(GutterHit::Empty)
     }
+
+    /// 落点是否落在中缝第二格（写箭头成对时的右格，或写 + 删并排时的删格）。
+    fn hit_second(&self, x: f32, has_write: bool, has_del: bool) -> bool {
+        let two = has_write && has_del;
+        let first = self.first_chip_x(two);
+        let second = first + CHIP_W + CHIP_GAP;
+        (second..=second + CHIP_W).contains(&x)
+    }
 }
 
 impl Fcmp {
@@ -22544,11 +22576,12 @@ impl Fcmp {
         // ② 行首那 26 px 还给正文，长行少被挤一截；
         // ③ 两侧行号与正文共用同一套左边距，眼睛不用为两侧各适应一次。
         // 段首可能落在左栏（删掉的行）也可能落在右栏（新增的行），两边都要认。
+        // 配对行把「左删 + 右增」压成同一视觉行，两侧都在段首时就同时挂 → 与 ←。
         // 选了一段行的时候，段首那几枚箭头先让位：屏幕上只留选区浮动条那一套
         // 「往哪边写」的入口，不用在两处箭头之间挑（UX-50）。清掉选区（Esc）它们就回来。
-        let chip: Option<(usize, Side)> =
+        let chips: Vec<(usize, Side)> =
             if self.sel.is_some() || matches!(self.file, Some(FileView::Note(_))) {
-                None
+                Vec::new()
             } else if let Some(FileView::Lines { diff, .. }) = self.file.as_ref() {
                 // 第二个字段是「写到哪一侧」：段首在左栏就往右送，在右栏就往左送。
                 [
@@ -22557,9 +22590,10 @@ impl Fcmp {
                 ]
                 .into_iter()
                 .flatten()
-                .find(|(ix, _)| hunk_at(diff, *ix).is_some_and(|(start, _)| start == *ix))
+                .filter(|(ix, _)| hunk_head_of_kind(diff, *ix))
+                .collect()
             } else {
-                None
+                Vec::new()
             };
         // 中缝宽度、两栏宽度都由 `DiffGeom` 一个解给出来（渲染和鼠标命中同一份）。
         let geom = DiffGeom::from_half_w(half_w);
@@ -22784,7 +22818,7 @@ impl Fcmp {
             .border_l_1()
             .border_r_1()
             .border_color(rgb(BORDER));
-        if let Some((_, to)) = chip {
+        for (_, to) in &chips {
             gutter = gutter.child(chip_box(
                 match to {
                     Side::Right => "→",
@@ -22930,7 +22964,7 @@ impl Fcmp {
                 // 窄窗口下才不算歪。落在缝里就只认箭头，不再「顺便选中这一行」——
                 // 中缝是按钮区，不是文本区。
                 let geom = DiffGeom::new(f32::from(window.viewport_size().width));
-                if let Some(hit) = geom.hit(x, chip.is_some(), one_sided.is_some()) {
+                if let Some(hit) = geom.hit(x, !chips.is_empty(), one_sided.is_some()) {
                     // 选了行时中缝归选区那一对药丸管，不再响应段首 / 删行（它们也已经藏起来了）。
                     if this.sel.is_some() {
                         return;
@@ -22938,7 +22972,11 @@ impl Fcmp {
                     match hit {
                         // 段首那一行：把这整段写到箭头所指的那一侧。
                         GutterHit::Write => {
-                            if let Some((ix, to)) = chip {
+                            // 两枚写箭头并排（配对行两侧都在段首）：左格 →、右格 ←，
+                            // 按落点挑一枚；只有一枚时正中就是它。
+                            let second = geom.hit_second(x, !chips.is_empty(), one_sided.is_some());
+                            let target = chips.get(if second { 1 } else { 0 }).copied();
+                            if let Some((ix, to)) = target {
                                 this.write_hunk(ix, to, cx);
                             }
                         }
@@ -24117,6 +24155,34 @@ impl Render for Fcmp {
                 }
             }
         }
+        // `FCMP_DEBUG_UPDATE=available|downloading|uptodate`：把更新状态摆成指定样子，
+        // 给「标题栏 ⚙ 有新版本圆点」「关于页下载进度条」这类截图验收用（不联网、不真下载）。
+        if let Ok(spec) = std::env::var("FCMP_DEBUG_UPDATE") {
+            static DONE: AtomicBool = AtomicBool::new(false);
+            if !DONE.swap(true, Ordering::SeqCst) {
+                match spec.as_str() {
+                    "available" => {
+                        self.update.status = update::Status::Available("0.1.14".to_string());
+                    }
+                    "downloading" => {
+                        self.update.status = update::Status::Downloading;
+                        self.update.percent = Some(41);
+                        self.update.downloaded = 4_194_304;
+                        self.update.total = 10_276_864;
+                    }
+                    _ => {
+                        self.update.status = update::Status::UpToDate;
+                    }
+                }
+            }
+        }
+        // `FCMP_DEBUG_SOURCE_BOX=1`：把「关于」页的更新源下拉摆成展开态（截图验收用）。
+        if std::env::var("FCMP_DEBUG_SOURCE_BOX").is_ok() {
+            static OPENED: AtomicBool = AtomicBool::new(false);
+            if !OPENED.swap(true, Ordering::SeqCst) {
+                self.update_source_open = true;
+            }
+        }
         // `FCMP_DEBUG_DIRTY=left|right|both[-undo[-redo]]`：给当前这份文本比较塞一条
         // 「未保存」改动，只为了让「● 未保存」这类标记能被截图验收（不写盘、不改视图）；
         // 带 `-undo` / `-redo` 时再在随后两帧各走一次撤销 / 重做，验证「只动当前侧」。
@@ -24417,6 +24483,26 @@ fn hunk_spans(diff: &model::FileDiff) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// 这一行是不是「它这一类」在本段里的第一行。
+///
+/// 段首箭头用它决定挂不挂：配对行把「左删 + 右增」压成同一视觉行，两侧各自是
+/// 本类第一行时都要挂（→ 和 ← 同时出现）；一整个段里同类的第 2、3 行不挂，
+/// 免得一段 30 行纯新增就挂 30 枚箭头。
+fn hunk_head_of_kind(diff: &model::FileDiff, diff_ix: usize) -> bool {
+    let Some((start, _)) = hunk_at(diff, diff_ix) else {
+        return false;
+    };
+    if start == diff_ix {
+        return true;
+    }
+    let Some(line) = diff.lines.get(diff_ix) else {
+        return false;
+    };
+    !diff.lines[start..diff_ix]
+        .iter()
+        .any(|earlier| earlier.kind == line.kind)
 }
 
 /// 「左 / 右」两个字：状态行与撤销栈里到处要用，别每处再写一遍 match。
@@ -25176,6 +25262,43 @@ mod tests {
             summary: String::new(),
             ..Default::default()
         }
+    }
+
+    /// 配对行（左删 + 右增压成同一视觉行）：两侧都落在差异段里时，
+    /// 段首箭头应该两个方向都认 —— 左段首发 →，右段首发 ←。
+    #[test]
+    fn paired_row_offers_both_directions() {
+        // 第 1 行 Same；第 2 行 Removed、第 3 行 Added，配对成同一个 Pair 行。
+        let diff = model::FileDiff {
+            lines: vec![
+                row(Some(1), Some(1), LineKind::Same, "a"),
+                row(Some(2), None, LineKind::Removed, "b"),
+                row(None, Some(2), LineKind::Added, "B"),
+            ],
+            summary: String::new(),
+            ..Default::default()
+        };
+        let left = Some((1, &diff.lines[1]));
+        let right = Some((2, &diff.lines[2]));
+        let left_ix = left.map(|(ix, _)| ix);
+        let right_ix = right.map(|(ix, _)| ix);
+        // 走渲染时同一个判定（`hunk_head_of_kind`），别在测试里再抄一份条件——
+        // 抄的那份和实现一起漂移，测的就不是真实行为了。
+        let candidates = [
+            left_ix.map(|ix| (ix, Side::Right)),
+            right_ix.map(|ix| (ix, Side::Left)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|(ix, _)| hunk_head_of_kind(&diff, *ix))
+        .collect::<Vec<_>>();
+        // 配对行两侧都是「本类在本段的第一行」：→ 和 ← 两枚都该认出来。
+        assert_eq!(candidates, vec![(1, Side::Right), (2, Side::Left)]);
+        // 同类的第二行（再来一条 Added）不再挂：一段纯新增只留段首那一枚。
+        let mut more = diff.clone();
+        more.lines.push(row(None, Some(3), LineKind::Added, "C"));
+        assert!(!hunk_head_of_kind(&more, 3));
+        assert!(hunk_head_of_kind(&more, 2));
     }
 
     #[test]

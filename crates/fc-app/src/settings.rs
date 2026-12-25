@@ -392,7 +392,24 @@ impl Fcmp {
     /// 版式对齐 DbGlass 的选项窗：一张卡一件东西，标题用小号分组标签，进度条压在状态行下面。
     fn cfg_about(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let pref = update::source_pref();
-        let mut seg = div().flex().flex_row().gap_1();
+        // 更新源：下拉（和 DbGlass 的选项页一样），不是一个横排的三段按钮。
+        // 展开状态挂在主视图上，点这一块外面就收（`on_mouse_down_out`）。
+        let mut source_list = div()
+            // 挂在整张卡的末尾（`top` = 卡片内边距 + 触发按钮高度），这样下拉画在
+            // 状态行 / 按钮之上；塞在触发按钮里会被后面的兄弟节点盖住。
+            .absolute()
+            .top(px(44.0))
+            .right(px(12.0))
+            .w(px(168.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .p(px(4.0))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .shadow_lg();
         for (value, label) in [
             ("auto", trs("自动（CNB 优先）")),
             ("cnb", "CNB"),
@@ -400,24 +417,32 @@ impl Fcmp {
         ] {
             let on = pref == value;
             let picked = value.to_string();
-            seg = seg.child(
+            source_list = source_list.child(
                 div()
                     .id(gpui::SharedString::from(format!("cfg-src-{value}")))
-                    .px_3()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
                     .py_1()
                     .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if on { ACCENT } else { BORDER }))
-                    .bg(rgb(if on { FIELD } else { PANEL }))
                     .text_sm()
                     .text_color(rgb(if on { FG } else { DIM }))
                     .cursor_pointer()
-                    .hover(|style| style.border_color(rgb(ACCENT)))
+                    .hover(|style| style.bg(rgb(FIELD)))
                     .child(label)
+                    .child(div().text_xs().text_color(rgb(ACCENT)).child(if on {
+                        "✓"
+                    } else {
+                        ""
+                    }))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         let changed = update::source_pref() != picked;
                         update::set_source_pref(&picked);
                         this.saved.update_source = picked.clone();
+                        this.update_source_open = false;
                         this.persist();
                         this.status = trf(format!("更新源：{}", source_label(&picked))).into();
                         // 换了源就按新源重查一次：状态行不能还挂着上一个源的结论
@@ -428,6 +453,32 @@ impl Fcmp {
                     })),
             );
         }
+
+        let open = self.update_source_open;
+        let trigger = div()
+            .id("cfg-src-trigger")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .w(px(168.0))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(if open { ACCENT } else { BORDER }))
+            .bg(rgb(PANEL))
+            .text_sm()
+            .text_color(rgb(FG))
+            .cursor_pointer()
+            .hover(|style| style.border_color(rgb(ACCENT)))
+            .child(SharedString::from(source_label(&pref)))
+            .child(div().text_xs().text_color(rgb(DIM)).child("▾"))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.update_source_open = !this.update_source_open;
+                cx.notify();
+            }));
 
         // 有新版本时「检查更新」让位给「下载并安装」，这里统一问 Status 要这个判断。
         let available = self.update.status.is_available();
@@ -582,6 +633,9 @@ impl Fcmp {
             // 身份卡：图标 + 名字 + 版本 + 一句话，再挂一行仓库地址
             .child(
                 cfg_card()
+                    // 只有这张卡把圆角外的子元素裁掉；下面「软件更新」卡不裁，
+                    // 否则更新源下拉展开时会被卡片边界切掉。
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
@@ -631,10 +685,10 @@ impl Fcmp {
                                                     .bg(rgb(BG))
                                                     .text_xs()
                                                     .text_color(rgb(DIM))
-                                                    .child(SharedString::from(format!(
+                                                    .child(SharedString::from(trf(format!(
                                                         "版本 {}",
                                                         update::APP_VERSION
-                                                    ))),
+                                                    )))),
                                             ),
                                     )
                                     .child(
@@ -683,7 +737,8 @@ impl Fcmp {
             .child(cfg_section(trs("软件更新")))
             .child(
                 cfg_card()
-                    .child(div().px_3().pt_3().child(cfg_row(trs("更新源"), seg)))
+                    .relative()
+                    .child(div().px_3().pt_3().child(cfg_row(trs("更新源"), trigger)))
                     .child(
                         div()
                             .flex()
@@ -717,7 +772,16 @@ impl Fcmp {
                             .child(trs(
                                 "「自动」先试 CNB，再退回 GitHub；选中某一条只是把它排到最前，连不上仍然会换下一条。",
                             )),
-                    ),
+                    )
+                    // 下拉放最后一个子节点：兄弟节点之后绘制，才不会被状态行盖住
+                    .when(open, |element| element.child(source_list))
+                    // 点这张卡外面就收起下拉，别让它一直挂在那儿
+                    .on_mouse_down_out(cx.listener(|this, _event, _window, cx| {
+                        if this.update_source_open {
+                            this.update_source_open = false;
+                            cx.notify();
+                        }
+                    })),
             );
 
         if has_notes {
@@ -757,6 +821,9 @@ impl Fcmp {
 }
 
 /// 「关于」页的一张卡：边框 + 圆角 + 卡片底色，和 DbGlass 的 settings_card 同一形状。
+///
+/// 默认不裁子元素：更新源下拉展开时要能压到卡片下沿上，裁了就只剩半截。
+/// 需要裁圆角的那张卡自己加 `.overflow_hidden()`。
 fn cfg_card() -> gpui::Div {
     div()
         .flex()
@@ -766,7 +833,6 @@ fn cfg_card() -> gpui::Div {
         .border_1()
         .border_color(rgb(BORDER))
         .bg(rgb(FIELD))
-        .overflow_hidden()
 }
 
 /// 用系统浏览器打开一个地址（仓库那一行点下去就走这里）。
@@ -785,7 +851,8 @@ fn source_label(value: &str) -> String {
     match value {
         "cnb" => "CNB".to_string(),
         "github" => "GitHub".to_string(),
-        _ => tr("自动（CNB 优先）"),
+        // 走 `trs`：这一条的英文只登记在模板表里，`tr` 查的固定词表里没有
+        _ => trs("自动（CNB 优先）").to_string(),
     }
 }
 
