@@ -9700,10 +9700,10 @@ impl Fcmp {
             cx.notify();
             return false;
         }
-        let run = self
-            .archive_run
-            .take()
-            .unwrap_or_else(|| panic!("{}", trs("run 刚检查过")));
+        let Some(run) = self.archive_run.take() else {
+            // 重入竞态：轮询过程中 run 已被取走，直接返回，不再重复消费。
+            return true;
+        };
         let outcome = run
             .outcome
             .lock()
@@ -10817,12 +10817,14 @@ impl Fcmp {
                 file_pos.saturating_sub(band.hi)
             }
         };
-        let (at, band) = bands
+        let Some((at, band)) = bands
             .iter()
             .enumerate()
             .min_by_key(|(_, band)| gap_to(band))
             .map(|(at, band)| (at, *band))
-            .unwrap_or_else(|| panic!("{}", trs("bands 非空")));
+        else {
+            return;
+        };
         self.line_focus = band.start;
         self.line_scroll
             .scroll_to_item(self.item_ix(band.start), ScrollStrategy::Top);
@@ -11358,7 +11360,7 @@ impl Fcmp {
                 .rev()
                 .copied()
                 .find(|(_, no)| *no < cur)
-                .unwrap_or_else(|| *lines.last().unwrap_or_else(|| panic!("{}", trs("非空")))),
+                .unwrap_or_else(|| *lines.last().expect("lines 非空")),
             (_, None) => lines[0],
         };
         let (target_side, target) = target;
@@ -18181,6 +18183,82 @@ impl Fcmp {
         .detach();
     }
 
+    /// 标题栏的更新入口，对齐 DbGlass。
+    ///
+    /// 只在需要用户留意时出现：有新版本（下载图标，点击直接装）、下载中（刷新图标 + 进度）、
+    /// 装好待重启（对勾）、检查失败（警告图标，点击重新检查）；其余状态返回空元素。
+    fn titlebar_update_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (icon, label, color) = match &self.update.status {
+            update::Status::Available(_) => ("icons/update.svg", None, ACCENT),
+            update::Status::Downloading => {
+                let label = match self.update.percent {
+                    Some(percent) => trf(format!("下载中 {}%", percent)),
+                    None => tr("下载中…"),
+                };
+                ("icons/refresh.svg", Some(label), DIM)
+            }
+            update::Status::Installed(_) => {
+                ("icons/check.svg", Some(tr("已装好，正在重启…")), ACCENT)
+            }
+            update::Status::Failed(_) => ("icons/warning.svg", Some(tr("重新检查")), 0xe81123),
+            update::Status::Idle | update::Status::Checking | update::Status::UpToDate => {
+                return div().into_any_element();
+            }
+        };
+        let busy = matches!(
+            self.update.status,
+            update::Status::Downloading | update::Status::Installed(_)
+        );
+        let tooltip = match &self.update.status {
+            update::Status::Available(version) => trf(format!("有新版本：{}", version)),
+            _ => tr("软件更新"),
+        };
+        let mut button = div()
+            .id("titlebar-update")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .h_full()
+            .flex_shrink_0()
+            .when(label.is_some(), |style| style.px_2())
+            .when(label.is_none(), |style| style.w(px(40.0)))
+            .text_xs()
+            .text_color(rgb(color))
+            .when(!busy, |style| {
+                style
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(FG)))
+            })
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                if this.update.status.is_available() {
+                    this.install_update(cx);
+                } else if matches!(this.update.status, update::Status::Failed(_)) {
+                    this.start_update_check(true, cx);
+                }
+            }))
+            .child(
+                gpui::svg()
+                    .path(icon)
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .flex_none()
+                    .text_color(rgb(color)),
+            );
+        if let Some(label) = label {
+            button = button.child(label);
+        }
+        button
+            .tooltip(move |_window, cx| {
+                cx.new(|_| Hint {
+                    text: SharedString::from(tooltip.clone()),
+                })
+                .into()
+            })
+            .into_any_element()
+    }
+
     fn home_view(&self, cx: &mut Context<Self>) -> AnyElement {
         // 一张「新建比较」卡片：点一下就走对应动作。
         let card = |id: &'static str,
@@ -18705,6 +18783,7 @@ impl Fcmp {
     /// 交给系统（这样双击标题区最大化、任务栏预览都跟原生一致）；同时留一个
     /// 客户端兜底，万一系统没把点击当成非客户区，点按钮也照样生效。
     fn title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let update = self.titlebar_update_button(cx);
         let button = |id: &'static str,
                       area: WindowControlArea,
                       glyph: &'static str,
@@ -18827,12 +18906,13 @@ impl Fcmp {
                         }),
                     ),
             )
+            // 更新：独立的标题栏按钮，对齐 DbGlass。只有「有新版本 / 下载中 / 装好待重启 /
+            // 检查失败」才显示；空闲、检查中、已是最新时不占位置。
+            .child(update)
             // 设置：在三个窗口按钮左边。属于客户区，套 `window_control_area` 会吞掉点击。
-            // 查到新版本时图标右上角挂一个小圆点，和 DbGlass 一样「有新版本就在这儿显示」。
             .child(
                 div()
                     .id("title-settings")
-                    .relative()
                     .flex()
                     .flex_shrink_0()
                     .items_center()
@@ -18840,26 +18920,10 @@ impl Fcmp {
                     .w(px(40.0))
                     .h_full()
                     .text_sm()
-                    .text_color(rgb(if self.update.status.is_available() {
-                        ACCENT
-                    } else {
-                        DIM
-                    }))
+                    .text_color(rgb(DIM))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(FG)))
                     .child("⚙")
-                    .when(self.update.status.is_available(), |element| {
-                        element.child(
-                            div()
-                                .absolute()
-                                .top(px(6.0))
-                                .right(px(9.0))
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded_full()
-                                .bg(rgb(ACCENT)),
-                        )
-                    })
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.open_settings(cx);
                     })),
@@ -22641,9 +22705,7 @@ impl Fcmp {
                 // 这一侧没有行（对面多出来的行）：这里就是空的一格，删行箭头统一挂在中缝。
                 return blank.child(div().flex_1()).into_any_element();
             };
-            let line = entry
-                .unwrap_or_else(|| panic!("{}", trs("上面已经确认这一侧有行")))
-                .1;
+            let line = entry.expect("上面已经确认这一侧有行").1;
             // 表头行：底色压深一档、字色提亮，数据行保持原样。
             let header = is_header_no(Some(no));
             let (bg, fg) = if header {

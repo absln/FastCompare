@@ -46,6 +46,9 @@ impl AssetSource for Icons {
             "icons/up.svg" => include_bytes!("../assets/icons/up.svg"),
             "icons/archive.svg" => include_bytes!("../assets/icons/archive.svg"),
             "icons/home.svg" => include_bytes!("../assets/icons/home.svg"),
+            "icons/update.svg" => include_bytes!("../assets/icons/update.svg"),
+            "icons/check.svg" => include_bytes!("../assets/icons/check.svg"),
+            "icons/warning.svg" => include_bytes!("../assets/icons/warning.svg"),
             _ => return Ok(None),
         };
         Ok(Some(Cow::Borrowed(bytes)))

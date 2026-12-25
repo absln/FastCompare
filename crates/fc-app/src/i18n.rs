@@ -1418,6 +1418,8 @@ static EN: &[(&str, &str)] = &[
         "Downloading and verifying the new build",
     ),
     ("已装好，正在重启…", "Installed, restarting…"),
+    ("重新检查", "Retry check"),
+    ("软件更新", "Software Update"),
     ("请求线程意外退出", "The request thread exited unexpectedly"),
     ("检查失败：{}", "Check failed: {}"),
     ("设置窗打不开：{}", "Could not open the settings window: {}"),
@@ -2442,8 +2444,8 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ("更新失败：{}", "Update failed: {0}"),
     ("已更新到 {}，正在重启", "Updated to {0}, restarting"),
     ("已更新到 {}，正在重启…", "Updated to {0}, restarting…"),
+    ("有新版本：{}", "New version: {0}"),
     // ---- 「关于」页的卡片（对齐 DbGlass 的选项窗）----
-    ("软件更新", "Software Update"),
     ("更新源", "Update source"),
     ("GitHub 仓库", "GitHub repository"),
     ("版本 {}", "Version {0}"),

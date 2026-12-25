@@ -1035,14 +1035,14 @@ fn open_in_browser(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
-    fn source_label(value: &str) -> String {
-        match value {
-            "cnb" => "CNB".to_string(),
-            "github" => "GitHub".to_string(),
-            // 底层默认 / 脏值兜底仍按 CNB 优先，这里只做展示名
-            _ => "CNB".to_string(),
-        }
+fn source_label(value: &str) -> String {
+    match value {
+        "cnb" => "CNB".to_string(),
+        "github" => "GitHub".to_string(),
+        // 底层默认 / 脏值兜底仍按 CNB 优先，这里只做展示名
+        _ => "CNB".to_string(),
     }
+}
 
 /// 一组开关的小标题：小字号 + 半粗 + 淡色，读起来是分组标题而不是能点的链接
 fn cfg_section(title: impl Into<SharedString>) -> AnyElement {
@@ -1065,7 +1065,13 @@ fn cfg_group(title: impl Into<SharedString>, rows: Vec<AnyElement>) -> AnyElemen
             if i == 0 {
                 row
             } else {
-                div().flex().flex_col().border_t_1().border_color(rgb(BORDER)).child(row).into_any_element()
+                div()
+                    .flex()
+                    .flex_col()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(row)
+                    .into_any_element()
             }
         })
         .collect();
