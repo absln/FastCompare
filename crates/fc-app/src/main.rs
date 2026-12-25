@@ -47,9 +47,9 @@ use std::sync::{Arc, Mutex};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, FontWeight as Weight,
-    KeyDownEvent, Keystroke, MouseButton, Pixels, ScrollStrategy, SharedString, TitlebarOptions,
-    UniformListScrollHandle, Window, WindowBounds, WindowControlArea, WindowOptions, div, img, px,
-    size, uniform_list,
+    KeyDownEvent, Keystroke, MouseButton, Pixels, ScrollStrategy, SharedString, Subscription,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
+    WindowOptions, div, img, px, size, uniform_list,
 };
 use highlight::{Lang, changed_mask, pieces};
 use i18n::{tr, trf, trs};
@@ -2048,8 +2048,14 @@ struct Fcmp {
     settings_window: Option<gpui::WindowHandle<settings::SettingsWindow>>,
     /// 设置窗当前分类。
     settings_tab: settings::SettingsTab,
-    /// 「关于」页的更新源下拉是否展开（点外面就收）。
-    update_source_open: bool,
+    /// 通用页三个 gpui-kit 下拉（语言 / 主题 / 比较规则），首开时建实体。
+    lang_combo: Option<gpui::Entity<settings::ComboState>>,
+    theme_combo: Option<gpui::Entity<settings::ComboState>>,
+    rule_combo: Option<gpui::Entity<settings::ComboState>>,
+    /// 关于页更新源下拉，同一个 gpui-kit Select 类型。
+    source_combo: Option<gpui::Entity<settings::ComboState>>,
+    /// 下拉实体的事件订阅，随宿主一起断。
+    combo_subs: Vec<Subscription>,
     /// 会话面板里正在给当前比较起名字。
     naming: bool,
     /// 会话编辑表单：名字、两侧路径、过滤规则一起改（`None` = 没开）。
@@ -2395,7 +2401,11 @@ impl Fcmp {
             show_settings: false,
             settings_window: None,
             settings_tab: settings::SettingsTab::default(),
-            update_source_open: false,
+            lang_combo: None,
+            theme_combo: None,
+            rule_combo: None,
+            source_combo: None,
+            combo_subs: Vec::new(),
             naming: false,
             session_form: None,
             name_text: String::new(),
@@ -24177,11 +24187,10 @@ impl Render for Fcmp {
             }
         }
         // `FCMP_DEBUG_SOURCE_BOX=1`：把「关于」页的更新源下拉摆成展开态（截图验收用）。
+        // gpui-kit 的浮层由组件自己管，这里不再需要展开状态。
         if std::env::var("FCMP_DEBUG_SOURCE_BOX").is_ok() {
             static OPENED: AtomicBool = AtomicBool::new(false);
-            if !OPENED.swap(true, Ordering::SeqCst) {
-                self.update_source_open = true;
-            }
+            OPENED.swap(true, Ordering::SeqCst);
         }
         // `FCMP_DEBUG_DIRTY=left|right|both[-undo[-redo]]`：给当前这份文本比较塞一条
         // 「未保存」改动，只为了让「● 未保存」这类标记能被截图验收（不写盘、不改视图）；

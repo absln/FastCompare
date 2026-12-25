@@ -228,6 +228,19 @@ static EN: &[(&str, &str)] = &[
     ("右键菜单", "Explorer menu"),
     ("快捷键", "Shortcuts"),
     ("通用", "General"),
+    ("外观", "Appearance"),
+    ("界面语言", "Interface language"),
+    ("默认比较规则", "Default compare rule"),
+    ("操作系统集成", "System integration"),
+    ("安装到系统", "Install"),
+    ("从系统移除", "Remove"),
+    ("打开完整键位表", "Open full shortcut list"),
+    (
+        "点一下键位，再按新键；Backspace 恢复默认，Esc 取消。",
+        "Click a shortcut, then press the new keys; Backspace resets to default, Esc cancels.",
+    ),
+    ("设置", "Settings"),
+    ("FastCompare · 设置", "FastCompare · Settings"),
     ("语言", "Language"),
     ("中文", "中文"),
     ("English", "English"),
@@ -1406,6 +1419,8 @@ static EN: &[(&str, &str)] = &[
     ),
     ("已装好，正在重启…", "Installed, restarting…"),
     ("请求线程意外退出", "The request thread exited unexpectedly"),
+    ("检查失败：{}", "Check failed: {}"),
+    ("设置窗打不开：{}", "Could not open the settings window: {}"),
 ];
 
 /// 带变量的中文句子 → 英文句子骨架（整句里 `{}` 是变量位，英文里用 `{0}`、`{1}`…）。
@@ -2081,6 +2096,7 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ("已保存会话「{}」", "Saved session '{}'"),
     ("已处理 {}/{} 处 · 剩 {}", "Reviewed {}/{} blocks · {} left"),
     ("已从{}菜单移除", "Removed from the {} menu"),
+    ("{}菜单", "{} menu"),
     (
         "已对齐：左侧第 {} 行 ↔ 右侧第 {} 行（继续 Ctrl+M 可再钉，Esc 取消暂存）",
         "Aligned: left row {} ↔ right row {} (Ctrl+M pins more, Esc clears pending)",
@@ -2317,6 +2333,14 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     (
         "{}左 {} 行 / 右 {} 行 · 相同 {}，左删 {}，右增 {}",
         "{}left {} / right {} lines · {} same, {} removed, {} added",
+    ),
+    (
+        "左 {} 行 / 右 {} 行 · 相同 {}，左删 {}，右增 {}",
+        "Left {} / right {} lines · {} same, {} removed, {} added",
+    ),
+    (
+        "左 {} 行 / 右 {} 行 · 相同 {}，左删 {}，右增 {}，次要 {}",
+        "Left {} / right {} lines · {} same, {} removed, {} added, {} minor",
     ),
     (
         "{}左 {} 行 / 右 {} 行 · 相同 {}，左删 {}，右增 {}（已忽略 {} 行次要差异）",

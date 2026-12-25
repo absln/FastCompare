@@ -17,6 +17,7 @@ fc-core = { path = "../fc-core" }
 # 与 MarkDocs、DbGlass 统一：crates.io 官方 gpui 0.3.0 + Rust 1.100.1
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
+gpui-kit.workspace = true
 # 文件对话框。Linux 上 rfd 的 build.rs 要求**恰好**选一个后端，否则直接 panic：
 #   You need to enable exactly one backend feature: `gtk3`, `gtk4` or `xdg-portal`
 # xdg-portal 走桌面门户（不引入 GTK 头文件），Windows/macOS 用各自的系统实现，

@@ -13,14 +13,39 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, FocusHandle, MouseButton, Render, SharedString, Subscription,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowControlArea, WindowOptions, div, px,
-    rgb, size,
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, MouseButton, Render, SharedString,
+    Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowControlArea,
+    WindowOptions, div, px, rgb, size,
 };
+use gpui_kit::component::IndexPath;
+use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 
-use crate::i18n::{Lang, tr, trf, trs};
+use crate::i18n::{self, Lang, tr, trf, trs};
 use crate::update;
 use crate::{ACCENT, BG, BORDER, CompareRule, DIM, FG, FIELD, Fcmp, PANEL, shellmenu};
+
+/// 下拉选项：`value` 是存盘 / 识别用的短名，`title` 是界面上看到的文字。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ComboItem {
+    pub value: String,
+    pub title: SharedString,
+}
+
+impl gpui_kit::component::searchable_list::SearchableListItem for ComboItem {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+}
+
+/// 通用页下拉的 gpui-kit 状态：单选 `SelectState`。
+pub(crate) type ComboState = SelectState<SearchableVec<ComboItem>>;
 
 /// 设置窗默认 / 最小尺寸（逻辑像素），和 DbGlass 的 860×620 / 720×480 同一量级
 const SETTINGS_W: f32 = 860.0;
@@ -50,6 +75,15 @@ impl SettingsTab {
             SettingsTab::General => trs("通用"),
             SettingsTab::Shortcuts => trs("快捷键"),
             SettingsTab::About => trs("关于"),
+        }
+    }
+
+    /// 导航项前的小图标：复用现有内嵌 SVG，和工具栏同一套资源。
+    fn icon(self) -> &'static str {
+        match self {
+            SettingsTab::General => "icons/home.svg",
+            SettingsTab::Shortcuts => "icons/syntax.svg",
+            SettingsTab::About => "icons/sections.svg",
         }
     }
 
@@ -152,7 +186,11 @@ impl Fcmp {
 
     /// 设置窗的主体：左分类 + 右内容。**外框（标题栏、关闭按钮、窗口尺寸）在独立窗口那边**，
     /// 这里只画里面那两块，状态还都归 `Fcmp`。
-    pub(crate) fn settings_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn settings_body(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tab = self.settings_tab;
 
         // 左列分类
@@ -169,15 +207,25 @@ impl Fcmp {
                 div()
                     .id(item.id())
                     .flex()
+                    .flex_row()
                     .items_center()
+                    .gap_2()
                     .h(px(32.0))
                     .px_3()
                     .rounded_md()
                     .cursor_pointer()
                     .text_sm()
-                    .text_color(rgb(if on { ACCENT } else { FG }))
-                    .when(on, |this| this.bg(rgb(FIELD)))
-                    .hover(|style| style.bg(rgb(FIELD)))
+                    .text_color(rgb(if on { FG } else { DIM }))
+                    .when(on, |this| this.bg(rgb(0x1f232b)))
+                    .hover(|style| style.bg(rgb(0x1f232b)))
+                    .child(
+                        gpui::svg()
+                            .path(item.icon())
+                            .w(px(13.0))
+                            .h(px(13.0))
+                            .flex_shrink_0()
+                            .text_color(rgb(if on { FG } else { DIM })),
+                    )
                     .child(item.title())
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.settings_tab = item;
@@ -187,9 +235,9 @@ impl Fcmp {
         }
 
         let body = match tab {
-            SettingsTab::General => self.cfg_general(cx),
+            SettingsTab::General => self.cfg_general(window, cx),
             SettingsTab::Shortcuts => self.cfg_shortcuts(cx),
-            SettingsTab::About => self.cfg_about(cx),
+            SettingsTab::About => self.cfg_about(window, cx),
         };
 
         div()
@@ -216,102 +264,339 @@ impl Fcmp {
             .into_any_element()
     }
 
-    /// 通用：界面语言 + 主题样式 + 默认比较规则
-    fn cfg_general(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let current = crate::i18n::lang();
-        let lang_buttons = div()
-            .flex()
-            .flex_row()
-            .gap_1()
-            .children(Lang::all().into_iter().map(|lang| {
-                let on = lang == current;
-                div()
-                    .id(gpui::SharedString::from(format!("cfg-lang-{}", lang.key())))
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if on { ACCENT } else { BORDER }))
-                    .text_sm()
-                    .text_color(rgb(if on { FG } else { DIM }))
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(rgb(ACCENT)))
-                    .child(lang.label())
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        crate::i18n::set_lang(lang);
-                        this.saved.lang = lang.key().to_string();
-                        this.persist();
-                        cx.notify();
-                    }))
-            }));
+    /// 通用：界面语言 + 主题样式 + 默认比较规则（三项都是 gpui-kit 下拉）
+    fn cfg_general(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // 首开时建下拉实体，订阅选中事件；之后每帧回灌选项文字与当前选中项。
+        self.ensure_cfg_combos(window, cx);
+        self.sync_lang_combo(window, cx);
+        self.sync_theme_combo(window, cx);
+        self.sync_rule_combo(window, cx);
 
-        // 主题样式：跟随系统 / 明色 / 暗色。跟随系统时每帧按窗口外观校准一次，
-        // 系统在设置里换主题，这边下一次重画就跟上。
-        let now = self.theme_setting();
-        let mut theme_buttons = div().flex().flex_row().gap_1();
-        for (value, label) in [
-            ("system", trs("跟随系统")),
-            ("light", trs("明色")),
-            ("dark", trs("暗色")),
-        ] {
-            let on = now == value;
-            theme_buttons = theme_buttons.child(
-                div()
-                    .id(gpui::SharedString::from(format!("cfg-theme-{value}")))
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if on { ACCENT } else { BORDER }))
-                    .text_sm()
-                    .text_color(rgb(if on { FG } else { DIM }))
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(rgb(ACCENT)))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.set_theme_setting(value, cx);
-                    })),
-            );
-        }
-
-        // 默认比较规则：新开的一对路径按这一档走，目录工具栏里随时能改单个会话。
+        let lang_row = cfg_row(
+            trs("界面语言"),
+            Self::combo_element(self.lang_combo.as_ref().unwrap()),
+        );
+        let theme_row = cfg_row(
+            trs("主题样式"),
+            Self::combo_element(self.theme_combo.as_ref().unwrap()),
+        );
+        let rule_row = cfg_row(
+            trs("默认比较规则"),
+            Self::combo_element(self.rule_combo.as_ref().unwrap()),
+        );
         let rule = self.rule;
-        let rule_button = div()
-            .id("cfg-rule")
-            .px_3()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(BORDER))
-            .text_sm()
-            .text_color(rgb(FG))
-            .cursor_pointer()
-            .hover(|style| style.border_color(rgb(ACCENT)))
-            .child(SharedString::from(format!("{} ▸", rule.label())))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                let at = CompareRule::ALL
-                    .iter()
-                    .position(|rule| *rule == this.rule)
-                    .unwrap_or(0);
-                let next = CompareRule::ALL[(at + 1) % CompareRule::ALL.len()];
-                this.rule = next;
-                this.content = next.content();
-                this.status =
-                    trf(format!("默认比较规则：{} —— {}", next.label(), next.hint())).into();
-                this.persist();
-                cx.notify();
-            }));
 
         div()
             .flex()
             .flex_col()
             .gap_4()
-            .child(cfg_row(trs("界面语言"), lang_buttons))
-            .child(cfg_row(trs("主题样式"), theme_buttons))
-            .child(cfg_row(trs("默认比较规则"), rule_button))
-            .child(div().text_xs().text_color(rgb(DIM)).child(rule.hint()))
-            .child(cfg_divider())
+            .child(cfg_group(
+                trs("外观"),
+                vec![
+                    lang_row,
+                    theme_row,
+                    rule_row,
+                    div()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(rule.hint())
+                        .into_any_element(),
+                ],
+            ))
             .child(self.cfg_integration(cx))
+            .into_any_element()
+    }
+
+    /// 语言下拉选项：`value` 存短名，`title` 显示文案。
+    fn lang_items() -> Vec<ComboItem> {
+        Lang::all()
+            .into_iter()
+            .map(|lang| ComboItem {
+                value: lang.key().to_string(),
+                title: SharedString::from(lang.label()),
+            })
+            .collect()
+    }
+
+    /// 主题下拉选项。
+    fn theme_items() -> Vec<ComboItem> {
+        [
+            ("system", trs("跟随系统")),
+            ("light", trs("明色")),
+            ("dark", trs("暗色")),
+        ]
+        .into_iter()
+        .map(|(value, label)| ComboItem {
+            value: value.to_string(),
+            title: SharedString::from(label),
+        })
+        .collect()
+    }
+
+    /// 比较规则下拉选项。
+    fn rule_items() -> Vec<ComboItem> {
+        CompareRule::ALL
+            .iter()
+            .map(|rule| ComboItem {
+                value: rule.key().to_string(),
+                title: SharedString::from(rule.label()),
+            })
+            .collect()
+    }
+
+    /// 更新源下拉选项：自动 / CNB / GitHub。
+    fn source_items() -> Vec<ComboItem> {
+        [
+            ("auto", trs("自动（CNB 优先）")),
+            ("cnb", "CNB"),
+            ("github", "GitHub"),
+        ]
+        .into_iter()
+        .map(|(value, label)| ComboItem {
+            value: value.to_string(),
+            title: SharedString::from(label),
+        })
+        .collect()
+    }
+
+    /// 通用页三个下拉（语言 / 主题 / 比较规则）的实体懒创建与选中订阅。
+    ///
+    /// kit 的 `SelectState` 构造需要当前 `Window`，而首帧渲染前没有窗口句柄，所以
+    /// 状态实体在 `cfg_general`（已有 `&mut Window`）里建；选项 / 选中值每帧回灌。
+    fn ensure_cfg_combos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lang_combo.is_none() {
+            self.lang_combo = Some(self.new_lang_combo(window, cx));
+        }
+        if self.theme_combo.is_none() {
+            self.theme_combo = Some(self.new_theme_combo(window, cx));
+        }
+        if self.rule_combo.is_none() {
+            self.rule_combo = Some(self.new_rule_combo(window, cx));
+        }
+    }
+
+    fn new_lang_combo(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ComboState> {
+        let items = Self::lang_items();
+        let selected = i18n::lang().key().to_string();
+        let state = cx.new(|cx| {
+            let ix = items
+                .iter()
+                .position(|i| i.value == selected)
+                .map(IndexPath::new);
+            SelectState::new(SearchableVec::new(items), ix, window, cx)
+        });
+        let this = cx.weak_entity();
+        let sub = cx.subscribe_in(
+            &state,
+            window,
+            move |_this, _combo, event: &SelectEvent<SearchableVec<ComboItem>>, _window, cx| {
+                let SelectEvent::Confirm(Some(value)) = event else {
+                    return;
+                };
+                let value = value.clone();
+                if let Some(this) = this.upgrade() {
+                    this.update(cx, |this, cx| {
+                        if let Some(lang) = Lang::of(value.as_str()) {
+                            i18n::set_lang(lang);
+                            this.saved.lang = lang.key().to_string();
+                            this.persist();
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+        );
+        // 订阅挂在宿主实体上，下拉实体释放时随宿主一起断
+        self.combo_subs.push(sub);
+        state
+    }
+
+    fn sync_lang_combo(&self, window: &mut Window, cx: &mut App) {
+        let Some(combo) = self.lang_combo.as_ref() else {
+            return;
+        };
+        let items = Self::lang_items();
+        let selected = i18n::lang().key().to_string();
+        combo.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(items), window, cx);
+            state.set_selected_value(&selected, window, cx);
+        });
+    }
+
+    fn new_theme_combo(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ComboState> {
+        let items = Self::theme_items();
+        let selected = self.theme_setting().to_string();
+        let state = cx.new(|cx| {
+            let ix = items
+                .iter()
+                .position(|i| i.value == selected)
+                .map(IndexPath::new);
+            SelectState::new(SearchableVec::new(items), ix, window, cx)
+        });
+        let this = cx.weak_entity();
+        let sub = cx.subscribe_in(
+            &state,
+            window,
+            move |_this, _combo, event: &SelectEvent<SearchableVec<ComboItem>>, _window, cx| {
+                let SelectEvent::Confirm(Some(value)) = event else {
+                    return;
+                };
+                let value = value.clone();
+                if let Some(this) = this.upgrade() {
+                    let resolved = match value.as_str() {
+                        "light" => "light",
+                        "dark" => "dark",
+                        _ => "system",
+                    };
+                    this.update(cx, |this, cx| this.set_theme_setting(resolved, cx));
+                }
+            },
+        );
+        self.combo_subs.push(sub);
+        state
+    }
+
+    fn sync_theme_combo(&self, window: &mut Window, cx: &mut App) {
+        let Some(combo) = self.theme_combo.as_ref() else {
+            return;
+        };
+        let items = Self::theme_items();
+        let selected = self.theme_setting().to_string();
+        combo.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(items), window, cx);
+            state.set_selected_value(&selected, window, cx);
+        });
+    }
+
+    fn new_rule_combo(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ComboState> {
+        let items = Self::rule_items();
+        let selected = self.rule.key().to_string();
+        let state = cx.new(|cx| {
+            let ix = items
+                .iter()
+                .position(|i| i.value == selected)
+                .map(IndexPath::new);
+            SelectState::new(SearchableVec::new(items), ix, window, cx)
+        });
+        let this = cx.weak_entity();
+        let sub = cx.subscribe_in(
+            &state,
+            window,
+            move |_this, _combo, event: &SelectEvent<SearchableVec<ComboItem>>, _window, cx| {
+                let SelectEvent::Confirm(Some(value)) = event else {
+                    return;
+                };
+                let value = value.clone();
+                if let Some(this) = this.upgrade() {
+                    this.update(cx, |this, cx| {
+                        if let Some(rule) = CompareRule::of(value.as_str()) {
+                            this.rule = rule;
+                            this.content = rule.content();
+                            this.status =
+                                trf(format!("默认比较规则：{} —— {}", rule.label(), rule.hint()))
+                                    .into();
+                            this.persist();
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+        );
+        self.combo_subs.push(sub);
+        state
+    }
+
+    fn sync_rule_combo(&self, window: &mut Window, cx: &mut App) {
+        let Some(combo) = self.rule_combo.as_ref() else {
+            return;
+        };
+        let items = Self::rule_items();
+        let selected = self.rule.key().to_string();
+        combo.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(items), window, cx);
+            state.set_selected_value(&selected, window, cx);
+        });
+    }
+
+    /// 关于页更新源下拉：懒建实体 + 选中订阅，口径与通用页三个下拉一致。
+    fn ensure_source_combo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.source_combo.is_none() {
+            self.source_combo = Some(self.new_source_combo(window, cx));
+        }
+    }
+
+    fn new_source_combo(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ComboState> {
+        let items = Self::source_items();
+        let selected = update::source_pref();
+        let state = cx.new(|cx| {
+            let ix = items
+                .iter()
+                .position(|i| i.value == selected)
+                .map(IndexPath::new);
+            SelectState::new(SearchableVec::new(items), ix, window, cx)
+        });
+        let this = cx.weak_entity();
+        let sub = cx.subscribe_in(
+            &state,
+            window,
+            move |_this, _combo, event: &SelectEvent<SearchableVec<ComboItem>>, _window, cx| {
+                let SelectEvent::Confirm(Some(value)) = event else {
+                    return;
+                };
+                let value = value.clone();
+                if let Some(this) = this.upgrade() {
+                    this.update(cx, |this, cx| {
+                        let changed = update::source_pref() != value;
+                        update::set_source_pref(&value);
+                        this.saved.update_source = value.clone();
+                        this.persist();
+                        this.status = trf(format!("更新源：{}", source_label(&value))).into();
+                        // 换了源就按新源重查一次：状态行不能还挂着上一个源的结论
+                        if changed {
+                            this.start_update_check(true, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            },
+        );
+        self.combo_subs.push(sub);
+        state
+    }
+
+    fn sync_source_combo(&self, window: &mut Window, cx: &mut App) {
+        let Some(combo) = self.source_combo.as_ref() else {
+            return;
+        };
+        let items = Self::source_items();
+        let selected = update::source_pref();
+        combo.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(items), window, cx);
+            state.set_selected_value(&selected, window, cx);
+        });
+    }
+
+    /// 把下拉实体包成可塞进设置行的元素。
+    fn combo_element(combo: &Entity<ComboState>) -> AnyElement {
+        Select::new(combo)
+            .menu_width(px(168.0))
+            .cleanable(false)
             .into_any_element()
     }
 
@@ -346,7 +631,7 @@ impl Fcmp {
     /// 操作系统集成：资源管理器 / 文件管理器里的两个右键动词。
     ///
     /// 单独成页时要点两次（先切页再点按钮）才够得着，开关又只有一两个，
-    /// 所以并进「通用」页底部分一段：上面是外观与默认规则，下面是跟系统打交道的那一格。
+    /// 所以并进「通用」页底部分一组：上面是外观与默认规则，下面是跟系统打交道的那一格。
     fn cfg_integration(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let installed = self.menu_installed;
         let state = div()
@@ -375,110 +660,26 @@ impl Fcmp {
                 |this, cx| this.toggle_menu(cx),
             ));
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(cfg_section(trs("操作系统集成")))
-            .child(cfg_row(
+        cfg_group(
+            trs("操作系统集成"),
+            vec![cfg_row(
                 trf(format!("{}菜单", shellmenu::platform_label())),
                 state,
-            ))
-            .into_any_element()
+            )],
+        )
     }
 
     /// 关于：应用身份卡 + 软件更新（更新源 / 状态 / 进度 / 按钮）+ 更新日志。
     ///
     /// 版式对齐 DbGlass 的选项窗：一张卡一件东西，标题用小号分组标签，进度条压在状态行下面。
-    fn cfg_about(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let pref = update::source_pref();
-        // 更新源：下拉（和 DbGlass 的选项页一样），不是一个横排的三段按钮。
-        // 展开状态挂在主视图上，点这一块外面就收（`on_mouse_down_out`）。
-        let mut source_list = div()
-            // 挂在整张卡的末尾（`top` = 卡片内边距 + 触发按钮高度），这样下拉画在
-            // 状态行 / 按钮之上；塞在触发按钮里会被后面的兄弟节点盖住。
-            .absolute()
-            .top(px(44.0))
-            .right(px(12.0))
-            .w(px(168.0))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .p(px(4.0))
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
-            .shadow_lg();
-        for (value, label) in [
-            ("auto", trs("自动（CNB 优先）")),
-            ("cnb", "CNB"),
-            ("github", "GitHub"),
-        ] {
-            let on = pref == value;
-            let picked = value.to_string();
-            source_list = source_list.child(
-                div()
-                    .id(gpui::SharedString::from(format!("cfg-src-{value}")))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .text_sm()
-                    .text_color(rgb(if on { FG } else { DIM }))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(FIELD)))
-                    .child(label)
-                    .child(div().text_xs().text_color(rgb(ACCENT)).child(if on {
-                        "✓"
-                    } else {
-                        ""
-                    }))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        let changed = update::source_pref() != picked;
-                        update::set_source_pref(&picked);
-                        this.saved.update_source = picked.clone();
-                        this.update_source_open = false;
-                        this.persist();
-                        this.status = trf(format!("更新源：{}", source_label(&picked))).into();
-                        // 换了源就按新源重查一次：状态行不能还挂着上一个源的结论
-                        if changed {
-                            this.start_update_check(true, cx);
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-
-        let open = self.update_source_open;
-        let trigger = div()
-            .id("cfg-src-trigger")
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .w(px(168.0))
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(if open { ACCENT } else { BORDER }))
-            .bg(rgb(PANEL))
-            .text_sm()
-            .text_color(rgb(FG))
-            .cursor_pointer()
-            .hover(|style| style.border_color(rgb(ACCENT)))
-            .child(SharedString::from(source_label(&pref)))
-            .child(div().text_xs().text_color(rgb(DIM)).child("▾"))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                this.update_source_open = !this.update_source_open;
-                cx.notify();
-            }));
+    fn cfg_about(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // 更新源下拉：gpui-kit Select，浮层 / 收起 / 键盘导航都由组件自己管。
+        self.ensure_source_combo(window, cx);
+        self.sync_source_combo(window, cx);
+        let source_row = cfg_row(
+            trs("更新源"),
+            Self::combo_element(self.source_combo.as_ref().unwrap()),
+        );
 
         // 有新版本时「检查更新」让位给「下载并安装」，这里统一问 Status 要这个判断。
         let available = self.update.status.is_available();
@@ -738,7 +939,7 @@ impl Fcmp {
             .child(
                 cfg_card()
                     .relative()
-                    .child(div().px_3().pt_3().child(cfg_row(trs("更新源"), trigger)))
+                    .child(div().px_3().pt_3().child(source_row))
                     .child(
                         div()
                             .flex()
@@ -772,16 +973,7 @@ impl Fcmp {
                             .child(trs(
                                 "「自动」先试 CNB，再退回 GitHub；选中某一条只是把它排到最前，连不上仍然会换下一条。",
                             )),
-                    )
-                    // 下拉放最后一个子节点：兄弟节点之后绘制，才不会被状态行盖住
-                    .when(open, |element| element.child(source_list))
-                    // 点这张卡外面就收起下拉，别让它一直挂在那儿
-                    .on_mouse_down_out(cx.listener(|this, _event, _window, cx| {
-                        if this.update_source_open {
-                            this.update_source_open = false;
-                            cx.notify();
-                        }
-                    })),
+                    ),
             );
 
         if has_notes {
@@ -856,16 +1048,6 @@ fn source_label(value: &str) -> String {
     }
 }
 
-/// 一条细分隔线：把「通用」页里的几组开关分开，不用另开一页
-fn cfg_divider() -> AnyElement {
-    div()
-        .h(px(1.0))
-        .w_full()
-        .bg(rgb(BORDER))
-        .my_1()
-        .into_any_element()
-}
-
 /// 一组开关的小标题：小字号 + 半粗 + 淡色，读起来是分组标题而不是能点的链接
 fn cfg_section(title: impl Into<SharedString>) -> AnyElement {
     div()
@@ -873,6 +1055,27 @@ fn cfg_section(title: impl Into<SharedString>) -> AnyElement {
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(rgb(DIM))
         .child(title.into())
+        .into_any_element()
+}
+
+/// 一张分组卡片：标题在卡片外上方，卡片内把若干行设置包成一整块深色底。
+/// 对齐参考图里「Appearance & Fonts」那种：行与行之间不再各自描边，只靠卡片底色分隔。
+fn cfg_group(title: impl Into<SharedString>, rows: Vec<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(cfg_section(title))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded(px(8.0))
+                .bg(rgb(FIELD))
+                .children(rows),
+        )
         .into_any_element()
 }
 
@@ -1005,12 +1208,12 @@ impl SettingsWindow {
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 内容由主视图画（状态都在它身上）；主视图没了就画个空壳，别 panic
         let body = self
             .app
             .upgrade()
-            .map(|app| app.update(cx, |app, cx| app.settings_body(cx)))
+            .map(|app| app.update(cx, |app, cx| app.settings_body(window, cx)))
             .unwrap_or_else(|| div().into_any_element());
 
         div()
