@@ -18481,19 +18481,6 @@ impl Fcmp {
                     .w(px(340.0))
                     .flex_shrink_0()
                     .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_lg().text_color(rgb(FG)).child(tr("新建比较")))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(DIM))
-                                    .child(tr("开一个空白比较，自己填左右路径；文件和目录都行。")),
-                            ),
-                    )
                     .child(card(
                         "home-new-blank",
                         "icons/plus.svg",
@@ -18541,14 +18528,6 @@ impl Fcmp {
                             .children(sessions)
                             .into_any_element()
                     })
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .text_xs()
-                            .text_color(rgb(DIM))
-                            .child(tr("数据在 %APPDATA%\\fcmp\\session.json")),
-                    ),
             )
             .into_any_element()
     }
@@ -19198,14 +19177,13 @@ impl Fcmp {
                             .py_4()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child(tr("比较完一对目录 / 归档就会自动出现在这里，不需要手动保存。"))
+                            .child(tr(
+                                "比较完一对目录 / 归档就会自动出现在这里，不需要手动保存。",
+                            ))
                             .into_any_element()
                     } else {
                         div().flex().flex_col().children(rows).into_any_element()
-                    })
-                    .child(div().px_3().py_1p5().text_xs().text_color(rgb(DIM)).child(
-                        tr("点任意会话在新标签里重开；☆ 置顶、✎ 改名、× 删除。数据在 %APPDATA%\\fcmp\\session.json"),
-                    )),
+                    }),
             )
             .into_any_element()
     }
