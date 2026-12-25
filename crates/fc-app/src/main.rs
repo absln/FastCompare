@@ -2459,7 +2459,11 @@ impl Fcmp {
             incoming: None,
             menu_installed: false,
             drop_side: None,
-            update: update::State::default(),
+            update: update::State {
+                // 一进来「关于」就有日志可看：本版本自带的那段（编进二进制，离线也有）
+                notes: update::local_notes(),
+                ..update::State::default()
+            },
         };
         // 会话列表和上次的路径一起读进来。
         app.saved = store::load();
@@ -18035,9 +18039,23 @@ impl Fcmp {
                         this.update.status = update::Status::Available(version.clone());
                         this.status =
                             trf(format!("有新版本 {}：到主页点「下载并安装」", version)).into();
+                        // 更新日志：先按新版本问源上那份，源里还没这一版就退回本版本的
+                        let wanted = version.clone();
+                        cx.spawn(async move |this, cx| {
+                            let notes = cx
+                                .background_executor()
+                                .spawn(async move { update::notes(&wanted) })
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.update.notes = notes;
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     }
                     Ok(None) => {
                         this.update.status = update::Status::UpToDate;
+                        this.update.notes = update::local_notes();
                         if manual {
                             this.status =
                                 trf(format!("已是最新版本 {}", update::APP_VERSION)).into();
@@ -18091,8 +18109,13 @@ impl Fcmp {
                     update::percent_of(downloaded, if size > 0 { Some(size) } else { None });
                 let running = this
                     .update(cx, |this, cx| {
-                        if this.update.percent != percent {
+                        if this.update.percent != percent
+                            || this.update.downloaded != downloaded
+                            || this.update.total != size
+                        {
                             this.update.percent = percent;
+                            this.update.downloaded = downloaded;
+                            this.update.total = size;
                             cx.notify();
                         }
                         matches!(this.update.status, update::Status::Downloading)

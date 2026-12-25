@@ -161,6 +161,13 @@ pub struct State {
     pub status: Status,
     /// 下载进度百分比（服务器没给 `Content-Length` 时是 `None`）。
     pub percent: Option<u32>,
+    /// 已经下到的字节数 / 总字节数（总长未知时是 0）。「关于」页把它拼成
+    /// 「4.0 MB / 9.8 MB（41%）」，比只有一个百分比好判断卡在哪儿。
+    pub downloaded: u64,
+    pub total: u64,
+    /// 「关于」页要显示的更新日志正文（不含版本标题行）。启动时是本版本自带的那段，
+    /// 查到新版本后换成新版本的那段。
+    pub notes: Option<String>,
     /// 每次检查 +1：跑完发现过程中又发起过一次，就把这次的结果丢掉（只认最新的）。
     pub serial: u64,
 }
@@ -360,6 +367,107 @@ pub fn percent_of(downloaded: u64, total: Option<u64>) -> Option<u32> {
     }
 }
 
+/// 字节数换成人读的大小：`4.0 MB`、`912 B`。
+///
+/// 按 1024 进制、只留一位小数——进度那一行要能一眼扫过去，不是让人做除法。
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let size = bytes as f64;
+    if size < KB {
+        format!("{bytes} B")
+    } else if size < MB {
+        format!("{:.1} KB", size / KB)
+    } else if size < GB {
+        format!("{:.1} MB", size / MB)
+    } else {
+        format!("{:.2} GB", size / GB)
+    }
+}
+
+/// 更新日志的文件名：仓库默认分支根上的那份 markdown。
+const CHANGELOG_FILE: &str = "CHANGELOG_zh.md";
+
+/// 读更新日志的两条地址，顺序跟 [`manifest_urls`] 一致：选中的源排第一，另一条兜底。
+///
+/// 都是「直接读仓库里的文件」，不需要为日志多发一份 release 资产；分支写死 `master`，
+/// 与 `release.yml` 提交清单的那个分支一致。
+fn changelog_urls() -> [String; 2] {
+    let github = format!(
+        "https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/master/{CHANGELOG_FILE}"
+    );
+    let cnb = format!("https://cnb.cool/absln/fastcompare/-/git/raw/master/{CHANGELOG_FILE}");
+    match source_pref().as_str() {
+        "github" => [github, cnb],
+        _ => [cnb, github],
+    }
+}
+
+/// 读一份纯文本文件；拿不到就给 `None`（日志读不到不该在界面上报错）。
+///
+/// 复用 `self_update` 自带的下载器，不再多引一个 HTTP 库。
+fn fetch_text(url: &str) -> Option<String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    self_update::Download::from_url(url)
+        .timeout(TIMEOUT)
+        .download_to(&mut bytes)
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// 从整份更新日志里切出 `## [版本] …` 那一段（含标题行，方便界面把它画成小标题）。
+///
+/// 段落止于下一个 `## [` 标题；文件里没有这个版本就给 `None`——镜像没同步上来时
+/// 不该把别的版本的日志当成这一版的。
+fn section_of(text: &str, version: &str) -> Option<String> {
+    let head = format!("## [{version}]");
+    let mut body: Vec<&str> = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        if line.starts_with("## [") {
+            if inside {
+                break;
+            }
+            // `## [0.1.1]` 不能吃掉 `## [0.1.13]`：标题后面必须紧跟空格或直接行尾
+            inside = match line.strip_prefix(&head) {
+                Some(rest) => rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace()),
+                None => false,
+            };
+            if inside {
+                body.push(line);
+            }
+            continue;
+        }
+        if inside {
+            body.push(line);
+        }
+    }
+    let body = body.join("\n").trim().to_string();
+    (!body.is_empty()).then_some(body)
+}
+
+/// 本版本自带的更新日志：编译期把仓库里那份打进来，离线也看得到。
+pub fn local_notes() -> Option<String> {
+    section_of(include_str!("../../../CHANGELOG_zh.md"), APP_VERSION)
+}
+
+/// 某个版本的更新日志正文：先问源上的最新文件，读不到就用本版本自带的那份。
+///
+/// 只在「查到新版本」时按新版本号调用；源里还没有这一版（镜像落后）就退回本版本的，
+/// 界面上宁可显示旧日志，也不留一块空白。
+pub fn notes(version: &str) -> Option<String> {
+    for url in changelog_urls() {
+        let want = version.to_string();
+        if let Ok(Some(section)) = with_deadline(TIMEOUT + Duration::from_secs(2), move || {
+            fetch_text(&url).and_then(|text| section_of(&text, &want))
+        }) {
+            return Some(section);
+        }
+    }
+    local_notes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +542,35 @@ mod tests {
         let t = std::time::Instant::now();
         let out = check();
         println!("live_check {:?} in {:?}", out, t.elapsed());
+    }
+
+    /// 字节数按 1024 进制换算，只留一位小数：进度行不该让人做除法。
+    #[test]
+    fn bytes_are_readable() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(912), "912 B");
+        assert_eq!(format_bytes(4 * 1024), "4.0 KB");
+        assert_eq!(format_bytes(4_194_304), "4.0 MB");
+        assert_eq!(format_bytes(10_276_045), "9.8 MB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GB");
+    }
+
+    /// 日志按版本切段：`## [0.1.1]` 不能吃掉 `## [0.1.13]`，段落止于下一个标题。
+    #[test]
+    fn changelog_section_is_cut_by_version() {
+        let text = "# 更新日志\n\n## [0.1.13] 2026-12-25\n\n**新增**\n- 甲\n\n## [0.1.1] 2026-12-01\n\n- 乙\n";
+        let section = section_of(text, "0.1.13").expect("0.1.13 该有");
+        assert!(section.starts_with("## [0.1.13] 2026-12-25"));
+        assert!(section.contains("- 甲"));
+        assert!(!section.contains("乙"), "不能把下一个版本的段落带进来");
+        // 前缀相同但版本不同的标题不算命中
+        assert!(section_of(text, "0.1.1").unwrap().contains("乙"));
+        assert!(section_of(text, "0.1.2").is_none());
+        // 仓库里那份必须有当前版本的一段，否则「关于」页永远看不到日志
+        assert!(
+            local_notes().is_some(),
+            "CHANGELOG_zh.md 里缺 {APP_VERSION} 的段落"
+        );
     }
 
     /// 版本比较：镜像停在旧版本时不能当「已是最新」，否则更新会被悄悄藏起来。

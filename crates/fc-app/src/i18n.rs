@@ -2418,6 +2418,15 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ("更新失败：{}", "Update failed: {}"),
     ("已更新到 {}，正在重启", "Updated to {}, restarting"),
     ("已更新到 {}，正在重启…", "Updated to {}, restarting…"),
+    // ---- 「关于」页的卡片（对齐 DbGlass 的选项窗）----
+    ("软件更新", "Software Update"),
+    ("更新源", "Update source"),
+    ("GitHub 仓库", "GitHub repository"),
+    ("版本 {}", "Version {}"),
+    ("更新日志", "Changelog"),
+    ("更新日志已复制", "Changelog copied"),
+    ("下载 {} / {}（{}%）", "Downloading {} / {} ({}%)"),
+    ("已下载 {}", "Downloaded {}"),
 ];
 
 #[cfg(test)]

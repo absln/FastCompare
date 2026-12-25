@@ -387,7 +387,9 @@ impl Fcmp {
             .into_any_element()
     }
 
-    /// 关于：版本信息 + 检查更新（更新源支持 CNB / GitHub）
+    /// 关于：应用身份卡 + 软件更新（更新源 / 状态 / 进度 / 按钮）+ 更新日志。
+    ///
+    /// 版式对齐 DbGlass 的选项窗：一张卡一件东西，标题用小号分组标签，进度条压在状态行下面。
     fn cfg_about(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let pref = update::source_pref();
         let mut seg = div().flex().flex_row().gap_1();
@@ -406,16 +408,22 @@ impl Fcmp {
                     .rounded_md()
                     .border_1()
                     .border_color(rgb(if on { ACCENT } else { BORDER }))
+                    .bg(rgb(if on { FIELD } else { PANEL }))
                     .text_sm()
                     .text_color(rgb(if on { FG } else { DIM }))
                     .cursor_pointer()
                     .hover(|style| style.border_color(rgb(ACCENT)))
                     .child(label)
                     .on_click(cx.listener(move |this, _event, _window, cx| {
+                        let changed = update::source_pref() != picked;
                         update::set_source_pref(&picked);
                         this.saved.update_source = picked.clone();
                         this.persist();
                         this.status = trf(format!("更新源：{}", source_label(&picked))).into();
+                        // 换了源就按新源重查一次：状态行不能还挂着上一个源的结论
+                        if changed {
+                            this.start_update_check(true, cx);
+                        }
                         cx.notify();
                     })),
             );
@@ -423,9 +431,10 @@ impl Fcmp {
 
         // 有新版本时「检查更新」让位给「下载并安装」，这里统一问 Status 要这个判断。
         let available = self.update.status.is_available();
-        let (text, busy) = match &self.update.status {
+        let busy = self.update.status.is_busy();
+        let (text, danger) = match &self.update.status {
             update::Status::Idle => (tr("还没检查过；点「检查更新」看看有没有新版本"), false),
-            update::Status::Checking => (tr("正在检查更新…"), true),
+            update::Status::Checking => (tr("正在检查更新…"), false),
             update::Status::UpToDate => {
                 (trf(format!("已是最新版本 {}", update::APP_VERSION)), false)
             }
@@ -437,23 +446,70 @@ impl Fcmp {
                     Some(percent) => trf(format!("正在下载新版本… {percent}%")),
                     None => tr("正在下载新版本…"),
                 },
-                true,
+                false,
             ),
             update::Status::Installed(version) => {
                 (trf(format!("{version} 已装好，正在重启")), true)
             }
-            update::Status::Failed(error) => (trf(format!("检查失败：{error}")), false),
+            update::Status::Failed(error) => (trf(format!("检查失败：{error}")), true),
         };
 
-        let mut actions = div().flex().flex_row().gap_2().child(cfg_button(
-            "cfg-check",
-            trs("检查更新"),
-            !busy && !available,
-            cx,
-            |this, cx| {
-                this.start_update_check(true, cx);
-            },
-        ));
+        // 状态行下面那条进度：只有真在下载时才画，条上方的字节数比百分比好判断卡在哪儿
+        let progress = matches!(self.update.status, update::Status::Downloading).then(|| {
+            let percent = self.update.percent.map(|p| p.min(100));
+            let ratio = percent.map(|p| p as f32 / 100.0).unwrap_or(0.0);
+            let caption = match (self.update.total, percent) {
+                (total, Some(percent)) if total > 0 => format!(
+                    "下载 {} / {}（{}%）",
+                    update::format_bytes(self.update.downloaded),
+                    update::format_bytes(total),
+                    percent
+                ),
+                _ => format!("已下载 {}", update::format_bytes(self.update.downloaded)),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .w_full()
+                .max_w(px(360.0))
+                .child(
+                    div()
+                        .h(px(4.0))
+                        .w_full()
+                        .rounded_full()
+                        .bg(rgb(BORDER))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(ratio.max(0.02)))
+                                .rounded_full()
+                                .bg(rgb(ACCENT)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(SharedString::from(caption)),
+                )
+        });
+
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(cfg_button(
+                "cfg-check",
+                trs("检查更新"),
+                !busy && !available,
+                cx,
+                |this, cx| {
+                    this.start_update_check(true, cx);
+                },
+            ));
         if available {
             actions = actions.child(cfg_button(
                 "cfg-install",
@@ -464,50 +520,265 @@ impl Fcmp {
             ));
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
+        // 更新日志：一段 markdown 只认三种行——版本标题、**分组**、- 条目
+        let notes = self.update.notes.clone().unwrap_or_default();
+        let mut log = div().flex().flex_col().gap_1().w_full();
+        let mut copy_text = String::new();
+        for line in notes.lines() {
+            let text = line.trim();
+            if text.is_empty() || text.starts_with('>') {
+                continue;
+            }
+            copy_text.push_str(text.trim_start_matches("- "));
+            copy_text.push('\n');
+            log = log.child(if let Some(rest) = text.strip_prefix("## [") {
                 div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(FG))
-                    .child("FastCompare"),
-            )
-            .child(
+                    .child(SharedString::from(
+                        rest.replace(']', "  ").trim().to_string(),
+                    ))
+            } else if text.starts_with("**") && text.ends_with("**") {
+                div()
+                    .mt_1()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(ACCENT))
+                    .child(SharedString::from(text.trim_matches('*').to_string()))
+            } else if let Some(item) = text.strip_prefix("- ") {
+                div()
+                    .text_sm()
+                    .text_color(rgb(FG))
+                    .child(SharedString::from(format!("• {item}")))
+            } else {
                 div()
                     .text_sm()
                     .text_color(rgb(DIM))
-                    .child(trs("目录 / 文件 / 归档三路比较，只盯着不一样的地方")),
+                    .child(SharedString::from(text.to_string()))
+            });
+        }
+        let has_notes = !copy_text.trim().is_empty();
+        let copy_text = copy_text.trim_end().to_string();
+
+        let log_card = cfg_card().child(
+            div()
+                .id("cfg-changelog")
+                .flex()
+                .flex_col()
+                .w_full()
+                .max_h(px(240.0))
+                .p_3()
+                .overflow_y_scroll()
+                .child(log),
+        );
+
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .child(cfg_section(trs("关于")))
+            // 身份卡：图标 + 名字 + 版本 + 一句话，再挂一行仓库地址
+            .child(
+                cfg_card()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .p_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(44.0))
+                                    .h(px(44.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(ACCENT))
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .child("FC"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgb(FG))
+                                                    .child("FastCompare"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(rgb(BG))
+                                                    .text_xs()
+                                                    .text_color(rgb(DIM))
+                                                    .child(SharedString::from(format!(
+                                                        "版本 {}",
+                                                        update::APP_VERSION
+                                                    ))),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(DIM))
+                                            .child(trs(
+                                                "目录 / 文件 / 归档三路比较，只盯着不一样的地方",
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(BORDER)))
+                    .child(
+                        div()
+                            .id("cfg-github")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py(px(9.0))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(BG)))
+                            .child(div().text_sm().text_color(rgb(DIM)).child("◆"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(FG))
+                                    .child(trs("GitHub 仓库")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(rgb(DIM))
+                                    .child("github.com/absln/FastCompare"),
+                            )
+                            .child(div().text_sm().text_color(rgb(DIM)).child("›"))
+                            .on_click(|_event, _window, _cx| {
+                                open_in_browser("https://github.com/absln/FastCompare");
+                            }),
+                    ),
             )
-            .child(cfg_row(
-                trs("版本"),
+            .child(cfg_section(trs("软件更新")))
+            .child(
+                cfg_card()
+                    .child(div().px_3().pt_3().child(cfg_row(trs("更新源"), seg)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap_3()
+                            .p_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(if danger { 0xe5484d } else { DIM }))
+                                            .child(SharedString::from(text)),
+                                    )
+                                    .children(progress),
+                            )
+                            .child(actions),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .pb_3()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(trs(
+                                "「自动」先试 CNB，再退回 GitHub；选中某一条只是把它排到最前，连不上仍然会换下一条。",
+                            )),
+                    ),
+            );
+
+        if has_notes {
+            page = page.child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(FG))
-                    .child(update::APP_VERSION.to_string()),
-            ))
-            .child(cfg_row(
-                trs("许可"),
-                div().text_sm().text_color(rgb(FG)).child("MIT"),
-            ))
-            .child(cfg_row(
-                trs("项目主页"),
-                div()
-                    .text_sm()
-                    .text_color(rgb(ACCENT))
-                    .child("github.com/absln/FastCompare · cnb.cool/absln/fastcompare"),
-            ))
-            .child(div().h(px(1.0)).w_full().bg(rgb(BORDER)).my_1())
-            .child(cfg_row(trs("更新源"), seg))
-            .child(div().text_sm().text_color(rgb(DIM)).child(trf(text)))
-            .child(actions)
-            .child(div().text_xs().text_color(rgb(DIM)).child(tr(
-                "「自动」先试 CNB，再退回 GitHub；选中某一条只是把它排到最前，连不上仍然会换下一条。",
-            )))
-            .into_any_element()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .child(cfg_section(trs("更新日志")))
+                    .child(
+                        div()
+                            .id("cfg-changelog-copy")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgb(FG)).bg(rgb(FIELD)))
+                            .child(trs("复制"))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    copy_text.clone(),
+                                ));
+                                this.status = tr("更新日志已复制").into();
+                                cx.notify();
+                            })),
+                    ),
+            );
+            page = page.child(log_card);
+        }
+
+        page.into_any_element()
     }
+}
+
+/// 「关于」页的一张卡：边框 + 圆角 + 卡片底色，和 DbGlass 的 settings_card 同一形状。
+fn cfg_card() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(FIELD))
+        .overflow_hidden()
+}
+
+/// 用系统浏览器打开一个地址（仓库那一行点下去就走这里）。
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 fn source_label(value: &str) -> String {
