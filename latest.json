@@ -2,38 +2,38 @@
   "schema": 1,
   "releases": [
     {
-      "version": "0.2.1",
-      "date": "2026-12-25T08:31:29Z",
+      "version": "0.2.3",
+      "date": "2026-12-25T09:47:54Z",
       "assets": [
         {
-          "name": "FastCompare-0.2.1-linux-arm64.tar.gz",
-          "url": "https://github.com/absln/FastCompare/releases/download/v0.2.1/FastCompare-0.2.1-linux-arm64.tar.gz",
-          "digest": "sha256:6e3a224e4d9f865eabc76c4f07f81d363fe23a70049a6cf7fd09dcee8ef3d81d"
+          "name": "FastCompare-0.2.3-linux-arm64.tar.gz",
+          "url": "https://github.com/absln/FastCompare/releases/download/v0.2.3/FastCompare-0.2.3-linux-arm64.tar.gz",
+          "digest": "sha256:c2c02408dee0cff59447ddefd418e062878ead6bef6d58ce56d054c3edc9282d"
         },
         {
-          "name": "FastCompare-0.2.1-linux-x64.tar.gz",
-          "url": "https://github.com/absln/FastCompare/releases/download/v0.2.1/FastCompare-0.2.1-linux-x64.tar.gz",
-          "digest": "sha256:d2a9878d3c16776e49848569039110e91ebf8d40f4155cb614252dcca21cd9e6"
+          "name": "FastCompare-0.2.3-linux-x64.tar.gz",
+          "url": "https://github.com/absln/FastCompare/releases/download/v0.2.3/FastCompare-0.2.3-linux-x64.tar.gz",
+          "digest": "sha256:30fd3b8b17a871c5be1846e665f32c2876fe7ddc57ac045064ae50db07cf46f6"
         },
         {
-          "name": "FastCompare-0.2.1-macos-arm64.zip",
-          "url": "https://github.com/absln/FastCompare/releases/download/v0.2.1/FastCompare-0.2.1-macos-arm64.zip",
-          "digest": "sha256:b89eb9bf517dab0f4a5eaee3e609d5db0cf5805ef04a9f87bca3abb970ec9cf8"
+          "name": "FastCompare-0.2.3-macos-arm64.zip",
+          "url": "https://github.com/absln/FastCompare/releases/download/v0.2.3/FastCompare-0.2.3-macos-arm64.zip",
+          "digest": "sha256:917a8d7abb68399c0817871584f29a45750cac0c964ebbc5bd0864e7e32f7b48"
         },
         {
-          "name": "FastCompare-0.2.1-macos-x64.zip",
-          "url": "https://github.com/absln/FastCompare/releases/download/v0.2.1/FastCompare-0.2.1-macos-x64.zip",
-          "digest": "sha256:b789cd7c455cfafdd6b05b287edea40f669f65dfe97cf52023bcedbe9031cd47"
+          "name": "FastCompare-0.2.3-macos-x64.zip",
+          "url": "https://github.com/absln/FastCompare/releases/download/v0.2.3/FastCompare-0.2.3-macos-x64.zip",
+          "digest": "sha256:c04a07779286535f7bf8a44f26f6161b79b9cef2d7eafaa3f06363ab9a768a4e"
         },
         {
-          "name": "FastCompare-0.2.1-windows-arm64.zip",
-          "url": "https://github.com/absln/FastCompare/releases/download/v0.2.1/FastCompare-0.2.1-windows-arm64.zip",
-          "digest": "sha256:411ea63a831cab2144ff7719c98c523e6b210dfd1d201df0c924cf2d1749686a"
+          "name": "FastCompare-0.2.3-windows-arm64.zip",
+          "url": "https://github.com/absln/FastCompare/releases/download/v0.2.3/FastCompare-0.2.3-windows-arm64.zip",
+          "digest": "sha256:7d9da2afbf148d69fcfb7b6450670c6a1c901c0e6bc3a094573967aa3f30a510"
         },
         {
-          "name": "FastCompare-0.2.1-windows-x64.zip",
-          "url": "https://github.com/absln/FastCompare/releases/download/v0.2.1/FastCompare-0.2.1-windows-x64.zip",
-          "digest": "sha256:9032aff783b5253eb643b4e5c9a9d78531140b0dd4b5459509554bd0da7c0dbb"
+          "name": "FastCompare-0.2.3-windows-x64.zip",
+          "url": "https://github.com/absln/FastCompare/releases/download/v0.2.3/FastCompare-0.2.3-windows-x64.zip",
+          "digest": "sha256:ea504b024acb8ed02314f83503b59c67e96464ec9edea281c0bfceda705c0f06"
         }
       ]
     }
