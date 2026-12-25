@@ -286,22 +286,21 @@ impl Fcmp {
         );
         let rule = self.rule;
 
+        let rule_hint = div()
+            .px(px(14.0))
+            .pb_3()
+            .text_xs()
+            .text_color(rgb(DIM))
+            .child(rule.hint())
+            .into_any_element();
+
         div()
             .flex()
             .flex_col()
             .gap_4()
             .child(cfg_group(
                 trs("外观"),
-                vec![
-                    lang_row,
-                    theme_row,
-                    rule_row,
-                    div()
-                        .text_xs()
-                        .text_color(rgb(DIM))
-                        .child(rule.hint())
-                        .into_any_element(),
-                ],
+                vec![lang_row, theme_row, rule_row, rule_hint],
             ))
             .child(self.cfg_integration(cx))
             .into_any_element()
@@ -344,19 +343,17 @@ impl Fcmp {
             .collect()
     }
 
-    /// 更新源下拉选项：自动 / CNB / GitHub。
+    /// 更新源下拉选项：只有 CNB / GitHub 两家。
+    /// 「自动（CNB 优先）」不是独立行为——它和 CNB 等价，只在底层作为默认与脏值兜底保留，
+    /// 不再暴露给用户；两家本来就会互相兜底，选中谁只是把谁排第一。
     fn source_items() -> Vec<ComboItem> {
-        [
-            ("auto", trs("自动（CNB 优先）")),
-            ("cnb", "CNB"),
-            ("github", "GitHub"),
-        ]
-        .into_iter()
-        .map(|(value, label)| ComboItem {
-            value: value.to_string(),
-            title: SharedString::from(label),
-        })
-        .collect()
+        [("cnb", "CNB"), ("github", "GitHub")]
+            .into_iter()
+            .map(|(value, label)| ComboItem {
+                value: value.to_string(),
+                title: SharedString::from(label),
+            })
+            .collect()
     }
 
     /// 通用页三个下拉（语言 / 主题 / 比较规则）的实体懒创建与选中订阅。
@@ -819,9 +816,7 @@ impl Fcmp {
                 .flex()
                 .flex_col()
                 .w_full()
-                .max_h(px(240.0))
                 .p_3()
-                .overflow_y_scroll()
                 .child(log),
         );
 
@@ -971,7 +966,7 @@ impl Fcmp {
                             .text_xs()
                             .text_color(rgb(DIM))
                             .child(trs(
-                                "「自动」先试 CNB，再退回 GitHub；选中某一条只是把它排到最前，连不上仍然会换下一条。",
+                                "选「CNB」先试 CNB，连不上再退回 GitHub；选「GitHub」反过来，两条互为兜底。",
                             )),
                     ),
             );
@@ -1039,14 +1034,14 @@ fn open_in_browser(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
-fn source_label(value: &str) -> String {
-    match value {
-        "cnb" => "CNB".to_string(),
-        "github" => "GitHub".to_string(),
-        // 走 `trs`：这一条的英文只登记在模板表里，`tr` 查的固定词表里没有
-        _ => trs("自动（CNB 优先）").to_string(),
+    fn source_label(value: &str) -> String {
+        match value {
+            "cnb" => "CNB".to_string(),
+            "github" => "GitHub".to_string(),
+            // 底层默认 / 脏值兜底仍按 CNB 优先，这里只做展示名
+            _ => "CNB".to_string(),
+        }
     }
-}
 
 /// 一组开关的小标题：小字号 + 半粗 + 淡色，读起来是分组标题而不是能点的链接
 fn cfg_section(title: impl Into<SharedString>) -> AnyElement {
@@ -1061,25 +1056,29 @@ fn cfg_section(title: impl Into<SharedString>) -> AnyElement {
 /// 一张分组卡片：标题在卡片外上方，卡片内把若干行设置包成一整块深色底。
 /// 对齐参考图里「Appearance & Fonts」那种：行与行之间不再各自描边，只靠卡片底色分隔。
 fn cfg_group(title: impl Into<SharedString>, rows: Vec<AnyElement>) -> AnyElement {
+    let children: Vec<AnyElement> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            // 最后一行不画底部分隔线；其余行底部一条发丝线，对齐 DbGlass 的 settings_card。
+            if i == 0 {
+                row
+            } else {
+                div().flex().flex_col().border_t_1().border_color(rgb(BORDER)).child(row).into_any_element()
+            }
+        })
+        .collect();
     div()
         .flex()
         .flex_col()
         .gap_2()
         .child(cfg_section(title))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .rounded(px(8.0))
-                .bg(rgb(FIELD))
-                .children(rows),
-        )
+        .child(cfg_card().flex_col().children(children))
         .into_any_element()
 }
 
-/// 一行设置：左边标题，右边控件
+/// 一行设置：左边标题（13px 中粗），右边控件；行内 px14 / py11，行间发丝分隔线。
+/// 对齐 DbGlass 的 `setting_row`，标题与控件分两端，不再上下堆叠。
 fn cfg_row(label: impl Into<SharedString>, control: impl IntoElement) -> AnyElement {
     let label: SharedString = label.into();
     div()
@@ -1088,15 +1087,29 @@ fn cfg_row(label: impl Into<SharedString>, control: impl IntoElement) -> AnyElem
         .items_center()
         .justify_between()
         .gap_4()
-        .min_h(px(32.0))
+        .w_full()
+        .px(px(14.0))
+        .py(px(11.0))
         .child(
             div()
-                .flex_shrink_0()
-                .text_sm()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(13.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(rgb(FG))
                 .child(label),
         )
-        .child(control)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .flex_none()
+                .child(control),
+        )
         .into_any_element()
 }
 

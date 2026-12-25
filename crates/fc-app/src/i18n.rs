@@ -2421,10 +2421,9 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ("读取失败：{}", "Read failed: {}"),
     ("表格读取失败：{}", "Table read failed: {}"),
     // ---- 版本与自动更新（UX-52）----
-    ("自动（CNB 优先）", "Auto (CNB first)"),
     (
-        "「自动」先试 CNB，再退回 GitHub；选中某一条只是把它排到最前，连不上仍然会换下一条。",
-        "\"Auto\" tries CNB first and falls back to GitHub; picking one source only moves it to the front — the other still takes over when it fails.",
+        "选「CNB」先试 CNB，连不上再退回 GitHub；选「GitHub」反过来，两条互为兜底。",
+        "Pick CNB to try CNB first and fall back to GitHub; pick GitHub for the reverse. Each backs up the other.",
     ),
     ("更新源：{}", "Update source: {0}"),
     ("当前版本 {}", "Version {0}"),
