@@ -2045,7 +2045,7 @@ struct Fcmp {
     /// 设置窗（独立窗口）是否开着（标题栏 `⚙` / `Ctrl+,`，见 `settings.rs`）。
     show_settings: bool,
     /// 设置窗句柄：`None` 表示没开。关窗后置回 `None`，下次点 `⚙` 重开。
-    settings_window: Option<gpui::WindowHandle<settings::SettingsWindow>>,
+    settings_window: Option<gpui::WindowHandle<gpui_kit::component::Root>>,
     /// 设置窗当前分类。
     settings_tab: settings::SettingsTab,
     /// 通用页三个 gpui-kit 下拉（语言 / 主题 / 比较规则），首开时建实体。
@@ -24425,7 +24425,9 @@ fn main() {
                     let app = cx.new(Fcmp::new);
                     let focus = app.read(cx).focus.clone();
                     window.focus(&focus, cx);
-                    app
+                    // 挂进 gpui-kit 的 Root：Select 下拉浮层、Dialog / Tooltip / 通知层都以它为宿主，
+                    // 缺了 Root 下拉找不到宿主会退出，浮层也拿不到 kit 主题背景（与 DbGlass / MarkDocs 同一做法）。
+                    cx.new(|cx| gpui_kit::component::Root::new(app, window, cx))
                 },
             )
             .detach_and_log_err(cx);

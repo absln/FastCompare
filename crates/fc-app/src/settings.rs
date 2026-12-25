@@ -144,7 +144,8 @@ impl Fcmp {
                     let view = cx.new(|cx| SettingsWindow::new(for_view.clone(), window, cx));
                     let focus = view.read(cx).focus.clone();
                     window.focus(&focus, cx);
-                    view
+                    // 与主窗同一套宿主：Root 才有 Select 浮层 / Dialog / Tooltip / 通知层
+                    cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
                 },
             );
             // `open_window` 返回 Task：丢掉就等于取消开窗，所以必须等它并记下句柄
