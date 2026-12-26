@@ -18260,52 +18260,6 @@ impl Fcmp {
     }
 
     fn home_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        // 一张「新建比较」卡片：点一下就走对应动作。
-        let card = |id: &'static str,
-                    icon: &'static str,
-                    title: &'static str,
-                    hint: &'static str,
-                    act: fn(&mut Self, &mut Context<Self>),
-                    cx: &mut Context<Self>|
-         -> AnyElement {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(PANEL))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x1f232b)).border_color(rgb(ACCENT)))
-                .child(
-                    gpui::svg()
-                        .path(icon)
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .flex_shrink_0()
-                        .text_color(rgb(ACCENT)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(div().text_sm().text_color(rgb(FG)).child(title))
-                        .child(div().text_xs().text_color(rgb(DIM)).child(hint)),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, _window, cx| act(this, cx)),
-                )
-                .into_any_element()
-        };
-
         // 会话按「已加星 / 今天 / 昨天 / 具体日期」分组，组头点一下收起或展开。
         let mut sessions: Vec<AnyElement> = Vec::new();
         for (label, items) in self.saved.home_groups(store::now_secs()) {
@@ -18556,33 +18510,8 @@ impl Fcmp {
                 div()
                     .flex()
                     .flex_col()
-                    .w(px(340.0))
-                    .flex_shrink_0()
-                    .gap_3()
-                    .child(card(
-                        "home-new-blank",
-                        "icons/plus.svg",
-                        trs("新建比较"),
-                        trs("填左、右两个路径，按回车就开始；文件、目录、归档都可以"),
-                        |this, cx| {
-                            this.home = false;
-                            this.new_tab(cx);
-                        },
-                        cx,
-                    ))
-                    .child(
-                        div().mt_2().text_xs().text_color(rgb(DIM)).child(tr(
-                            "语言、主题样式、快捷键、系统集成、检查更新都在标题栏右上角的 ⚙ 里（Ctrl+,）。",
-                        )),
-                    )
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .ml_6()
                     .rounded_md()
                     .border_1()
                     .border_color(rgb(BORDER))
@@ -18605,7 +18534,7 @@ impl Fcmp {
                             .flex_col()
                             .children(sessions)
                             .into_any_element()
-                    })
+                    }),
             )
             .into_any_element()
     }
@@ -18621,7 +18550,7 @@ impl Fcmp {
             .bg(rgb(BG))
             .overflow_hidden();
 
-        // 最左边常驻一个「主页」：会话列表和新建入口都在那一页，不会找不到。
+        // 最左边常驻一个「主页」：会话列表在那一页，新建比较走标签栏的加号。
         bar = bar.child(
             div()
                 .id("cmp-tab-home")
@@ -24146,6 +24075,19 @@ impl Render for Fcmp {
             if theme::is_light() != light {
                 theme::set_light(light);
             }
+        }
+        // kit 组件（下拉浮层等）只按它自己的明暗主题上色，跟随当前实际配色切到对应档位。
+        let kit_dark = !theme::is_light();
+        if gpui_kit::component::Theme::global(cx).is_dark() != kit_dark {
+            gpui_kit::component::Theme::change(
+                if kit_dark {
+                    gpui_kit::component::ThemeMode::Dark
+                } else {
+                    gpui_kit::component::ThemeMode::Light
+                },
+                Some(window),
+                cx,
+            );
         }
         // `FCMP_DEBUG_PICK=dir|archive`：进界面自动开一次选择对话框，用来脚本化验收
         // 「点取消不退出」（往对话框发 IDCANCEL 即可，见 docs/GPUI-界面.md）。

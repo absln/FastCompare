@@ -20,6 +20,7 @@ use gpui::{
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::{FocusableExt, Sizable};
 
 use crate::i18n::{self, Lang, tr, trf, trs};
 use crate::update;
@@ -593,8 +594,11 @@ impl Fcmp {
     /// 把下拉实体包成可塞进设置行的元素。
     fn combo_element(combo: &Entity<ComboState>) -> AnyElement {
         Select::new(combo)
+            .highlight_matches(true)
             .menu_width(px(168.0))
             .cleanable(false)
+            .focus_ring(false)
+            .xsmall()
             .into_any_element()
     }
 
@@ -1229,6 +1233,18 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let kit_dark = !crate::theme::is_light();
+        if gpui_kit::component::Theme::global(cx).is_dark() != kit_dark {
+            gpui_kit::component::Theme::change(
+                if kit_dark {
+                    gpui_kit::component::ThemeMode::Dark
+                } else {
+                    gpui_kit::component::ThemeMode::Light
+                },
+                Some(window),
+                cx,
+            );
+        }
         // 内容由主视图画（状态都在它身上）；主视图没了就画个空壳，别 panic
         let body = self
             .app
