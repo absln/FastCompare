@@ -388,24 +388,19 @@ impl Fcmp {
                 .map(IndexPath::new);
             SelectState::new(SearchableVec::new(items), ix, window, cx)
         });
-        let this = cx.weak_entity();
         let sub = cx.subscribe_in(
             &state,
             window,
-            move |_this, _combo, event: &SelectEvent<SearchableVec<ComboItem>>, _window, cx| {
+            move |this, _combo, event: &SelectEvent<SearchableVec<ComboItem>>, _window, cx| {
                 let SelectEvent::Confirm(Some(value)) = event else {
                     return;
                 };
                 let value = value.clone();
-                if let Some(this) = this.upgrade() {
-                    this.update(cx, |this, cx| {
-                        if let Some(lang) = Lang::of(value.as_str()) {
-                            i18n::set_lang(lang);
-                            this.saved.lang = lang.key().to_string();
-                            this.persist();
-                            cx.notify();
-                        }
-                    });
+                if let Some(lang) = Lang::of(value.as_str()) {
+                    i18n::set_lang(lang);
+                    this.saved.lang = lang.key().to_string();
+                    this.persist();
+                    cx.notify();
                 }
             },
         );
@@ -440,23 +435,19 @@ impl Fcmp {
                 .map(IndexPath::new);
             SelectState::new(SearchableVec::new(items), ix, window, cx)
         });
-        let this = cx.weak_entity();
         let sub = cx.subscribe_in(
             &state,
             window,
-            move |_this, _combo, event: &SelectEvent<SearchableVec<ComboItem>>, _window, cx| {
+            move |this, _combo, event: &SelectEvent<SearchableVec<ComboItem>>, _window, cx| {
                 let SelectEvent::Confirm(Some(value)) = event else {
                     return;
                 };
-                let value = value.clone();
-                if let Some(this) = this.upgrade() {
-                    let resolved = match value.as_str() {
-                        "light" => "light",
-                        "dark" => "dark",
-                        _ => "system",
-                    };
-                    this.update(cx, |this, cx| this.set_theme_setting(resolved, cx));
-                }
+                let resolved = match value.as_str() {
+                    "light" => "light",
+                    "dark" => "dark",
+                    _ => "system",
+                };
+                this.set_theme_setting(resolved, cx);
             },
         );
         self.combo_subs.push(sub);
@@ -489,27 +480,21 @@ impl Fcmp {
                 .map(IndexPath::new);
             SelectState::new(SearchableVec::new(items), ix, window, cx)
         });
-        let this = cx.weak_entity();
         let sub = cx.subscribe_in(
             &state,
             window,
-            move |_this, _combo, event: &SelectEvent<SearchableVec<ComboItem>>, _window, cx| {
+            move |this, _combo, event: &SelectEvent<SearchableVec<ComboItem>>, _window, cx| {
                 let SelectEvent::Confirm(Some(value)) = event else {
                     return;
                 };
                 let value = value.clone();
-                if let Some(this) = this.upgrade() {
-                    this.update(cx, |this, cx| {
-                        if let Some(rule) = CompareRule::of(value.as_str()) {
-                            this.rule = rule;
-                            this.content = rule.content();
-                            this.status =
-                                trf(format!("默认比较规则：{} —— {}", rule.label(), rule.hint()))
-                                    .into();
-                            this.persist();
-                            cx.notify();
-                        }
-                    });
+                if let Some(rule) = CompareRule::of(value.as_str()) {
+                    this.rule = rule;
+                    this.content = rule.content();
+                    this.status =
+                        trf(format!("默认比较规则：{} —— {}", rule.label(), rule.hint())).into();
+                    this.persist();
+                    cx.notify();
                 }
             },
         );
@@ -550,29 +535,24 @@ impl Fcmp {
                 .map(IndexPath::new);
             SelectState::new(SearchableVec::new(items), ix, window, cx)
         });
-        let this = cx.weak_entity();
         let sub = cx.subscribe_in(
             &state,
             window,
-            move |_this, _combo, event: &SelectEvent<SearchableVec<ComboItem>>, _window, cx| {
+            move |this, _combo, event: &SelectEvent<SearchableVec<ComboItem>>, _window, cx| {
                 let SelectEvent::Confirm(Some(value)) = event else {
                     return;
                 };
                 let value = value.clone();
-                if let Some(this) = this.upgrade() {
-                    this.update(cx, |this, cx| {
-                        let changed = update::source_pref() != value;
-                        update::set_source_pref(&value);
-                        this.saved.update_source = value.clone();
-                        this.persist();
-                        this.status = trf(format!("更新源：{}", source_label(&value))).into();
-                        // 换了源就按新源重查一次：状态行不能还挂着上一个源的结论
-                        if changed {
-                            this.start_update_check(true, cx);
-                        }
-                        cx.notify();
-                    });
+                let changed = update::source_pref() != value;
+                update::set_source_pref(&value);
+                this.saved.update_source = value.clone();
+                this.persist();
+                this.status = trf(format!("更新源：{}", source_label(&value))).into();
+                // 换了源就按新源重查一次：状态行不能还挂着上一个源的结论
+                if changed {
+                    this.start_update_check(true, cx);
                 }
+                cx.notify();
             },
         );
         self.combo_subs.push(sub);
