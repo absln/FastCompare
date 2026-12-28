@@ -145,58 +145,24 @@ pwsh -File .\scripts\release.ps1 -Push
 
 ## 镜像
 
-- **CNB**（三仓同一套）：`sync-cnb.yml` + `.github/scripts/sync-cnb-release.mjs`。
-  `publish` 之后自动跑 `mirror-cnb`：先把分支与 tag 推到 `cnb.cool/<CNB_REPOSITORY>`，
-  再把本次 release 的资产重下一遍、用 CNB 下载地址重出一份 `latest.json`，逐件上传到 CNB release  （清单最后传，避免 `latest` 先指到还没传完的包）。GitHub 的 release 始终是权威版本：
-  这一步失败只是镜像落后，客户端会退回 GitHub 清单，同一个 tag 也可以手动重跑 `Sync to CNB`。
-
-  镜像目标已经建好：FastCompare → `cnb.cool/absln/fastcompare`，MarkDocs → `cnb.cool/absln/markdocs`，
-  DbGlass → `cnb.cool/absln/dbglass`（推送不会自动建仓，仓库必须先在 cnb.cool 上存在）。
-  本仓的 `sync-cnb.yml` 与 `.github/scripts/sync-cnb-release.mjs` 已经在位，剩下的只是凭据：
-
-  1. 令牌：<https://cnb.cool/profile/token/create> 新建，勾 `repo-code:rw`（推分支与 tag）
-     与 `repo-release:rw`（传附件）；少了 `repo-code:rw` 会在 push 时直接报
-     `does not have the repo-code:rw scope`；少了 `group-resource:rw` 则无法用开放 API 建仓。
-  2. GitHub 仓库 Settings → Secrets and variables → Actions 加 `CNB_TOKEN` = 该令牌；
-     可选加变量 `CNB_REPOSITORY` 覆盖默认值 `absln/fastcompare`。
-
-  没配 `CNB_TOKEN` 时 `sync-cnb.yml` 会**直接报错把作业标红**，不再悄悄跳过——全跳过的作业在
-  Actions 里仍显示 success，2026-12 就是这么让 CNB 连续两个版本停在 0.1.6 而没人发现的。
-  GitHub 的 release 此时已经发布完毕，红的只是这个镜像作业，不影响发版本身。
-
-  补发历史版本：Actions → `Sync to CNB` → Run workflow，填 `tag`（如 `v0.1.5`）；
-  或者在任何有网络的机器上本地跑
-
-  ```
-  pwsh -File .\scripts\mirror-cnb.ps1 -Tag v0.1.5
-  ```
-
-  （`scripts/mirror-cnb.ps1` 会用 GitHub API 把该 tag 的四个包下全、重出 CNB 版清单再上传，
-  跳过已经下好的文件；`-SkipPushRefs` 只搬 release 资产不动 Git 引用。国内直连 github.com 常常
-  只有几十 KB/s，脚本默认先走 `-Proxy https://gh-proxy.com/` 这个加速前缀，下完用 release 里记的
-  `sha256:` 逐件核对，对不上或失败再退回直连，`-Proxy ''` 可关掉加速。手动跑同一条链也可以：）
-
-  ```
-  CNB_TOKEN=<令牌> CNB_REPOSITORY=absln/fastcompare node .github/scripts/sync-cnb-release.mjs \
-    --tag v0.1.5 --name "..." --assets-dir dist
-  ```
-
-  CNB 的两个坑：新建仓库的默认分支是 `main`，而镜像推的是 `master`，开放 API 里没有改默认分支的字段，
-  首次接完要去仓库设置把默认分支换成 `master`；根组织下的仓库不能用开放 API 删除，建错了只能去页面删。
+- **CNB**（与 DbGlass 同口径的轻量同步）：CNB 侧用仓库自带的 Git 镜像从 GitHub 拉分支与 tag，
+  GitHub Actions 不向 CNB 推任何 release 资产。发布作业把 `latest.json` 提交回默认分支，
+  CNB 镜像后以 raw 文件提供：`https://cnb.cool/absln/fastcompare/-/git/raw/master/latest.json`。
+- 清单里的二进制地址始终指向 GitHub release；CNB 只兜底「能不能读到更新清单」，包仍从 GitHub 下载。
+  不需要 `CNB_TOKEN`，镜像仓库 `absln/fastcompare` 需对匿名可读，默认分支保持 `master`。
 
 ## 客户端更新源
 
 两条清单源同权，只差先后。设置 → 关于 → 更新源三选一：**自动（CNB 优先）** / CNB / GitHub。
 
-- 「自动」= CNB 清单 `https://cnb.cool/absln/fastcompare/-/releases/latest/download/latest.json`
-  → GitHub 清单。CNB 走腾讯云 CDN，国内几乎不超时，所以排最前。
+- 「自动」= CNB 清单（raw 分支文件）→ GitHub 清单；CNB 离得近，所以排最前。
 - 每条源都有硬性截止（15 秒）：DNS 卡住 / 握手被丢包时不会把整条链路拖死，到点记一条
   「N 秒没有响应」继续下一条。两条全挂才报失败，错因里能看出是哪条、为什么。
 - 清单里的版本比当前**旧**时，这条源被判「镜像没同步上来」，结论被丢掉、继续问下一条
   （版本一样才算「已是最新」，更高才算有更新）。不这样做的话，一个落后的镜像会答「已是最新」，
   把后面源里的真更新悄悄藏起来——2026-12 的 CNB 就是这样停在 0.1.6 的。
 - 选中某一条只是把它排到最前，连不上仍然按顺序换下一条——不会因为选了 GitHub 就彻底查不到更新。
-- 安装包候选同样按 CNB → GitHub 的顺序试，清单里给的地址永远排第一。
+- 安装包始终从清单给的 GitHub 地址下载。
 - 偏好存在 `ui.txt` 的 `update_source=`，不认识的值（含已删除的 `gitee`）一律当「自动」。
 
 > Gitee 源已于 2026-12 移除：`gitee.com/absln/fastcompare` 这个镜像仓从来没建起来（连用户都不存在，

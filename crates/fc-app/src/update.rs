@@ -25,17 +25,12 @@ pub const REPO_NAME: &str = "FastCompare";
 pub const MANIFEST_URL: &str =
     "https://github.com/absln/FastCompare/releases/latest/download/latest.json";
 
-/// CNB 镜像的清单：`cnb.cool/absln/fastcompare` 的 `latest` release 里那份。
-/// 这份清单由 `Sync to CNB` 作业现产（资产地址指回 cnb.cool），走腾讯云 CDN，
-/// 国内基本不超时，所以排在 [`MANIFEST_URLS`] 的最前面。
+/// CNB 镜像的清单：CNB 只同步仓库分支与 tag，清单读默认分支上那份 raw `latest.json`；
+/// 清单里的二进制地址仍指向 GitHub，CNB 不另出清单、也不镜像 release 资产。
 pub const CNB_MANIFEST_URL: &str =
-    "https://cnb.cool/absln/fastcompare/-/releases/latest/download/latest.json";
+    "https://cnb.cool/absln/fastcompare/-/git/raw/master/latest.json";
 
-/// 依次尝试的清单：先 CNB，最后 GitHub。两份清单各自带着同一个域上的下载地址
-/// （`latest.json` 用 github.com、CNB 那份用 cnb.cool），所以命中哪条就在哪条上继续下载。
-///
-/// 曾经还有一条 Gitee 兜底（`latest-gitee.json`）：国内那个镜像仓一直没建起来，
-/// 每次 `auto` 都白跑一趟 404，2026-12 起连同按钮、清单、发布步骤一起删掉了。
+/// 依次尝试的清单：先 CNB，最后 GitHub。两份清单内容相同，二进制地址都指向 GitHub。
 pub const MANIFEST_URLS: [&str; 2] = [CNB_MANIFEST_URL, MANIFEST_URL];
 
 /// 用户在设置里选的源：`auto` / `cnb` / `github`。
