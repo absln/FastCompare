@@ -124,9 +124,17 @@ pub fn trf(text: String) -> String {
 
 fn exact(text: &str) -> Option<&'static str> {
     static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
-    MAP.get_or_init(|| EN.iter().copied().collect())
-        .get(text)
-        .copied()
+    MAP.get_or_init(|| {
+        let mut m: HashMap<&'static str, &'static str> = EN.iter().copied().collect();
+        for (zh, en) in EN_PATTERNS {
+            if !zh.contains("{}") {
+                m.entry(*zh).or_insert(*en);
+            }
+        }
+        m
+    })
+    .get(text)
+    .copied()
 }
 
 /// 用「中文骨架」`zh_pat`（`{}` 是变量位）去对一句普通文本；对上就把变量按
@@ -243,7 +251,6 @@ static EN: &[(&str, &str)] = &[
     ("已改", "Changed"),
     ("默认", "Default"),
     ("已可用", " enabled"),
-    ("比较", "Compare"),
     ("安装", "Install"),
     ("卸载", "Uninstall"),
     ("已安装", "Installed"),
@@ -277,7 +284,6 @@ static EN: &[(&str, &str)] = &[
     ("重新比较", "Recompare"),
     ("交换", "Swap"),
     ("交换左右", "Swap sides"),
-    ("比较", "Compare"),
     ("过滤", "Filter"),
     ("文件过滤（通配）…", "File filter (wildcards)…"),
     (
@@ -423,8 +429,6 @@ static EN: &[(&str, &str)] = &[
     ("类型", "Type"),
     ("状态", "Status"),
     ("路径", "Path"),
-    ("确定", "OK"),
-    ("取消", "Cancel"),
     ("保存", "Save"),
     ("另存为…", "Save as…"),
     ("撤销", "Undo"),
@@ -444,7 +448,6 @@ static EN: &[(&str, &str)] = &[
     ("仅左", "Left only"),
     ("仅右", "Right only"),
     ("新增", "Added"),
-    ("删除", "Removed"),
     ("修改", "Changed"),
     (
         " · 快速档（大小 + 修改时间，没读内容）",
@@ -754,10 +757,6 @@ static EN: &[(&str, &str)] = &[
     ),
     ("两侧相同", "Identical on both sides"),
     (
-        "两侧要同为文件，或同为目录 / 归档",
-        "Both sides must both be files, or both be folders / archives",
-    ),
-    (
         "两侧已经一样，没有要同步的段",
         "Both sides already match; nothing to sync",
     ),
@@ -809,14 +808,6 @@ static EN: &[(&str, &str)] = &[
     (
         "排除 / 复制路径 / 在本侧改名…",
         "Exclude / copy path / rename on this side…",
-    ),
-    (
-        "排除这个目录（加入过滤）",
-        "Exclude this folder (add to the filter)",
-    ),
-    (
-        "排除这个文件（加入过滤）",
-        "Exclude this file (add to the filter)",
     ),
     ("全部展开", "Expand all"),
     ("全部折叠", "Collapse all"),
@@ -893,10 +884,6 @@ static EN: &[(&str, &str)] = &[
         "Replace lives in the text view: press Ctrl+G to switch there",
     ),
     (
-        "填写左右路径后按回车或点「比较」",
-        "Fill in both paths, then press Enter or click Compare",
-    ),
-    (
         "填左、右两个路径，按回车就开始；文件、目录、归档都可以",
         "Fill in the left and right paths and press Enter; files, folders and archives all work",
     ),
@@ -940,10 +927,6 @@ static EN: &[(&str, &str)] = &[
     ),
     ("文件", "File"),
     (
-        "文件过滤（通配）· 一行一条规则",
-        "File filter (wildcards) · one rule per line",
-    ),
-    (
         "文件较大：编辑中不实时重算，按 Enter 立刻重比",
         "Large file: no live re-compare while editing, press Enter to re-compare at once",
     ),
@@ -964,14 +947,6 @@ static EN: &[(&str, &str)] = &[
     (
         "先把两侧路径都填上，再编辑会话",
         "Fill in both paths before editing the session",
-    ),
-    (
-        "逐对比内容，大小与时间只当参考 · 推荐",
-        "Content for every pair; size and time are hints only · recommended",
-    ),
-    (
-        "Word 比正文、Excel 比单元格、文本折换行符，其余逐字节 · 推荐",
-        "Word text, Excel cells, text with line endings folded, else bytes · recommended",
     ),
     (
         "先对另一行选「选为左侧比较」",
@@ -1224,10 +1199,6 @@ static EN: &[(&str, &str)] = &[
     ("正在中止比较…", "Stopping the comparison…"),
     ("值", "Value"),
     (
-        "只比大小与时间，不读盘 · 最快，可能误判",
-        "Size and time only, no disk reads · fastest, can misjudge",
-    ),
-    (
         "只看差异只对 JSON / HTML / Word 结构视图有用（先双击打开这类文件）",
         "Differences-only applies to JSON / HTML / Word structure views (double-click such a file first)",
     ),
@@ -1288,10 +1259,6 @@ static EN: &[(&str, &str)] = &[
     ("重新读取", "Reload"),
     ("重新扫描…", "Re-scanning…"),
     ("重新扫描这一对", "Re-scan this pair"),
-    (
-        "逐字节比并缓存 CRC32 · 重扫不再读盘",
-        "Byte-by-byte with a CRC32 cache · re-scans don't read the disk",
-    ),
     ("主键列", "Key column"),
     (
         "主页：选一对路径开始比较，或点开下面的会话",
@@ -1368,11 +1335,6 @@ static EN: &[(&str, &str)] = &[
     ),
     ("HTML 按源码比", "HTML by source"),
     ("HTML 文本", "HTML text"),
-    ("run 刚检查过", "run was just checked"),
-    (
-        "SHA-256 逐文件 · 最稳，最慢",
-        "SHA-256 per file · most reliable, slowest",
-    ),
     (
         "Shift+↑↓（或 Shift+点）/ Ctrl+A / Esc",
         "Shift+↑↓ (or Shift+click) / Ctrl+A / Esc",
@@ -1413,12 +1375,28 @@ static EN: &[(&str, &str)] = &[
     ("重试", "Retry"),
     ("软件更新", "Software Update"),
     ("请求线程意外退出", "The request thread exited unexpectedly"),
-    ("检查失败：{}", "Check failed: {}"),
-    ("设置窗打不开：{}", "Could not open the settings window: {}"),
 ];
 
 /// 带变量的中文句子 → 英文句子骨架（整句里 `{}` 是变量位，英文里用 `{0}`、`{1}`…）。
 static EN_PATTERNS: &[(&str, &str)] = &[
+    ("检查失败：{}", "Check failed: {}"),
+    ("设置窗打不开：{}", "Could not open the settings window: {}"),
+    (
+        "一次只比两个：用了前两个，另外 {} 个没放进来",
+        "Only two can compare: the first two are used, {} left out",
+    ),
+    (
+        "另一侧从 {} 换成它所在的目录",
+        "The other side switched from {} to its containing folder",
+    ),
+    (
+        "另一侧在 {} 里配上同名文件",
+        "Matched the same-named file in {} on the other side",
+    ),
+    (
+        "{} 里没有同名文件：改成比较两边的目录",
+        "No same-named file in {}; comparing the two folders instead",
+    ),
     // 三态过滤与合并后的删除确认（UX-61）。
     ("删除这 {} 项…", "Delete these {0} items…"),
     ("删除{}这 {} 项？", "Delete these {0} {1} items?"),
@@ -2248,26 +2226,6 @@ static EN_PATTERNS: &[(&str, &str)] = &[
         "FCMP_DEBUG_STRUCT can't read '{}'",
     ),
     (
-        "；未保存的 {} 处行内改动会先丢掉（同步以磁盘内容为准）",
-        "; {} unsaved inline edits are dropped first (sync uses what's on disk)",
-    ),
-    (
-        "{} · 已到扫描上限 {} 项，超出预算的文件未列出（目录仍在，可用 FCMP_SCAN_LIMIT 调高）",
-        "{} · hit the scan limit at {} items; files beyond the budget aren't listed (the folder is still there, raise FCMP_SCAN_LIMIT)",
-    ),
-    (
-        "编辑第 {} 行（{}）· Enter 确认 · Ctrl+Enter 下方插行 · Ctrl+Shift+K 删行 · Ctrl+S 保存",
-        "Editing row {} ({}) · Enter confirms · Ctrl+Enter inserts a row below · Ctrl+Shift+K deletes a row · Ctrl+S saves",
-    ),
-    (
-        "查找「{}」· 第 {}/{} 个匹配 · 这一行现在不在视图里（切回「全部」或展开折叠段再看）",
-        "Find '{}' · match {}/{} · that row isn't in view right now (switch back to All or expand the collapsed block)",
-    ),
-    (
-        "当前筛选（{}）下没有行：两侧共左 {} 项 / 右 {} 项，切到「全部」可以看到它们",
-        "No rows under the current filter ({}): the two sides hold {} left / {} right items; switch to All to see them",
-    ),
-    (
         "再点一次确认：把{}侧按{}侧原文改写 {} 处（1 个文件 · 约 {}{}；只替换那几段字节，键顺序 / 缩进 / 换行都不动；Ctrl+Z 可整体撤销）",
         "Click again to confirm: rewrite {} places on the {} side from the {} side's source (1 file · about {}{}; only those bytes change, key order / indentation / line endings stay; Ctrl+Z undoes it all)",
     ),
@@ -2465,7 +2423,19 @@ static EN_PATTERNS: &[(&str, &str)] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{EN_PATTERNS, exact};
+    use super::{EN, EN_PATTERNS, exact};
+
+    fn sources() -> [(&'static str, &'static str); 7] {
+        [
+            ("main.rs", include_str!("main.rs")),
+            ("fileview.rs", include_str!("fileview.rs")),
+            ("model.rs", include_str!("model.rs")),
+            ("settings.rs", include_str!("settings.rs")),
+            ("shellmenu.rs", include_str!("shellmenu.rs")),
+            ("store.rs", include_str!("store.rs")),
+            ("update.rs", include_str!("update.rs")),
+        ]
+    }
 
     /// 把 Rust 字符串字面量里的转义还原成运行时看到的样子。
     fn unescape(raw: &str) -> String {
@@ -2486,16 +2456,19 @@ mod tests {
         out
     }
 
-    /// 扫 `main.rs` 原文里所有 `tr("…")` / `trs("…")` 的字面量。
+    /// 扫一份源码里所有 `tr("…")` / `trs("…")` 的字面量。
     fn ui_literals(src: &str) -> Vec<String> {
         let chars: Vec<char> = src.chars().collect();
         let mut out = Vec::new();
         let mut i = 0usize;
         while i < chars.len() {
             let head: String = chars[i..(i + 5).min(chars.len())].iter().collect();
-            let start = if head.starts_with("trs(\"") {
+            let prev = i.checked_sub(1).map(|p| chars[p]);
+            let boundary =
+                prev.is_none() || !prev.unwrap().is_alphanumeric() && prev.unwrap() != '_';
+            let start = if boundary && head.starts_with("trs(\"") {
                 Some(i + 5)
-            } else if head.starts_with("tr(\"") {
+            } else if boundary && head.starts_with("tr(\"") {
                 Some(i + 4)
             } else {
                 None
@@ -2530,12 +2503,12 @@ mod tests {
     /// 新增漏翻的 `tr(...)` 会在这里红，不用靠肉眼。
     #[test]
     fn every_fixed_ui_string_has_english() {
-        let mut missing: Vec<String> = ui_literals(include_str!("main.rs"))
-            .into_iter()
-            .filter(|s| {
+        let mut missing: Vec<String> = Vec::new();
+        for (_, src) in sources() {
+            missing.extend(ui_literals(src).into_iter().filter(|s| {
                 !s.trim().is_empty() && !s.trim_start().starts_with("//") && exact(s).is_none()
-            })
-            .collect();
+            }));
+        }
         missing.sort();
         missing.dedup();
         assert!(
@@ -2544,6 +2517,27 @@ mod tests {
             missing.len(),
             &missing[..missing.len().min(12)]
         );
+    }
+
+    #[test]
+    fn no_duplicate_keys() {
+        let mut seen = std::collections::HashSet::new();
+        let mut dups: Vec<&str> = Vec::new();
+        for (zh, _) in EN {
+            if !seen.insert(*zh) {
+                dups.push(zh);
+            }
+        }
+        assert!(dups.is_empty(), "固定文案重复 key：{dups:?}");
+
+        let mut seen = std::collections::HashSet::new();
+        let mut dups: Vec<&str> = Vec::new();
+        for (zh, _) in EN_PATTERNS {
+            if !seen.insert(*zh) {
+                dups.push(zh);
+            }
+        }
+        assert!(dups.is_empty(), "模板重复 key：{dups:?}");
     }
 
     #[test]
@@ -2580,42 +2574,43 @@ mod tests {
     /// `trf(format!(...))` 里的每张骨架都要有英文，不然英文模式下这类句子会掉回中文。
     #[test]
     fn every_templated_ui_string_has_english() {
-        let src = include_str!("main.rs");
         let head = "trf(format!(";
         let mut missing: Vec<String> = Vec::new();
-        let mut cursor = 0usize;
-        while let Some(offset) = src[cursor..].find(head) {
-            let mut at = cursor + offset + head.len();
-            while at < src.len() && src.as_bytes()[at].is_ascii_whitespace() {
-                at += 1;
-            }
-            if at < src.len() && src.as_bytes()[at] == b'"' {
-                at += 1;
-                let mut literal = String::new();
-                let bytes = src.as_bytes();
-                while at < bytes.len() {
-                    if bytes[at] == b'\\' && at + 1 < bytes.len() {
-                        literal.push_str(&src[at..at + 2]);
-                        at += 2;
-                        continue;
-                    }
-                    if bytes[at] == b'"' {
-                        break;
-                    }
-                    let ch = src[at..].chars().next().unwrap();
-                    literal.push(ch);
-                    at += ch.len_utf8();
+        for (_, src) in sources() {
+            let bytes = src.as_bytes();
+            let mut cursor = 0usize;
+            while let Some(offset) = src[cursor..].find(head) {
+                let mut at = cursor + offset + head.len();
+                while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                    at += 1;
                 }
-                let skeleton = skeleton_of(&unescape(&literal));
-                if !skeleton.trim().is_empty()
-                    && !EN_PATTERNS
-                        .iter()
-                        .any(|(zh, _)| skeleton_of(zh) == skeleton)
-                {
-                    missing.push(skeleton);
+                if at < bytes.len() && bytes[at] == b'"' {
+                    at += 1;
+                    let mut literal = String::new();
+                    while at < bytes.len() {
+                        if bytes[at] == b'\\' && at + 1 < bytes.len() {
+                            literal.push_str(&src[at..at + 2]);
+                            at += 2;
+                            continue;
+                        }
+                        if bytes[at] == b'"' {
+                            break;
+                        }
+                        let ch = src[at..].chars().next().unwrap();
+                        literal.push(ch);
+                        at += ch.len_utf8();
+                    }
+                    let skeleton = skeleton_of(&unescape(&literal));
+                    if !skeleton.trim().is_empty()
+                        && !EN_PATTERNS
+                            .iter()
+                            .any(|(zh, _)| skeleton_of(zh) == skeleton)
+                    {
+                        missing.push(skeleton);
+                    }
                 }
+                cursor = at.max(cursor + 1);
             }
-            cursor = at.max(cursor + 1);
         }
         missing.sort();
         missing.dedup();

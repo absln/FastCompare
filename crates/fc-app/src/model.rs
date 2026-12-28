@@ -448,12 +448,12 @@ pub fn build_diff(
             };
             let Some((file, is_left)) = one_sided else {
                 return FileDiff {
-                    lines: vec![note(format!(
+                    lines: vec![note(trf(format!(
                         "两侧都不是可读文本：左 {}，右 {}",
                         describe(left),
                         describe(right)
-                    ))],
-                    summary: "二进制或不可读".to_string(),
+                    )))],
+                    summary: trs("二进制或不可读").to_string(),
                     ..Default::default()
                 };
             };
@@ -473,15 +473,15 @@ pub fn build_diff(
                 .collect();
             let count = lines.len();
             lines.push(note(if is_left {
-                format!("右侧没有这个文件，以上是左侧全文（{count} 行）")
+                trf(format!("右侧没有这个文件，以上是左侧全文（{count} 行）"))
             } else {
-                format!("左侧没有这个文件，以上是右侧全文（{count} 行）")
+                trf(format!("左侧没有这个文件，以上是右侧全文（{count} 行）"))
             }));
             return FileDiff {
                 summary: if is_left {
-                    format!("仅左侧 · {count} 行")
+                    trf(format!("仅左侧 · {count} 行"))
                 } else {
-                    format!("仅右侧 · {count} 行")
+                    trf(format!("仅右侧 · {count} 行"))
                 },
                 lines,
                 ..Default::default()
@@ -503,17 +503,17 @@ pub fn build_diff(
     let ending = FinalNewline::of(&left_file, &right_file);
     if ending.differs() {
         let word = |has: bool| if has { trs("有") } else { trs("无") };
-        diff.prefix = format!(
+        diff.prefix = trf(format!(
             "末尾换行不同 · 左{} / 右{} · ",
             word(ending.left),
             word(ending.right)
-        );
+        ));
         diff.summary = diff.summary_with(false);
-        diff.lines.push(note(format!(
+        diff.lines.push(note(trf(format!(
             "末尾换行不同：左侧{}、右侧{} —— 每行内容一样，只差文件最后一个换行符",
             word(ending.left),
             word(ending.right)
-        )));
+        ))));
     }
     diff
 }
@@ -533,14 +533,14 @@ pub fn diff_from_lines(
     let mut lines = align(left_slice, right_slice, algorithm, opts);
     pair_inline(&mut lines);
     if truncated {
-        lines.push(note(format!(
+        lines.push(note(trf(format!(
             "文件较大，只对比前 {ALIGN_LIMIT} 行（左 {} 行 / 右 {} 行）",
             left_lines.len(),
             right_lines.len()
-        )));
+        ))));
     } else if lines.len() > MAX_DIFF_LINES {
         lines.truncate(MAX_DIFF_LINES);
-        lines.push(note(format!("差异过长，只显示前 {MAX_DIFF_LINES} 行")));
+        lines.push(note(trf(format!("差异过长，只显示前 {MAX_DIFF_LINES} 行"))));
     }
 
     let added = lines.iter().filter(|l| l.kind == LineKind::Added).count();
@@ -601,9 +601,9 @@ pub fn diff_head(
     let mut diff = diff_from_lines(left_lines, right_lines, false, algorithm, opts);
     diff.prefix = trf(format!("{} 行以内 · ", ALIGN_LIMIT));
     diff.summary = diff.summary_with(false);
-    diff.lines.push(note(format!(
+    diff.lines.push(note(trf(format!(
         "文件较大，界面只对比开头 {ALIGN_LIMIT} 行；整份比较请用 fcmp 命令行或 --mapped"
-    )));
+    ))));
     diff
 }
 
@@ -755,8 +755,8 @@ pub fn pair_inline(lines: &mut [DiffLine]) {
 
 fn describe(path: &Path) -> String {
     match std::fs::metadata(path) {
-        Ok(meta) => format!("{} 字节", meta.len()),
-        Err(_) => "缺失".to_string(),
+        Ok(meta) => trf(format!("{} 字节", meta.len())),
+        Err(_) => trs("缺失").to_string(),
     }
 }
 

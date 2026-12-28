@@ -11,6 +11,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::i18n::trf;
+
 /// 一次投放落成的比较，加一句要告诉用户的话。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DropPlan {
@@ -42,10 +44,10 @@ pub fn plan(paths: &[PathBuf], on_left: bool, other: &str) -> Option<DropPlan> {
     let left = existing[0].to_string_lossy().to_string();
     let right = existing[1].to_string_lossy().to_string();
     let note = (existing.len() > 2).then(|| {
-        format!(
+        trf(format!(
             "一次只比两个：用了前两个，另外 {} 个没放进来",
             existing.len() - 2
-        )
+        ))
     });
     Some(DropPlan { left, right, note })
 }
@@ -73,7 +75,7 @@ fn plan_single(on_left: bool, dropped: &Path, other: &str) -> DropPlan {
                 && let Some(parent) = other_path.parent()
             {
                 let parent_dir = parent.to_string_lossy().to_string();
-                note = Some(format!("另一侧从 {} 换成它所在的目录", short(other)));
+                note = Some(trf(format!("另一侧从 {} 换成它所在的目录", short(other))));
                 keep_other = parent_dir;
             }
         } else if other_path.is_dir()
@@ -82,14 +84,14 @@ fn plan_single(on_left: bool, dropped: &Path, other: &str) -> DropPlan {
         {
             let paired = other_path.join(name);
             if paired.is_file() {
-                note = Some(format!("另一侧在 {} 里配上同名文件", short(other)));
+                note = Some(trf(format!("另一侧在 {} 里配上同名文件", short(other))));
                 keep_other = paired.to_string_lossy().to_string();
             } else if let Some(parent_dir) = dropped.parent() {
                 // 对面目录里没有同名文件：改成两边目录对目录，别留一个比不了的组合。
-                note = Some(format!(
+                note = Some(trf(format!(
                     "{} 里没有同名文件：改成比较两边的目录",
                     short(other)
-                ));
+                )));
                 dropped_value = parent_dir.to_string_lossy().to_string();
             }
         }
