@@ -276,15 +276,15 @@ impl Fcmp {
 
         let lang_row = cfg_row(
             trs("界面语言"),
-            Self::combo_element(self.lang_combo.as_ref().unwrap()),
+            Self::combo_element(self.lang_combo.as_ref().unwrap(), 200.0),
         );
         let theme_row = cfg_row(
             trs("主题样式"),
-            Self::combo_element(self.theme_combo.as_ref().unwrap()),
+            Self::combo_element(self.theme_combo.as_ref().unwrap(), 200.0),
         );
         let rule_row = cfg_row(
             trs("默认比较规则"),
-            Self::combo_element(self.rule_combo.as_ref().unwrap()),
+            Self::combo_element(self.rule_combo.as_ref().unwrap(), 200.0),
         );
         let rule = self.rule;
 
@@ -571,14 +571,18 @@ impl Fcmp {
         });
     }
 
-    /// 把下拉实体包成可塞进设置行的元素。
-    fn combo_element(combo: &Entity<ComboState>) -> AnyElement {
-        Select::new(combo)
-            .highlight_matches(true)
-            .menu_width(px(168.0))
-            .cleanable(false)
-            .focus_ring(false)
-            .xsmall()
+    /// 把下拉实体包成可塞进设置行的元素；触发框钉死 `width`，弹出层同宽。
+    fn combo_element(combo: &Entity<ComboState>, width: f32) -> AnyElement {
+        div()
+            .w(px(width))
+            .child(
+                Select::new(combo)
+                    .highlight_matches(true)
+                    .menu_width(px(width))
+                    .cleanable(false)
+                    .focus_ring(false)
+                    .xsmall(),
+            )
             .into_any_element()
     }
 
@@ -660,7 +664,7 @@ impl Fcmp {
         self.sync_source_combo(window, cx);
         let source_row = cfg_row(
             trs("更新源"),
-            Self::combo_element(self.source_combo.as_ref().unwrap()),
+            Self::combo_element(self.source_combo.as_ref().unwrap(), 168.0),
         );
 
         // 有新版本时「检查更新」让位给「下载并安装」，这里统一问 Status 要这个判断。
