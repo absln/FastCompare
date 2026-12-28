@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::i18n::trf;
 use crate::ops::Ops;
 
 /// 写之前对目标文件取的一张票：记下它当时的大小与修改时间，写之前再核对一次。
@@ -30,13 +31,16 @@ pub struct Ticket {
 impl Ticket {
     /// 取票：顺带把「根本不该写」的情况挡在这里（不存在 / 是目录 / 只读）。
     pub fn take(path: &Path) -> Result<Self, String> {
-        let meta =
-            std::fs::metadata(path).map_err(|err| format!("{} 打不开：{err}", path.display()))?;
+        let meta = std::fs::metadata(path)
+            .map_err(|err| trf(format!("{} 打不开：{err}", path.display())))?;
         if meta.is_dir() {
-            return Err(format!("{} 是目录，不能按文件写回", path.display()));
+            return Err(trf(format!("{} 是目录，不能按文件写回", path.display())));
         }
         if meta.permissions().readonly() {
-            return Err(format!("{} 是只读文件，去掉只读属性再写", path.display()));
+            return Err(trf(format!(
+                "{} 是只读文件，去掉只读属性再写",
+                path.display()
+            )));
         }
         Ok(Self {
             path: path.to_path_buf(),
@@ -48,18 +52,18 @@ impl Ticket {
     /// 复核：大小或修改时间变了就说明这段时间里别人动过它。
     pub fn recheck(&self) -> Result<(), String> {
         let meta = std::fs::metadata(&self.path)
-            .map_err(|err| format!("{} 不在了：{err}", self.path.display()))?;
+            .map_err(|err| trf(format!("{} 不在了：{err}", self.path.display())))?;
         if meta.permissions().readonly() {
-            return Err(format!(
+            return Err(trf(format!(
                 "{} 刚被设成只读，去掉只读属性再写",
                 self.path.display()
-            ));
+            )));
         }
         if meta.len() != self.len || meta.modified().ok() != self.modified {
-            return Err(format!(
+            return Err(trf(format!(
                 "{} 在比较期间被别的程序改过，重新比较一遍再写",
                 self.path.display()
-            ));
+            )));
         }
         Ok(())
     }
@@ -71,14 +75,14 @@ impl Ticket {
     pub fn probe_writable(path: &Path) -> Result<(), String> {
         match std::fs::OpenOptions::new().write(true).open(path) {
             Ok(_) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Err(format!(
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Err(trf(format!(
                 "{} 现在没有写权限（只读或被系统保护），换个位置或改属性再写",
                 path.display()
-            )),
-            Err(err) => Err(format!(
+            ))),
+            Err(err) => Err(trf(format!(
                 "{} 现在写不进去（可能正被别的程序占用），关掉那个程序再试：{err}",
                 path.display()
-            )),
+            ))),
         }
     }
 }
@@ -91,12 +95,12 @@ fn ensure_space(path: &Path, needed: u64) -> Result<(), String> {
     };
     let need = needed.saturating_add(1 << 20);
     if free < need {
-        return Err(format!(
+        return Err(trf(format!(
             "磁盘剩余空间不够：需要约 {}，只剩 {}（{}）",
             human_bytes(need),
             human_bytes(free),
             path.display()
-        ));
+        )));
     }
     Ok(())
 }
@@ -215,7 +219,8 @@ pub fn commit(
     // 写前护栏（UX-06）：目标被别的程序独占打开时连读都读不了，
     // 所以先探写权限，再读旧字节——报错文案才能说清「是被占用了」。
     Ticket::probe_writable(path)?;
-    let old = std::fs::read(path).map_err(|err| format!("读不了 {}：{err}", path.display()))?;
+    let old =
+        std::fs::read(path).map_err(|err| trf(format!("读不了 {}：{err}", path.display())))?;
     if old == bytes {
         return Ok(false);
     }
@@ -229,12 +234,15 @@ pub fn commit(
         let intact = std::fs::read(path).map(|now| now == old).unwrap_or(false);
         ops.forget_last();
         return Err(if intact {
-            format!("写 {} 失败：{err}（目标文件没有被改动）", path.display())
+            trf(format!(
+                "写 {} 失败：{err}（目标文件没有被改动）",
+                path.display()
+            ))
         } else {
-            format!(
+            trf(format!(
                 "写 {} 失败：{err}，目标内容已变化——原文件备份在 %TEMP%\\fcmp-undo",
                 path.display()
-            )
+            ))
         });
     }
     // 补上「写完的样子」，Ctrl+Y 才有东西可重做。

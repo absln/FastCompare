@@ -188,7 +188,7 @@ fn check_inner() -> Result<Option<String>, String> {
             Ok(Ok(version)) => match judge(&version) {
                 Verdict::Newer => return Ok(Some(version)),
                 Verdict::Same => return Ok(None),
-                Verdict::Stale => stale.push(format!("停在 {version}（{url}）")),
+                Verdict::Stale => stale.push(trf(format!("停在 {version}（{url}）"))),
             },
             Ok(Err(error)) => errors.push(format!("{error}（{url}）")),
             Err(slow) => errors.push(format!("{slow}（{url}）")),
@@ -200,18 +200,21 @@ fn check_inner() -> Result<Option<String>, String> {
             Verdict::Newer => Ok(Some(version)),
             Verdict::Same => Ok(None),
             Verdict::Stale => {
-                stale.push(format!("停在 {version}（GitHub API）"));
+                stale.push(trf(format!("停在 {version}（GitHub API）")));
                 Ok(None)
             }
         },
         // 一条源都没通，但已知都只是「镜像落后」时，按「已是最新」处理更接近事实。
         Ok(Err(_)) if errors.is_empty() && !stale.is_empty() => Ok(None),
-        Ok(Err(api_error)) => Err(format!(
+        Ok(Err(api_error)) => Err(trf(format!(
             "清单源：{}；GitHub API：{api_error}",
             errors.join("；")
-        )),
+        ))),
         Err(_) if errors.is_empty() && !stale.is_empty() => Ok(None),
-        Err(slow) => Err(format!("清单源：{}；GitHub API：{slow}", errors.join("；"))),
+        Err(slow) => Err(trf(format!(
+            "清单源：{}；GitHub API：{slow}",
+            errors.join("；")
+        ))),
     }
 }
 
@@ -277,7 +280,7 @@ fn check_manifest(manifest_url: &str) -> Result<String, String> {
     releases
         .latest()
         .map(|release| release.version().to_string())
-        .ok_or_else(|| "清单里没有版本".to_string())
+        .ok_or_else(|| tr("清单里没有版本"))
 }
 
 /// 没有清单时的回落：GitHub 的 REST API（匿名约 60 次/小时，只留给还没有清单的仓库）。
@@ -296,7 +299,7 @@ fn check_github_api() -> Result<String, String> {
     releases
         .latest()
         .map(|release| release.version().to_string())
-        .ok_or_else(|| "GitHub API 没有版本".to_string())
+        .ok_or_else(|| tr("GitHub API 没有版本"))
 }
 
 /// 下载并安装最新版本，返回装上的版本号。
@@ -337,7 +340,7 @@ pub fn install(
             Err(error) => errors.push(format!("{error}（{manifest_url}）")),
         }
     }
-    Err(format!("所有源都装不上：{}", errors.join("；")))
+    Err(trf(format!("所有源都装不上：{}", errors.join("；"))))
 }
 
 /// 起一个新进程接管，然后退出自己。

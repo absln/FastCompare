@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{tr, trf};
+
 /// 两个栈各自保留的步数；再多也只是占内存，不占磁盘。
 const LIMIT: usize = 200;
 
@@ -152,12 +154,12 @@ impl Ops {
                 backup,
             },
         });
-        Ok(format!(
+        Ok(trf(format!(
             "已{verb} {rel} → {}（{} 个文件，{} 个目录）",
             target.display(),
             result.copied_files,
             result.created_dirs
-        ))
+        )))
     }
 
     /// 移动：先复制到对侧，确认成功后再删除源。
@@ -167,40 +169,40 @@ impl Ops {
     pub fn move_entry(&mut self, from: &Path, to: &Path, rel: &str) -> Result<String, String> {
         let result = fc_core::ops::move_entry(from, to, rel).map_err(|err| err.to_string())?;
         self.record(Step {
-            label: format!("移动 {rel}"),
+            label: trf(format!("移动 {rel}")),
             action: Action::Move {
                 from: PathBuf::from(from),
                 to: PathBuf::from(to),
                 rel: rel.to_string(),
             },
         });
-        Ok(format!(
+        Ok(trf(format!(
             "已移动到对侧 {rel}（{} 个文件）",
             result.copied_files
-        ))
+        )))
     }
 
     /// 删除：先备份到临时目录，再真正删掉，撤销时搬回来。
     pub fn delete(&mut self, base: &Path, rel: &str) -> Result<String, String> {
         let source = PathBuf::from(base).join(rel);
         if !source.exists() {
-            return Err(format!("{rel} 不存在"));
+            return Err(trf(format!("{rel} 不存在")));
         }
         let backup = self.slot(rel);
         let _ = std::fs::remove_dir_all(&backup);
         let _ = std::fs::remove_file(&backup);
-        copy_any(&source, &backup).map_err(|err| format!("备份失败：{err}"))?;
+        copy_any(&source, &backup).map_err(|err| trf(format!("备份失败：{err}")))?;
 
         fc_core::ops::delete(base, rel).map_err(|err| err.to_string())?;
         self.record(Step {
-            label: format!("删除 {rel}"),
+            label: trf(format!("删除 {rel}")),
             action: Action::Delete {
                 backup,
                 base: PathBuf::from(base),
                 rel: rel.to_string(),
             },
         });
-        Ok(format!("已删除 {rel}（可撤销）"))
+        Ok(trf(format!("已删除 {rel}（可撤销）")))
     }
 
     /// 后台线程动手之前先预占一个备份槽（删除的撤销靠它把旧内容搬回来）。
@@ -239,14 +241,14 @@ impl Ops {
         let slot = self.slot(rel);
         let _ = std::fs::remove_dir_all(&slot);
         let _ = std::fs::remove_file(&slot);
-        backup_any(target, &slot).map_err(|err| format!("备份被覆盖的原件失败：{err}"))?;
+        backup_any(target, &slot).map_err(|err| trf(format!("备份被覆盖的原件失败：{err}")))?;
         Ok(Some(slot))
     }
 
     /// 同上，移动。
     pub fn record_move(&mut self, from: &Path, to: &Path, rel: &str) {
         self.record(Step {
-            label: format!("移动 {rel}"),
+            label: trf(format!("移动 {rel}")),
             action: Action::Move {
                 from: PathBuf::from(from),
                 to: PathBuf::from(to),
@@ -258,7 +260,7 @@ impl Ops {
     /// 同上，删除（`backup` 是动手前预占的槽，里面已经放好旧内容）。
     pub fn record_delete(&mut self, backup: PathBuf, base: &Path, rel: &str) {
         self.record(Step {
-            label: format!("删除 {rel}"),
+            label: trf(format!("删除 {rel}")),
             action: Action::Delete {
                 backup,
                 base: PathBuf::from(base),
@@ -271,33 +273,33 @@ impl Ops {
     pub fn create_dir(&mut self, base: &Path, parent: &str, name: &str) -> Result<String, String> {
         let rel = fc_core::ops::create_dir(base, parent, name).map_err(|err| err.to_string())?;
         self.record(Step {
-            label: format!("新建 {rel}"),
+            label: trf(format!("新建 {rel}")),
             action: Action::MkDir {
                 base: PathBuf::from(base),
                 rel: rel.clone(),
             },
         });
-        Ok(format!("已新建目录 {rel}（Ctrl+Z 撤销）"))
+        Ok(trf(format!("已新建目录 {rel}（Ctrl+Z 撤销）")))
     }
 
     /// 重命名：只改这一侧，名称留在同一目录里。撤销改回原名。
     pub fn rename(&mut self, base: &Path, rel: &str, new_name: &str) -> Result<String, String> {
         let renamed = fc_core::ops::rename(base, rel, new_name).map_err(|err| err.to_string())?;
         self.record(Step {
-            label: format!("重命名 {rel} → {renamed}"),
+            label: trf(format!("重命名 {rel} → {renamed}")),
             action: Action::Rename {
                 base: PathBuf::from(base),
                 from: rel.to_string(),
                 to: renamed.clone(),
             },
         });
-        Ok(format!("已重命名为 {renamed}（Ctrl+Z 撤销）"))
+        Ok(trf(format!("已重命名为 {renamed}（Ctrl+Z 撤销）")))
     }
 
     /// 移入回收站：能从资源管理器恢复，因此不进撤销栈。
     pub fn recycle(&mut self, base: &Path, rel: &str) -> Result<String, String> {
         fc_core::ops::recycle(base, rel).map_err(|err| err.to_string())?;
-        Ok(format!("已把 {rel} 移入回收站（去资源管理器可恢复）"))
+        Ok(trf(format!("已把 {rel} 移入回收站（去资源管理器可恢复）")))
     }
 
     /// 归档写入前的整份备份：容器重写没法按行回退，只能留一份原封不动的旧容器。
@@ -373,7 +375,7 @@ impl Ops {
     /// 撤销最近一步；成功时返回一条给状态行的说明。
     pub fn undo(&mut self) -> Result<String, String> {
         let Some(step) = self.steps.pop() else {
-            return Err("没有可撤销的操作".to_string());
+            return Err(tr("没有可撤销的操作"));
         };
         // 归档重写按整份快照回退，其它动作走「反向动作」。
         let outcome = match &step.action {
@@ -389,7 +391,7 @@ impl Ops {
                 // 重做栈里放原动作：再执行一次就是「重做」。
                 self.redo.push(step);
                 self.save();
-                Ok(format!("已撤销：{label}（Ctrl+Y 可重做）"))
+                Ok(trf(format!("已撤销：{label}（Ctrl+Y 可重做）")))
             }
             Err(err) => {
                 self.steps.push(step);
@@ -401,7 +403,7 @@ impl Ops {
     /// 重做刚刚撤销的那一步。
     pub fn redo(&mut self) -> Result<String, String> {
         let Some(step) = self.redo.pop() else {
-            return Err("没有可重做的操作".to_string());
+            return Err(tr("没有可重做的操作"));
         };
         let outcome = match &step.action {
             Action::Archive { .. } => self.restore(&step.action, true),
@@ -413,7 +415,7 @@ impl Ops {
                 // 刚才执行的就是这个动作，撤销栈里记同一份。
                 self.steps.push(step);
                 self.save();
-                Ok(format!("已重做：{label}"))
+                Ok(trf(format!("已重做：{label}")))
             }
             Err(err) => {
                 self.redo.push(step);
@@ -425,14 +427,14 @@ impl Ops {
     /// 归档快照回退：`forward = false` 换回旧容器，`true` 盖回新容器。
     fn restore(&self, action: &Action, forward: bool) -> Result<(), String> {
         let Action::Archive { old, new, to } = action else {
-            return Err("不是归档步骤".to_string());
+            return Err(tr("不是归档步骤"));
         };
         let source = if forward { new } else { old };
         if source.as_os_str().is_empty() || !source.exists() {
             return Err(if forward {
-                "这一笔没有重做备份（写入时归档已不在）".to_string()
+                tr("这一笔没有重做备份（写入时归档已不在）")
             } else {
-                "这一笔的旧容器备份不在了".to_string()
+                tr("这一笔的旧容器备份不在了")
             });
         }
         std::fs::copy(source, to)
@@ -456,7 +458,8 @@ impl Ops {
                     if let Some(backup) = backup {
                         let _ = std::fs::remove_dir_all(backup);
                         let _ = std::fs::remove_file(backup);
-                        backup_any(&target, backup).map_err(|err| format!("备份失败：{err}"))?;
+                        backup_any(&target, backup)
+                            .map_err(|err| trf(format!("备份失败：{err}")))?;
                     } else {
                         fc_core::ops::delete(to, rel).map_err(|err| err.to_string())?;
                     }
@@ -468,9 +471,8 @@ impl Ops {
             Action::Move { from, to, rel } => fc_core::ops::move_entry(from, to, rel)
                 .map(|_| ())
                 .map_err(|err| err.to_string()),
-            Action::MkDir { base, rel } => {
-                std::fs::create_dir_all(base.join(rel)).map_err(|err| format!("新建失败：{err}"))
-            }
+            Action::MkDir { base, rel } => std::fs::create_dir_all(base.join(rel))
+                .map_err(|err| trf(format!("新建失败：{err}"))),
             Action::RmDir { base, rel } => {
                 let target = base.join(rel);
                 if !target.exists() {
@@ -492,9 +494,9 @@ impl Ops {
                 let target = base.join(rel);
                 if !backup.exists() {
                     if !target.exists() {
-                        return Err(format!("{rel} 和它的备份都不在了"));
+                        return Err(trf(format!("{rel} 和它的备份都不在了")));
                     }
-                    copy_any(&target, backup).map_err(|err| format!("备份失败：{err}"))?;
+                    copy_any(&target, backup).map_err(|err| trf(format!("备份失败：{err}")))?;
                 }
                 if target.exists() {
                     fc_core::ops::delete(base, rel).map_err(|err| err.to_string())?;
@@ -503,16 +505,16 @@ impl Ops {
             }
             Action::Restore { backup, base, rel } => {
                 if !backup.exists() {
-                    return Err(format!("{rel} 的备份已经不在了"));
+                    return Err(trf(format!("{rel} 的备份已经不在了")));
                 }
                 let target = base.join(rel);
                 if target.exists() {
                     fc_core::ops::delete(base, rel).map_err(|err| err.to_string())?;
                 }
-                copy_any(backup, &target).map_err(|err| format!("还原失败：{err}"))
+                copy_any(backup, &target).map_err(|err| trf(format!("还原失败：{err}")))
             }
             // 归档重写不走这里：`undo` / `redo` 按整份快照处理。
-            Action::Archive { .. } => Err("归档步骤按快照回退".to_string()),
+            Action::Archive { .. } => Err(tr("归档步骤按快照回退")),
         }
     }
 
@@ -564,14 +566,14 @@ impl Ops {
                 rel: rel.clone(),
             },
             // 归档步骤不参与「反向动作」：它自带旧 / 新两份快照。
-            Action::Archive { .. } => return Err("归档步骤按快照回退".to_string()),
+            Action::Archive { .. } => return Err(tr("归档步骤按快照回退")),
         })
     }
 
     /// 把整个文件按序号备份进临时目录；归档重写与整份覆盖都用它。
     fn snapshot_file(&mut self, path: &Path) -> Result<PathBuf, String> {
         if !path.exists() {
-            return Err(format!("{} 不在了", path.display()));
+            return Err(trf(format!("{} 不在了", path.display())));
         }
         let name = path
             .file_name()
@@ -579,7 +581,7 @@ impl Ops {
             .unwrap_or_else(|| "file".to_string());
         let target = self.slot(&format!("{name}.bak"));
         std::fs::copy(path, &target)
-            .map_err(|err| format!("备份 {} 失败：{err}", path.display()))?;
+            .map_err(|err| trf(format!("备份 {} 失败：{err}", path.display())))?;
         Ok(target)
     }
 
@@ -669,7 +671,7 @@ fn valid(step: &Step) -> bool {
 pub fn backup_any(source: &Path, slot: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(slot);
     let _ = std::fs::remove_file(slot);
-    copy_any(source, slot).map_err(|err| format!("备份失败：{err}"))
+    copy_any(source, slot).map_err(|err| trf(format!("备份失败：{err}")))
 }
 
 fn copy_any(from: &Path, to: &Path) -> std::io::Result<()> {

@@ -7,6 +7,8 @@
 
 use super::*;
 
+use crate::i18n::trf;
+
 /// 菜单挂在文件、目录、驱动器三类对象上。
 const PARENTS: [&str; 3] = [
     r"Software\Classes\*\shell",
@@ -77,7 +79,7 @@ pub(super) fn install() -> Result<(), String> {
                 &format!("\"{exe}\" --with \"%1\""),
             );
         if !ok {
-            return Err(format!("写注册表失败：{pick}"));
+            return Err(trf(format!("写注册表失败：{pick}")));
         }
         // 刚装上时还没有左侧：先把「与 X 比较」藏起来。
         add(&with, Some("LegacyDisable"), "");

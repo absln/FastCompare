@@ -1375,6 +1375,24 @@ static EN: &[(&str, &str)] = &[
     ("重试", "Retry"),
     ("软件更新", "Software Update"),
     ("请求线程意外退出", "The request thread exited unexpectedly"),
+    ("目录", "Folder"),
+    ("没有可撤销的操作", "Nothing to undo"),
+    ("没有可重做的操作", "Nothing to redo"),
+    ("不是归档步骤", "Not an archive step"),
+    (
+        "这一笔没有重做备份（写入时归档已不在）",
+        "No redo backup for this step (the archive was gone when written)",
+    ),
+    (
+        "这一笔的旧容器备份不在了",
+        "The old backup for this step is gone",
+    ),
+    (
+        "归档步骤按快照回退",
+        "Archive steps roll back as a whole snapshot",
+    ),
+    ("清单里没有版本", "The manifest has no version"),
+    ("GitHub API 没有版本", "The GitHub API returned no version"),
 ];
 
 /// 带变量的中文句子 → 英文句子骨架（整句里 `{}` 是变量位，英文里用 `{0}`、`{1}`…）。
@@ -2419,13 +2437,112 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ),
     ("正在下载新版本… {}%", "Downloading the new build… {0}%"),
     ("{} 已装好，正在重启", "{0} installed, restarting"),
+    // ---- 目录 / 文件操作层：状态行、撤销重做标签、文件报错 ----
+    (
+        "已{} {} → {}（{} 个文件，{} 个目录）",
+        "Copied {0} {1} → {2} ({3} files, {4} dirs)",
+    ),
+    (
+        "已移动到对侧 {}（{} 个文件）",
+        "Moved to the other side {} ({} files)",
+    ),
+    ("备份失败：{}", "Backup failed: {}"),
+    ("已删除 {}（可撤销）", "Deleted {} (undoable)"),
+    (
+        "备份被覆盖的原件失败：{}",
+        "Failed to back up the overwritten original: {}",
+    ),
+    (
+        "已新建目录 {}（Ctrl+Z 撤销）",
+        "Created folder {} (Ctrl+Z to undo)",
+    ),
+    ("重命名 {} → {}", "Rename {} → {}"),
+    (
+        "已重命名为 {}（Ctrl+Z 撤销）",
+        "Renamed to {} (Ctrl+Z to undo)",
+    ),
+    (
+        "已把 {} 移入回收站（去资源管理器可恢复）",
+        "Moved {} to the recycle bin (restore from Explorer)",
+    ),
+    ("已撤销：{}（Ctrl+Y 可重做）", "Undone: {} (Ctrl+Y to redo)"),
+    ("已重做：{}", "Redone: {}"),
+    ("新建失败：{}", "Create failed: {}"),
+    ("{} 和它的备份都不在了", "{} and its backup are both gone"),
+    ("{} 的备份已经不在了", "The backup for {} is gone"),
+    ("还原失败：{}", "Restore failed: {}"),
+    ("{} 不在了", "{} is gone"),
+    ("备份 {} 失败：{}", "Backing up {} failed: {}"),
+    ("移动 {}", "Move {}"),
+    ("删除 {}", "Delete {}"),
+    ("新建 {}", "Create {}"),
+    ("{} 打不开：{}", "Can't open {}: {}"),
+    (
+        "{} 是目录，不能按文件写回",
+        "{} is a folder, can't write back as a file",
+    ),
+    (
+        "{} 是只读文件，去掉只读属性再写",
+        "{} is read-only; clear the read-only flag before writing",
+    ),
+    ("{} 不在了：{}", "{} is gone: {}"),
+    (
+        "{} 刚被设成只读，去掉只读属性再写",
+        "{} was set to read-only; clear the flag before writing",
+    ),
+    (
+        "{} 在比较期间被别的程序改过，重新比较一遍再写",
+        "{} was changed by another program during comparison; compare again before writing",
+    ),
+    (
+        "{} 现在没有写权限（只读或被系统保护），换个位置或改属性再写",
+        "{} has no write permission (read-only or protected); pick another location or change the attributes",
+    ),
+    (
+        "{} 现在写不进去（可能正被别的程序占用），关掉那个程序再试：{}",
+        "{} can't be written now (it may be in use by another program); close that program and retry: {}",
+    ),
+    (
+        "磁盘剩余空间不够：需要约 {}，只剩 {}（{}）",
+        "Not enough disk space: needs about {}, only {} left ({})",
+    ),
+    (
+        "写 {} 失败：{}（目标文件没有被改动）",
+        "Writing {} failed: {} (the target file was left untouched)",
+    ),
+    (
+        "写 {} 失败：{}，目标内容已变化——原文件备份在 %TEMP%\\fcmp-undo",
+        "Writing {} failed: {}, the target changed — the original is backed up in %TEMP%\\fcmp-undo",
+    ),
+    ("不安全的相对路径：{}", "Unsafe relative path: {}"),
+    ("非法名称：{}", "Invalid name: {}"),
+    ("成员 {} 不在 {} 下面", "Member {} is not under {}"),
+    ("{} 中找不到 {}", "{} not found in {}"),
+    (
+        "目录太大（超过 4000 个子目录），先打包成归档再比",
+        "Folder too large (over 4000 subfolders); pack it into an archive first",
+    ),
+    (
+        "{}：已取消，原归档未改动",
+        "{}: cancelled, the archive was left unchanged",
+    ),
+    ("原文里找不到第 {} 行", "Line {} not found in the original"),
+    ("不是文本文件：{}", "Not a text file: {}"),
+    ("停在 {}（{}）", "Stuck at {} ({})"),
+    ("停在 {}（GitHub API）", "Stuck at {} (GitHub API)"),
+    (
+        "清单源：{}；GitHub API：{}",
+        "Manifest sources: {}; GitHub API: {}",
+    ),
+    ("所有源都装不上：{}", "All sources failed to install: {}"),
+    ("写注册表失败：{}", "Failed to write registry: {}"),
 ];
 
 #[cfg(test)]
 mod tests {
     use super::{EN, EN_PATTERNS, exact};
 
-    fn sources() -> [(&'static str, &'static str); 7] {
+    fn sources() -> [(&'static str, &'static str); 12] {
         [
             ("main.rs", include_str!("main.rs")),
             ("fileview.rs", include_str!("fileview.rs")),
@@ -2434,6 +2551,11 @@ mod tests {
             ("shellmenu.rs", include_str!("shellmenu.rs")),
             ("store.rs", include_str!("store.rs")),
             ("update.rs", include_str!("update.rs")),
+            ("ops.rs", include_str!("ops.rs")),
+            ("apply.rs", include_str!("apply.rs")),
+            ("archive_ops.rs", include_str!("archive_ops.rs")),
+            ("edit.rs", include_str!("edit.rs")),
+            ("shellmenu/win.rs", include_str!("shellmenu/win.rs")),
         ]
     }
 

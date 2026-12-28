@@ -13,6 +13,8 @@ use std::path::PathBuf;
 
 use fc_core::archive::{ArchiveFormat, ArchiveProgress};
 
+use crate::i18n::{trf, trs};
+
 /// 一个容器，或一个真实目录——两者的读写都走同一套 `Source`。
 pub fn is_archive(base: &Path) -> bool {
     fc_core::archive::archive_format(base).is_some()
@@ -25,7 +27,7 @@ pub fn format_label(base: &Path) -> &'static str {
         Some(ArchiveFormat::Rar) => "rar",
         Some(ArchiveFormat::SevenZ) => "7z",
         Some(ArchiveFormat::Tar) => "tar",
-        None => "目录",
+        None => trs("目录"),
     }
 }
 
@@ -44,7 +46,7 @@ pub fn safe_rel(rel: &str) -> Result<(), String> {
             .split(['/', '\\'])
             .any(|part| part == ".." || part.is_empty())
     {
-        return Err(format!("不安全的相对路径：{rel}"));
+        return Err(trf(format!("不安全的相对路径：{rel}")));
     }
     Ok(())
 }
@@ -56,7 +58,7 @@ pub fn child_rel(parent: &str, name: &str) -> Result<String, String> {
     }
     let name = name.trim();
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
-        return Err(format!("非法名称：{name}"));
+        return Err(trf(format!("非法名称：{name}")));
     }
     Ok(if parent.is_empty() {
         name.to_string()
@@ -69,7 +71,7 @@ pub fn child_rel(parent: &str, name: &str) -> Result<String, String> {
 pub fn renamed_rel(rel: &str, new_name: &str) -> Result<String, String> {
     let name = new_name.trim();
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
-        return Err(format!("非法名称：{name}"));
+        return Err(trf(format!("非法名称：{name}")));
     }
     let parent = rel.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
     Ok(if parent.is_empty() {
@@ -86,7 +88,7 @@ pub fn remap_rel(name: &str, old: &str, new: &str) -> Result<String, String> {
     }
     match name.strip_prefix(&format!("{old}/")) {
         Some(rest) => Ok(format!("{new}/{rest}")),
-        None => Err(format!("成员 {name} 不在 {old} 下面")),
+        None => Err(trf(format!("成员 {name} 不在 {old} 下面"))),
     }
 }
 
@@ -155,7 +157,7 @@ pub fn read_tree(base: &Path, rel: &str) -> Result<TreeContent, String> {
         content.files.push((entry.rel, bytes));
     }
     if !found {
-        return Err(format!("{} 中找不到 {rel}", base.display()));
+        return Err(trf(format!("{} 中找不到 {rel}", base.display())));
     }
     Ok(content)
 }
@@ -207,7 +209,9 @@ pub fn read_dir_tree(root: &Path, rel: &str) -> Result<TreeContent, String> {
         }
         content.dirs.push(rel_path.clone());
         if content.dirs.len() > 4000 {
-            return Err("目录太大（超过 4000 个子目录），先打包成归档再比".to_string());
+            return Err(trf(
+                "目录太大（超过 4000 个子目录），先打包成归档再比".to_string()
+            ));
         }
         let entries =
             std::fs::read_dir(&path).map_err(|err| format!("{}：{err}", path.display()))?;
@@ -300,7 +304,7 @@ pub fn rewrite(
     fc_core::archive::update_archive_entries_with_dirs(base, writes, dirs, remove, progress)
         .map_err(|err| {
             if err.kind() == std::io::ErrorKind::Interrupted {
-                format!("{}：已取消，原归档未改动", base.display())
+                trf(format!("{}：已取消，原归档未改动", base.display()))
             } else {
                 format!("{}：{err}", base.display())
             }

@@ -8,6 +8,8 @@ use std::path::Path;
 
 use fc_core::TextFile;
 
+use crate::i18n::trf;
+
 /// 一整段的整段替换（同步差异、插行、删行）：把 `at..until` 换成 `lines`。
 ///
 /// 行号是**当时的视图行号**（0 基、右开）。同一侧的若干次替换按记录顺序回放就能
@@ -241,7 +243,7 @@ pub fn cell_bytes(
     let lines = lines_from_bytes(bytes, Path::new("member"))?;
     let text = lines.join("\n");
     let Some(raw) = fc_core::table::raw_line_of_row(&text, row) else {
-        return Err(format!("原文里找不到第 {} 行", row + 1));
+        return Err(trf(format!("原文里找不到第 {} 行", row + 1)));
     };
     let delimiter = fc_core::table::delimiter_of(&text);
     let old = lines.get(raw).cloned().unwrap_or_default();
@@ -257,7 +259,7 @@ pub fn cell_bytes(
 /// 字节解码成行（按原编码与换行风格）。
 fn lines_from_bytes(bytes: &[u8], name: &Path) -> Result<Vec<String>, String> {
     let file = TextFile::from_bytes(name.to_path_buf(), bytes.to_vec())
-        .map_err(|err| format!("不是文本文件：{err}"))?;
+        .map_err(|err| trf(format!("不是文本文件：{err}")))?;
     Ok((0..file.line_count())
         .map(|ix| file.line(ix).to_string())
         .collect())
