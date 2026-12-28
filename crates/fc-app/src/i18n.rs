@@ -198,16 +198,8 @@ static EN: &[(&str, &str)] = &[
         "先备份到临时槽，Ctrl+Z 可以撤回",
         "Backs up to a temp slot first, so Ctrl+Z can bring it back",
     ),
-    (
-        "连被过滤掉的文件一起删（整个目录一起没）",
-        "Also delete files hidden by the filter (the whole folder goes)",
-    ),
     ("删除归档内的项", "Delete items in the archive"),
     ("这一侧还没有目录", "This side has no folder yet"),
-    (
-        "这个目录里没有可删的文件（都被过滤掉了）",
-        "Nothing to delete in this folder (everything is filtered out)",
-    ),
     // ---- 窗口 / 外壳 ----
     ("快速比较", "Fast Compare"),
     ("文件与目录比较", "File & Folder Compare"),

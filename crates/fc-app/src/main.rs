@@ -1223,22 +1223,13 @@ enum CellHot {
     Marked,
 }
 
-/// 删除确认框（UX-61）：右键只剩一个「删除…」，进来一次问清三件事。
-///
-/// 两个删除口径是互斥的：进回收站（跨重启可捞回，不吃 Ctrl+Z）或直接删（靠应用自己
-/// 的备份槽，Ctrl+Z 能恢复）。目录还能选「连被过滤掉的文件一起删」。
+/// 删除确认框：点「删到回收站」或「直接删除」即按对应口径执行，仅「取消」留在框内。
 #[derive(Clone)]
 struct DeleteConfirm {
     x: f32,
     y: f32,
     rels: Vec<String>,
     side: Side,
-    /// 这批里有目录：才有「含过滤项」这一问。
-    has_dir: bool,
-    /// 进回收站（true）还是直接删（false）。
-    to_recycle: bool,
-    /// 目录删除时是否把过滤掉的文件也一起删（默认是，整棵子树没了就是没了）。
-    with_filtered: bool,
 }
 
 /// 「加入过滤」确认框里可选的三形状（文件三种、目录两种）。
@@ -9971,9 +9962,22 @@ impl Fcmp {
                 errors.join("；")
             )))
         };
-        self.start_scan(cx);
-        // 重扫自己会往状态行写「正在扫描…」，这句得写在它后面，否则用户
-        // 根本看不到「取消后到底做了几项、剩几项」。
+        let from_is_left = self.base(Side::Left).is_some_and(|b| *b == plan.from);
+        let to_is_left = !from_is_left;
+        if let Some(session) = self.session.as_mut() {
+            for rel in &done_rels {
+                match plan.kind {
+                    DiskKind::Delete => session.drop_side(from_is_left, rel),
+                    DiskKind::Copy => session.relist_side(to_is_left, rel),
+                    DiskKind::Move => {
+                        session.drop_side(from_is_left, rel);
+                        session.relist_side(to_is_left, rel);
+                    }
+                }
+            }
+        }
+        self.rebuild_rows();
+        // 就地更新后把结果写回状态行，用户能直接看到做完几项。
         self.status = message;
         cx.notify();
         true
@@ -12289,6 +12293,7 @@ impl Fcmp {
         let mut done = 0usize;
         let mut errors = Vec::new();
         let mut jobs = Vec::new();
+        let mut dropped: Vec<String> = Vec::new();
         let where_ = if side == Side::Left {
             tr("左侧")
         } else {
@@ -12311,7 +12316,10 @@ impl Fcmp {
                 continue;
             }
             match self.ops.recycle(&base, rel) {
-                Ok(_) => done += 1,
+                Ok(_) => {
+                    done += 1;
+                    dropped.push(rel.clone());
+                }
                 Err(err) => errors.push(format!("{rel}：{err}")),
             }
         }
@@ -12328,7 +12336,14 @@ impl Fcmp {
         }
         self.multi.clear();
         self.multi_anchor = None;
-        self.start_scan(cx);
+        let is_left = side == Side::Left;
+        if let Some(session) = self.session.as_mut() {
+            for rel in &dropped {
+                session.drop_side(is_left, rel);
+            }
+        }
+        self.rebuild_rows();
+        cx.notify();
     }
 
     /// 给当前标签页改名（UX-40）：标签、会话列表、落盘的会话条目一起改。
@@ -13023,7 +13038,8 @@ impl Fcmp {
             ))
             .into()
         };
-        self.start_scan(cx);
+        self.rebuild_rows();
+        cx.notify();
     }
 
     /// 复制 / 移动一行的统一入口：归档侧排作业，纯目录走老路。
@@ -13052,7 +13068,8 @@ impl Fcmp {
         if jobs.is_empty() {
             self.preselect = keep;
             self.status = trf(format!("{name}完成 {} 项（Ctrl+Z 逐条撤销）", rels.len())).into();
-            self.start_scan(cx);
+            self.rebuild_rows();
+            cx.notify();
             return;
         }
         self.multi.clear();
@@ -15950,6 +15967,33 @@ impl Fcmp {
             && matches!(self.file, Some(FileView::Lines { .. }))
         {
             return self.pin_current_line(cx);
+        }
+
+        // 目录视图：Ctrl+R/L 复制到右 / 左，Ctrl+Shift+R/L 移动到右 / 左。
+        if keystroke.modifiers.control && !keystroke.modifiers.alt && self.view == View::Dir {
+            match keystroke.key.as_str() {
+                "r" => {
+                    return self.run_op(
+                        if keystroke.modifiers.shift {
+                            Action::MoveToRight
+                        } else {
+                            Action::CopyToRight
+                        },
+                        cx,
+                    );
+                }
+                "l" => {
+                    return self.run_op(
+                        if keystroke.modifiers.shift {
+                            Action::MoveToLeft
+                        } else {
+                            Action::CopyToLeft
+                        },
+                        cx,
+                    );
+                }
+                _ => {}
+            }
         }
 
         // Ctrl+R / Ctrl+L：把当前这一处差异整段写到右 / 左（R2-1，BC 的采用键）。
@@ -19224,70 +19268,20 @@ impl Fcmp {
         if rels.is_empty() {
             return;
         }
-        let has_dir = rels.iter().any(|rel| {
-            self.rows
-                .iter()
-                .find(|row| &row.rel == rel)
-                .map(|row| row.is_dir)
-                .unwrap_or(false)
-        });
-        self.delete_confirm = Some(DeleteConfirm {
-            x,
-            y,
-            rels,
-            side,
-            has_dir,
-            // 默认进回收站：能跨重启捞回来，最不容易出事。
-            to_recycle: true,
-            with_filtered: true,
-        });
+        self.delete_confirm = Some(DeleteConfirm { x, y, rels, side });
         cx.notify();
     }
 
-    /// 真正执行删除：进回收站走系统回收站，直接删走备份槽（Ctrl+Z 可恢复）。
-    fn apply_delete_confirm(&mut self, cx: &mut Context<Self>) {
+    /// 按选中口径执行删除：回收站走系统回收站，直接删走备份槽（Ctrl+Z 可恢复）。
+    fn perform_delete(&mut self, to_recycle: bool, cx: &mut Context<Self>) {
         let Some(confirm) = self.delete_confirm.take() else {
             return;
         };
-        let mut rels = confirm.rels.clone();
-        if !confirm.with_filtered {
-            // 只删当前列表里看得见的那几项：目录本身留到最后，空的才收掉。
-            let mut narrowed: Vec<String> = Vec::new();
-            for rel in &rels {
-                let is_dir = self
-                    .rows
-                    .iter()
-                    .find(|row| &row.rel == rel)
-                    .map(|row| row.is_dir)
-                    .unwrap_or(false);
-                if !is_dir {
-                    narrowed.push(rel.clone());
-                    continue;
-                }
-                let inside: Vec<String> = self
-                    .rows
-                    .iter()
-                    .filter(|row| !row.is_dir && row.rel.starts_with(&format!("{rel}/")))
-                    .map(|row| row.rel.clone())
-                    .collect();
-                for one in inside {
-                    if !narrowed.contains(&one) {
-                        narrowed.push(one);
-                    }
-                }
-            }
-            if narrowed.is_empty() {
-                self.status = tr("这个目录里没有可删的文件（都被过滤掉了）").into();
-                cx.notify();
-                return;
-            }
-            rels = narrowed;
-        }
-        if confirm.to_recycle {
-            self.recycle_rows(&rels, confirm.side, cx);
+        if to_recycle {
+            self.recycle_rows(&confirm.rels, confirm.side, cx);
             return;
         }
-        self.delete_rels(&rels, confirm.side, cx);
+        self.delete_rels(&confirm.rels, confirm.side, cx);
     }
 
     /// 直接删除（不进回收站）：排成一批磁盘作业，删之前先备份到临时槽，Ctrl+Z 能恢复。
@@ -19355,38 +19349,51 @@ impl Fcmp {
             trf(format!("删除{}这一项？", where_))
         };
         let first = confirm.rels.first().cloned().unwrap_or_default();
-        let radio = |label: String, note: &'static str, on: bool, id: &'static str| -> AnyElement {
-            div()
-                .id(id)
-                .flex()
-                .items_start()
-                .gap_2()
-                .py_0p5()
-                .cursor_pointer()
-                .child(
-                    div()
-                        .mt(px(2.0))
-                        .size(px(12.0))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(rgb(if on { ACCENT } else { BORDER }))
-                        .when(on, |this| this.bg(rgb(ACCENT))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(FG))
-                                .child(SharedString::from(label)),
-                        )
-                        .child(div().text_xs().text_color(rgb(DIM)).child(note)),
-                )
-                .into_any_element()
+        let subtitle = if confirm.rels.len() > 1 {
+            trf(format!("{} 等 {} 项", first, confirm.rels.len()))
+        } else {
+            first.clone()
         };
-        let mut body = div()
+        let action =
+            |label: String, note: &'static str, id: &'static str, recycle: bool| -> AnyElement {
+                div()
+                    .id(id)
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(FIELD))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.perform_delete(recycle, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .mt(px(2.0))
+                            .size(px(12.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(BORDER)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(FG))
+                                    .child(SharedString::from(label)),
+                            )
+                            .child(div().text_xs().text_color(rgb(DIM)).child(note)),
+                    )
+                    .into_any_element()
+            };
+        let body = div()
             .flex()
             .flex_col()
             .gap_2()
@@ -19400,88 +19407,21 @@ impl Fcmp {
                 div()
                     .text_xs()
                     .text_color(rgb(DIM))
-                    .child(SharedString::from(if confirm.rels.len() > 1 {
-                        trf(format!("{} 等 {} 项", first, confirm.rels.len()))
-                    } else {
-                        first.clone()
-                    })),
+                    .child(SharedString::from(subtitle)),
             )
-            .child(
-                div()
-                    .id("del-opt-recycle")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| {
-                            if let Some(confirm) = this.delete_confirm.as_mut() {
-                                confirm.to_recycle = true;
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(radio(
-                        tr("删到回收站").to_string(),
-                        trs("从系统回收站还能捞回来；Ctrl+Z 不生效"),
-                        confirm.to_recycle,
-                        "del-radio-recycle",
-                    )),
-            )
-            .child(
-                div()
-                    .id("del-opt-direct")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| {
-                            if let Some(confirm) = this.delete_confirm.as_mut() {
-                                confirm.to_recycle = false;
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(radio(
-                        tr("直接删除").to_string(),
-                        trs("先备份到临时槽，Ctrl+Z 可以撤回"),
-                        !confirm.to_recycle,
-                        "del-radio-direct",
-                    )),
-            );
-        if confirm.has_dir {
-            body = body.child(
-                div()
-                    .id("del-opt-filtered")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| {
-                            if let Some(confirm) = this.delete_confirm.as_mut() {
-                                confirm.with_filtered = !confirm.with_filtered;
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .size(px(12.0))
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(if confirm.with_filtered {
-                                ACCENT
-                            } else {
-                                BORDER
-                            }))
-                            .when(confirm.with_filtered, |this| this.bg(rgb(ACCENT))),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(FG))
-                            .child(tr("连被过滤掉的文件一起删（整个目录一起没）")),
-                    ),
-            );
-        }
-        let (mx, my) = place_menu(confirm.x, confirm.y, 380.0, 210.0, viewport);
+            .child(action(
+                tr("删到回收站").to_string(),
+                trs("从系统回收站还能捞回来；Ctrl+Z 不生效"),
+                "del-opt-recycle",
+                true,
+            ))
+            .child(action(
+                tr("直接删除").to_string(),
+                trs("先备份到临时槽，Ctrl+Z 可以撤回"),
+                "del-opt-direct",
+                false,
+            ));
+        let (mx, my) = place_menu(confirm.x, confirm.y, 380.0, 180.0, viewport);
         // 里面那块矩形也传进关闭判断里：点框内不算「点外面」。
         let (bx, by) = (mx, my);
         div()
@@ -19493,7 +19433,7 @@ impl Fcmp {
                     let x = f32::from(event.position.x);
                     let y = f32::from(event.position.y);
                     let _ = window;
-                    let inside = x >= bx && x <= bx + 380.0 && y >= by && y <= by + 210.0;
+                    let inside = x >= bx && x <= bx + 380.0 && y >= by && y <= by + 180.0;
                     if !inside {
                         this.delete_confirm = None;
                         cx.notify();
@@ -19518,48 +19458,26 @@ impl Fcmp {
                     .gap_2()
                     .child(body)
                     .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("del-cancel")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .bg(rgb(FIELD))
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .child(tr("取消"))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _event, _window, cx| {
-                                            this.delete_confirm = None;
-                                            cx.notify();
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("del-ok")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(0xb4352c))
-                                    .text_xs()
-                                    .text_color(rgb(0xffe9e6))
-                                    .cursor_pointer()
-                                    .child(tr("删除"))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _event, _window, cx| {
-                                            this.apply_delete_confirm(cx);
-                                        }),
-                                    ),
-                            ),
+                        div().flex().justify_end().gap_2().child(
+                            div()
+                                .id("del-cancel")
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .bg(rgb(FIELD))
+                                .text_xs()
+                                .cursor_pointer()
+                                .child(tr("取消"))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _event, _window, cx| {
+                                        this.delete_confirm = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                        ),
                     ),
             )
             .into_any_element()

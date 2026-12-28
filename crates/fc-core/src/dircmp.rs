@@ -364,6 +364,38 @@ fn depth_of(rel: &str) -> usize {
     }
 }
 
+fn ancestors(rel: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = rel;
+    while let Some((up, _)) = cur.rsplit_once('/') {
+        out.push(up.to_string());
+        cur = up;
+    }
+    out
+}
+
+fn prune_map(map: &mut BTreeMap<String, Vec<Child>>, rel: &str, prefix: &str, removed: &mut usize) {
+    let descendants: Vec<String> = map
+        .keys()
+        .filter(|k| k.starts_with(prefix))
+        .cloned()
+        .collect();
+    for d in descendants {
+        if let Some(list) = map.remove(&d) {
+            *removed += list.len();
+        }
+    }
+    let (parent, name) = split_rel(rel);
+    if let Some(list) = map.get_mut(parent) {
+        let before = list.len();
+        list.retain(|c| c.name != name);
+        *removed += before - list.len();
+        if list.is_empty() {
+            map.remove(parent);
+        }
+    }
+}
+
 fn to_millis(time: std::time::SystemTime) -> Option<i64> {
     time.duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -1105,6 +1137,133 @@ impl DirSession {
 
     pub fn exclusions(&self) -> &Patterns {
         &self.skip
+    }
+
+    /// 某侧磁盘上已整棵摘掉 `rel`：把这棵子树从内存索引移除并重算结论。
+    pub fn drop_side(&mut self, is_left: bool, rel: &str) {
+        if rel.is_empty() {
+            return;
+        }
+        let prefix = format!("{rel}/");
+        let mut removed = 0usize;
+        if is_left {
+            prune_map(&mut self.left, rel, &prefix, &mut removed);
+            self.left_dirs
+                .retain(|r| r != rel && !r.starts_with(&prefix));
+            self.left_subtree
+                .retain(|k, _| k != rel && !k.starts_with(&prefix));
+            self.left_total = self.left_total.saturating_sub(removed);
+        } else {
+            prune_map(&mut self.right, rel, &prefix, &mut removed);
+            self.right_dirs
+                .retain(|r| r != rel && !r.starts_with(&prefix));
+            self.right_subtree
+                .retain(|k, _| k != rel && !k.starts_with(&prefix));
+            self.right_total = self.right_total.saturating_sub(removed);
+        }
+        self.content
+            .retain(|k, _| k != rel && !k.starts_with(&prefix));
+        self.crcs.retain(|k, _| k != rel && !k.starts_with(&prefix));
+        self.hashes
+            .retain(|k, _| k != rel && !k.starts_with(&prefix));
+        self.dir_status
+            .retain(|k, _| k != rel && !k.starts_with(&prefix));
+        for ancestor in ancestors(rel) {
+            let slot = if is_left {
+                &mut self.left_subtree
+            } else {
+                &mut self.right_subtree
+            };
+            if let Some(n) = slot.get_mut(&ancestor) {
+                *n = n.saturating_sub(removed);
+            }
+        }
+        self.reindex();
+    }
+
+    /// 某侧磁盘上新增 / 改动了 `rel` 这棵子树：就地重读这一段元数据补进索引，
+    /// 不整棵目录重扫。磁盘上已不存在时等价于 [`drop_side`]。
+    pub fn relist_side(&mut self, is_left: bool, rel: &str) {
+        self.drop_side(is_left, rel);
+        let root = if is_left {
+            &self.left_root
+        } else {
+            &self.right_root
+        };
+        let dir_path = root.join(rel);
+        if !dir_path.is_dir() {
+            return;
+        }
+        let (map, subtree, dirs, total) = if is_left {
+            (
+                &mut self.left,
+                &mut self.left_subtree,
+                &mut self.left_dirs,
+                &mut self.left_total,
+            )
+        } else {
+            (
+                &mut self.right,
+                &mut self.right_subtree,
+                &mut self.right_dirs,
+                &mut self.right_total,
+            )
+        };
+        let mut stack: Vec<(String, PathBuf)> = vec![(rel.to_string(), dir_path.clone())];
+        let (parent, name) = split_rel(rel);
+        if let Ok(meta) = std::fs::metadata(&dir_path) {
+            let is_dir = meta.is_dir();
+            let child = Child {
+                name: name.to_string(),
+                is_dir,
+                size: meta.len(),
+                mtime: meta.modified().ok().and_then(to_millis),
+            };
+            let siblings = map.entry(parent.to_string()).or_default();
+            match siblings.iter_mut().find(|c| c.name == name) {
+                Some(existing) => *existing = child.clone(),
+                None => siblings.push(child),
+            }
+            siblings.sort_by(|a, b| a.name.cmp(&b.name));
+            if is_dir {
+                dirs.insert(rel.to_string());
+            }
+            *total += 1;
+            for ancestor in ancestors(rel) {
+                *subtree.entry(ancestor).or_default() += 1;
+            }
+        }
+        while let Some((dir_rel, dir_path)) = stack.pop() {
+            let Ok(entries) = read_sorted(&dir_path) else {
+                continue;
+            };
+            let mut children = Vec::new();
+            for entry in entries {
+                let Ok(meta) = entry.metadata() else { continue };
+                let name = entry.file_name().to_string_lossy().to_string();
+                let full = join_rel(&dir_rel, &name);
+                let is_dir = meta.is_dir();
+                children.push(Child {
+                    name,
+                    is_dir,
+                    size: meta.len(),
+                    mtime: meta.modified().ok().and_then(to_millis),
+                });
+                *total += 1;
+                for ancestor in ancestors(&full) {
+                    *subtree.entry(ancestor).or_default() += 1;
+                }
+                if is_dir {
+                    dirs.insert(full.clone());
+                    stack.push((full, entry.path()));
+                }
+            }
+            if !children.is_empty() {
+                children.sort_by(|a, b| a.name.cmp(&b.name));
+                map.insert(dir_rel, children);
+            }
+        }
+        self.reindex();
     }
 
     /// 某个目录的结论（按当前过滤规则算过的）。没有这个目录时按「不同」保守处理。
@@ -2459,5 +2618,46 @@ mod tests {
             right_stamp: None,
         });
         assert!(store.is_empty(), "超过 4 万项的清单不入缓存");
+    }
+
+    #[test]
+    fn drop_side_removes_subtree_and_relist_re_adds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("l");
+        let right = dir.path().join("r");
+        std::fs::create_dir_all(left.join("pkg/sub")).unwrap();
+        std::fs::write(left.join("pkg/a.txt"), b"a").unwrap();
+        std::fs::write(left.join("pkg/sub/b.txt"), b"b").unwrap();
+        std::fs::write(left.join("solo.txt"), b"solo").unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        let mut session = open(
+            &left,
+            &right,
+            DirOptions::quick(),
+            10_000,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let names = |s: &mut DirSession| {
+            s.children("", 0, 100)
+                .unwrap()
+                .entries
+                .iter()
+                .map(|e| e.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(names(&mut session).contains(&"pkg".to_string()));
+        assert!(names(&mut session).contains(&"solo.txt".to_string()));
+
+        session.drop_side(true, "pkg");
+        assert!(!names(&mut session).contains(&"pkg".to_string()));
+        assert!(names(&mut session).contains(&"solo.txt".to_string()));
+        assert!(!session.left_dirs.contains("pkg/sub"));
+
+        session.relist_side(true, "pkg");
+        assert!(names(&mut session).contains(&"pkg".to_string()));
     }
 }
