@@ -22279,17 +22279,6 @@ struct DiffGeom {
     cell_w: f32,
 }
 
-/// 中缝里点到的是什么。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GutterHit {
-    /// 「把这一段写到箭头所指的那一侧」。
-    Write,
-    /// 「把有内容那侧的这行删掉」。
-    Delete,
-    /// 中缝里的留白（不是按钮，别当成选中行）。
-    Empty,
-}
-
 impl DiffGeom {
     /// 从窗口宽度算（渲染入口与鼠标命中都用它）。
     fn new(viewport_w: f32) -> Self {
@@ -22308,37 +22297,23 @@ impl DiffGeom {
         self.cell_w..=self.cell_w + GUT_W
     }
 
-    /// 中缝里第一枚按钮的起点：两枚并排时整体居中，只有一枚时自己居中。
-    fn first_chip_x(&self, two: bool) -> f32 {
-        let span = if two { CHIP_W * 2.0 + CHIP_GAP } else { CHIP_W };
+    /// n 枚按钮并排时整组居中，返回最左一枚的起点。
+    fn slot_x(&self, n: usize) -> f32 {
+        let span = n as f32 * CHIP_W + n.saturating_sub(1) as f32 * CHIP_GAP;
         self.cell_w + (GUT_W - span) / 2.0
     }
 
-    /// 点在中缝哪儿：`None` 表示压根不在中缝里（照旧按左右栏判）。
-    fn hit(&self, x: f32, has_write: bool, has_del: bool) -> Option<GutterHit> {
-        if !self.gutter().contains(&x) {
+    /// 落点：`None` 不在中缝里；`Some(None)` 在缝内留白；`Some(Some(i))` 落在第 i 格。
+    /// 前 `chips.len()` 格是写过去，最后一格是删行。
+    fn slot(&self, x: f32, n: usize) -> Option<Option<usize>> {
+        if n == 0 || !self.gutter().contains(&x) {
             return None;
         }
-        let two = has_write && has_del;
-        let first = self.first_chip_x(two);
-        let in_first = (first..=first + CHIP_W).contains(&x);
-        let second = first + CHIP_W + CHIP_GAP;
-        let in_second = (second..=second + CHIP_W).contains(&x);
-        if has_write && in_first {
-            return Some(GutterHit::Write);
-        }
-        if has_del && (in_second || (!two && in_first)) {
-            return Some(GutterHit::Delete);
-        }
-        Some(GutterHit::Empty)
-    }
-
-    /// 落点是否落在中缝第二格（写箭头成对时的右格，或写 + 删并排时的删格）。
-    fn hit_second(&self, x: f32, has_write: bool, has_del: bool) -> bool {
-        let two = has_write && has_del;
-        let first = self.first_chip_x(two);
-        let second = first + CHIP_W + CHIP_GAP;
-        (second..=second + CHIP_W).contains(&x)
+        let left = self.slot_x(n);
+        Some((0..n).find(|&i| {
+            let s = left + i as f32 * (CHIP_W + CHIP_GAP);
+            (s..=s + CHIP_W).contains(&x)
+        }))
     }
 }
 
@@ -22848,8 +22823,8 @@ impl Fcmp {
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .child(pill(trs("←"), Side::Left, cx))
-                    .child(pill(trs("→"), Side::Right, cx)),
+                    .child(pill(trs("→"), Side::Right, cx))
+                    .child(pill(trs("←"), Side::Left, cx)),
             );
         }
         row.on_mouse_down(
@@ -22861,31 +22836,23 @@ impl Fcmp {
                 // 窄窗口下才不算歪。落在缝里就只认箭头，不再「顺便选中这一行」——
                 // 中缝是按钮区，不是文本区。
                 let geom = DiffGeom::new(f32::from(window.viewport_size().width));
-                if let Some(hit) = geom.hit(x, !chips.is_empty(), one_sided.is_some()) {
+                let n_slots = chips.len() + one_sided.is_some() as usize;
+                let slot_hit = geom.slot(x, n_slots);
+                if let Some(Some(slot)) = slot_hit {
                     // 选了行时中缝归选区那一对药丸管，不再响应段首 / 删行（它们也已经藏起来了）。
                     if this.sel.is_some() {
                         return;
                     }
-                    match hit {
-                        // 段首那一行：把这整段写到箭头所指的那一侧。
-                        GutterHit::Write => {
-                            // 两枚写箭头并排（配对行两侧都在段首）：左格 →、右格 ←，
-                            // 按落点挑一枚；只有一枚时正中就是它。
-                            let second = geom.hit_second(x, !chips.is_empty(), one_sided.is_some());
-                            let target = chips.get(if second { 1 } else { 0 }).copied();
-                            if let Some((ix, to)) = target {
-                                this.write_hunk(ix, to, cx);
-                            }
+                    if slot < chips.len() {
+                        if let Some((ix, to)) = chips.get(slot).copied() {
+                            this.write_hunk(ix, to, cx);
                         }
-                        // 只有一侧有内容的行：把有内容那侧的这行删掉，两边就一致。
-                        GutterHit::Delete => {
-                            if let Some((ix, held)) = one_sided {
-                                this.delete_run(ix, held, cx);
-                            }
-                        }
-                        // 中缝别处是留白：什么也不做（别把点击漏成选中行）。
-                        GutterHit::Empty => {}
+                    } else if let Some((ix, held)) = one_sided {
+                        this.delete_run(ix, held, cx);
                     }
+                }
+                // 落在中缝里（含留白）都不归左右栏选行。
+                if slot_hit.is_some() {
                     return;
                 }
                 let side = if x < half { Side::Left } else { Side::Right };
@@ -24529,36 +24496,24 @@ mod tests {
     #[test]
     fn gutter_hits_land_on_the_arrow_that_is_drawn_there() {
         let geom = DiffGeom::new(2386.0);
-        let mid = |two: bool| geom.first_chip_x(two) + CHIP_W / 2.0;
+        let mid = |n: usize| geom.slot_x(n) + CHIP_W / 2.0;
 
-        // 只有「写过去」那一枚：正中是它，两侧留白各算空。
-        let one = mid(false);
-        assert_eq!(geom.hit(one, true, false), Some(GutterHit::Write));
-        assert_eq!(
-            geom.hit(geom.cell_w + 1.0, true, false),
-            Some(GutterHit::Empty)
-        );
-        assert_eq!(
-            geom.hit(geom.cell_w + GUT_W - 1.0, true, false),
-            Some(GutterHit::Empty)
-        );
+        // 只有一枚：正中是第 0 格，两侧留白算空。
+        let one = mid(1);
+        assert_eq!(geom.slot(one, 1), Some(Some(0)));
+        assert_eq!(geom.slot(geom.cell_w + 1.0, 1), Some(None));
+        assert_eq!(geom.slot(geom.cell_w + GUT_W - 1.0, 1), Some(None));
 
-        // 两枚并排：第一格写、第二格删，两格之间那道 2 px 缝是空。
-        let write = mid(true);
-        let del = geom.first_chip_x(true) + CHIP_W + CHIP_GAP + CHIP_W / 2.0;
-        assert_eq!(geom.hit(write, true, true), Some(GutterHit::Write));
-        assert_eq!(geom.hit(del, true, true), Some(GutterHit::Delete));
-        assert_eq!(
-            geom.hit(geom.first_chip_x(true) + CHIP_W + 1.0, true, true),
-            Some(GutterHit::Empty)
-        );
-
-        // 只有「删行」那一枚：它自己居中，点正中就是删。
-        assert_eq!(geom.hit(one, false, true), Some(GutterHit::Delete));
+        // 两枚并排：第 0 格、第 1 格各认一枚，两格之间那道 2 px 缝是空。
+        let write = mid(2);
+        let second = geom.slot_x(2) + CHIP_W + CHIP_GAP + CHIP_W / 2.0;
+        assert_eq!(geom.slot(write, 2), Some(Some(0)));
+        assert_eq!(geom.slot(second, 2), Some(Some(1)));
+        assert_eq!(geom.slot(geom.slot_x(2) + CHIP_W + 1.0, 2), Some(None));
 
         // 中缝之外不归中缝管（左右栏照旧按 x 判侧）。
-        assert_eq!(geom.hit(geom.cell_w - 1.0, true, true), None);
-        assert_eq!(geom.hit(geom.cell_w + GUT_W + 1.0, true, true), None);
+        assert_eq!(geom.slot(geom.cell_w - 1.0, 2), None);
+        assert_eq!(geom.slot(geom.cell_w + GUT_W + 1.0, 2), None);
     }
 
     #[test]
