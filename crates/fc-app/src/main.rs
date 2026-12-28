@@ -18227,35 +18227,54 @@ impl Fcmp {
         .detach();
     }
 
-    /// 标题栏的更新入口，对齐 DbGlass。
-    ///
-    /// 只在需要用户留意时出现：有新版本（下载图标，点击直接装）、下载中（刷新图标 + 进度）、
-    /// 装好待重启（对勾）、检查失败（警告图标，点击重新检查）；其余状态返回空元素。
+    /// 标题栏的更新入口。空闲 / 已是最新为灰色下载图标（点击手动检查）；有新版本、下载中、
+    /// 装好待重启、检查失败时换成对应状态。
     fn titlebar_update_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (icon, label, color) = match &self.update.status {
-            update::Status::Available(_) => ("icons/update.svg", None, ACCENT),
+        let (icon, label, color, clickable, tooltip) = match &self.update.status {
+            update::Status::Available(ver) => (
+                "icons/update.svg",
+                Some(format!("v{ver}")),
+                ACCENT,
+                true,
+                trf(format!("有新版本：{}", ver)),
+            ),
+            update::Status::Checking => (
+                "icons/refresh.svg",
+                Some(tr("正在检查更新…")),
+                DIM,
+                false,
+                tr("正在检查更新…"),
+            ),
             update::Status::Downloading => {
                 let label = match self.update.percent {
-                    Some(percent) => trf(format!("下载中 {}%", percent)),
+                    Some(percent) => trf(format!("更新中 {}%", percent)),
                     None => tr("下载中…"),
                 };
-                ("icons/refresh.svg", Some(label), DIM)
+                (
+                    "icons/refresh.svg",
+                    Some(label),
+                    DIM,
+                    false,
+                    tr("正在下载新版本…"),
+                )
             }
-            update::Status::Installed(_) => {
-                ("icons/check.svg", Some(tr("已装好，正在重启…")), ACCENT)
+            update::Status::Installed(_) => (
+                "icons/check.svg",
+                Some(tr("已装好，正在重启…")),
+                ACCENT,
+                false,
+                tr("已装好，正在重启…"),
+            ),
+            update::Status::Failed(err) => (
+                "icons/warning.svg",
+                Some(tr("重试")),
+                0xe81123,
+                true,
+                trf(format!("检查更新失败：{}", err)),
+            ),
+            update::Status::Idle | update::Status::UpToDate => {
+                ("icons/update.svg", None, DIM, true, tr("检查更新"))
             }
-            update::Status::Failed(_) => ("icons/warning.svg", Some(tr("重新检查")), 0xe81123),
-            update::Status::Idle | update::Status::Checking | update::Status::UpToDate => {
-                return div().into_any_element();
-            }
-        };
-        let busy = matches!(
-            self.update.status,
-            update::Status::Downloading | update::Status::Installed(_)
-        );
-        let tooltip = match &self.update.status {
-            update::Status::Available(version) => trf(format!("有新版本：{}", version)),
-            _ => tr("软件更新"),
         };
         let mut button = div()
             .id("titlebar-update")
@@ -18270,18 +18289,20 @@ impl Fcmp {
             .when(label.is_none(), |style| style.w(px(40.0)))
             .text_xs()
             .text_color(rgb(color))
-            .when(!busy, |style| {
+            .when(clickable, |style| {
                 style
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(FIELD_ACTIVE)).text_color(rgb(FG)))
             })
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                if this.update.status.is_available() {
-                    this.install_update(cx);
-                } else if matches!(this.update.status, update::Status::Failed(_)) {
-                    this.start_update_check(true, cx);
-                }
-            }))
+            .on_click(
+                cx.listener(|this, _event, _window, cx| match &this.update.status {
+                    update::Status::Available(_) => this.install_update(cx),
+                    update::Status::Failed(_) | update::Status::Idle | update::Status::UpToDate => {
+                        this.start_update_check(true, cx)
+                    }
+                    _ => {}
+                }),
+            )
             .child(
                 gpui::svg()
                     .path(icon)
@@ -18879,8 +18900,8 @@ impl Fcmp {
                         }),
                     ),
             )
-            // 更新：独立的标题栏按钮，对齐 DbGlass。只有「有新版本 / 下载中 / 装好待重启 /
-            // 检查失败」才显示；空闲、检查中、已是最新时不占位置。
+            // 更新：常驻标题栏入口，空闲时为一枚灰色图标，点一下手动检查；有新版 / 下载中 /
+            // 装好待重启 / 检查失败时换成对应状态。
             .child(update)
             // 设置：在三个窗口按钮左边。属于客户区，套 `window_control_area` 会吞掉点击。
             .child(
