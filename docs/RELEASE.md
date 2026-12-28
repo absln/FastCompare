@@ -150,6 +150,7 @@ pwsh -File .\scripts\release.ps1 -Push
   CNB 镜像后以 raw 文件提供：`https://cnb.cool/absln/fastcompare/-/git/raw/master/latest.json`。
 - 清单里的二进制地址始终指向 GitHub release；CNB 只兜底「能不能读到更新清单」，包仍从 GitHub 下载。
   不需要 `CNB_TOKEN`，镜像仓库 `absln/fastcompare` 需对匿名可读，默认分支保持 `master`。
+  CNB 侧的镜像同步配置见 <https://docs.cnb.cool/en/build/deploy.html>。
 
 ## 客户端更新源
 
