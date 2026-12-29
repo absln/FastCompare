@@ -145,18 +145,17 @@ pwsh -File .\scripts\release.ps1 -Push
 
 ## 镜像
 
-- **CNB**（与 DbGlass 同口径的轻量同步）：CNB 侧用仓库自带的 Git 镜像从 GitHub 拉分支与 tag，
-  GitHub Actions 不向 CNB 推任何 release 资产。发布作业把 `latest.json` 提交回默认分支，
-  CNB 镜像后以 raw 文件提供：`https://cnb.cool/absln/fastcompare/-/git/raw/master/latest.json`。
-- 清单里的二进制地址始终指向 GitHub release；CNB 只兜底「能不能读到更新清单」，包仍从 GitHub 下载。
-  不需要 `CNB_TOKEN`，镜像仓库 `absln/fastcompare` 需对匿名可读，默认分支保持 `master`。
-  CNB 侧的镜像同步配置见 <https://docs.cnb.cool/en/build/deploy.html>。
+- **CNB**：发布作业的 `mirror-cnb` 把分支、tag 与全平台 release 资产从 GitHub 镜像到 CNB
+  （`scripts/ci/mirror-cnb.sh` + `.github/scripts/sync-cnb-release.mjs`）。CNB 清单读 Release 资产：
+  `https://cnb.cool/absln/fastcompare/-/releases/latest/download/latest.json`，里面的二进制地址也指向 CNB。
+- 需要环境密钥 `CNB_TOKEN`（可写仓库与 Release）；未配置时镜像步骤告警跳过，GitHub Release 保持权威。
+  手动回填旧版本用 `Sync to CNB` 工作流。镜像失败只让 CNB 落后，客户端回落到 GitHub 清单。
 
 ## 客户端更新源
 
 两条清单源同权，只差先后。设置 → 关于 → 更新源三选一：**自动（CNB 优先）** / CNB / GitHub。
 
-- 「自动」= CNB 清单（raw 分支文件）→ GitHub 清单；CNB 离得近，所以排最前。
+- 「自动」= CNB Release 清单 → GitHub 清单；CNB 离得近，所以排最前。
 - 每条源都有硬性截止（15 秒）：DNS 卡住 / 握手被丢包时不会把整条链路拖死，到点记一条
   「N 秒没有响应」继续下一条。两条全挂才报失败，错因里能看出是哪条、为什么。
 - 清单里的版本比当前**旧**时，这条源被判「镜像没同步上来」，结论被丢掉、继续问下一条

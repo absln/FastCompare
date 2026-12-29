@@ -245,3 +245,32 @@ jobs:
             echo "推送清单失败：默认分支在持续变动" >&2
             exit 1
           fi
+
+  # 发布后把全平台资产镜像到 CNB，作为国内可达的更新源。失败只让 CNB 镜像落后，
+  # 不会撤销 GitHub Release；客户端回落到 GitHub 清单，也可手动用 Sync to CNB 补发。
+  mirror-cnb:
+    name: Mirror to CNB
+    needs: publish
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment:
+      name: CNB_TOKEN
+    permissions:
+      contents: read
+    concurrency:
+      group: sync-cnb-${{ github.ref_name }}
+      cancel-in-progress: false
+    env:
+      CNB_REPOSITORY: ${{ vars.CNB_REPOSITORY || 'absln/fastcompare' }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Mirror to CNB
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: ./scripts/ci/mirror-cnb.sh

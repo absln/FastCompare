@@ -25,12 +25,12 @@ pub const REPO_NAME: &str = "FastCompare";
 pub const MANIFEST_URL: &str =
     "https://github.com/absln/FastCompare/releases/latest/download/latest.json";
 
-/// CNB 镜像的清单：CNB 只同步仓库分支与 tag，清单读默认分支上那份 raw `latest.json`；
-/// 清单里的二进制地址仍指向 GitHub，CNB 不另出清单、也不镜像 release 资产。
+/// CNB 镜像的清单：Release 资产由发布流水线从 GitHub 镜像过来，清单读 CNB Release 的
+/// `latest/download/latest.json`，里面的二进制地址也指向 CNB。
 pub const CNB_MANIFEST_URL: &str =
-    "https://cnb.cool/absln/fastcompare/-/git/raw/master/latest.json";
+    "https://cnb.cool/absln/fastcompare/-/releases/latest/download/latest.json";
 
-/// 依次尝试的清单：先 CNB，最后 GitHub。两份清单内容相同，二进制地址都指向 GitHub。
+/// 依次尝试的清单：先 CNB，最后 GitHub。
 pub const MANIFEST_URLS: [&str; 2] = [CNB_MANIFEST_URL, MANIFEST_URL];
 
 /// 用户在设置里选的源：`auto` / `cnb` / `github`。
