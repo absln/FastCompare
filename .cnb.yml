@@ -1,0 +1,37 @@
+# CNB 侧发布：只出 Linux x64 产物，作为国内可达下载源。
+#
+# Windows / macOS 的原生工具链只能在对应系统出包，仍由 GitHub CI 负责；
+# 这里补 Linux 腿，顺带把 tag 落成 CNB 上的 Release。
+#
+# 注意：tag_push 用的是「tag 本身那份代码」的配置，新流水线要下一次打 tag 才生效。
+
+"v*":
+  tag_push:
+    - name: FastCompare · linux-x64
+      stages:
+        - name: 编译 release
+          image: rust:bookworm
+          script: |
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+              libx11-dev libx11-xcb-dev libxcb1-dev \
+              libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
+              libfontconfig1-dev libfreetype6-dev libgtk-3-dev libxcursor-dev pkg-config
+            cargo build --release -p fcmp-gpui -p fcmp
+        - name: 打包
+          script: |
+            mkdir -p dist stage/FastCompare-linux-x64
+            cp target/release/FastCompare target/release/FastCompareCli stage/FastCompare-linux-x64/
+            cp docs/使用说明.txt stage/FastCompare-linux-x64/
+            tar -czf dist/FastCompare-linux-x64.tar.gz -C stage/FastCompare-linux-x64 .
+        - name: 建 Release
+          type: git:release
+          options:
+            title: $CNB_BRANCH
+            latest: true
+        - name: 上传附件
+          image: cnbcool/attachments:latest
+          settings:
+            attachments:
+              - "./dist/FastCompare-linux-x64.tar.gz"
