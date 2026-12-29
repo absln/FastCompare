@@ -8,7 +8,7 @@
     让窗口自己把内容画到一张位图上——不需要前台激活，也不受屏幕缩放影响。
 
 .EXAMPLE
-    .\scripts\capture-window.ps1 -ProcessId 1234 -Out D:\tmp\shot.png
+    .\tools\dev\capture-window.ps1 -ProcessId 1234 -Out D:\tmp\shot.png
 #>
 param(
     [Parameter(Mandatory = $true)][int]$ProcessId,

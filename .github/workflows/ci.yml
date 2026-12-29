@@ -70,7 +70,16 @@ jobs:
       - name: Locate fxc.exe
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/ci/locate-fxc.ps1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
+          $candidates = foreach ($root in @("${env:ProgramFiles(x86)}\Windows Kits\10\bin", "$env:ProgramFiles\Windows Kits\10\bin")) {
+            if (Test-Path $root) { Get-ChildItem -Path $root -Filter fxc.exe -Recurse -ErrorAction SilentlyContinue }
+          }
+          $fxc = $candidates | Where-Object { $_.FullName -match "\\$arch\\fxc\.exe$" } | Select-Object -First 1
+          if (-not $fxc) { $fxc = $candidates | Select-Object -First 1 }
+          if (-not $fxc) { throw 'fxc.exe not found in the Windows SDK' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: fmt
         run: cargo fmt --all -- --check
       # Actions 的完整日志要登录（或 token）才能下载，参数里没有 token 的机器只能看到

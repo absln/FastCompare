@@ -1,6 +1,6 @@
 name: release
 
-# 打 v* tag 出包并发 Release；手动触发只出 artifact。打包逻辑在 scripts/release.ps1。
+# 打 v* tag 出包并发 Release；手动触发只出 artifact。打包逻辑就在本文件里（Build + Package）。
 
 on:
   push:
@@ -60,7 +60,23 @@ jobs:
       - name: Prepare toolchain
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/ci/locate-fxc.ps1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
+          $candidates = foreach ($root in @("${env:ProgramFiles(x86)}\Windows Kits\10\bin", "$env:ProgramFiles\Windows Kits\10\bin")) {
+            if (Test-Path $root) { Get-ChildItem -Path $root -Filter fxc.exe -Recurse -ErrorAction SilentlyContinue }
+          }
+          $fxc = $candidates | Where-Object { $_.FullName -match "\\$arch\\fxc\.exe$" } | Select-Object -First 1
+          if (-not $fxc) { $fxc = $candidates | Select-Object -First 1 }
+          if (-not $fxc) { throw 'fxc.exe not found in the Windows SDK' }
+          Write-Host "fxc ($arch): $($fxc.FullName)"
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $slug = (Split-Path $env:GITHUB_WORKSPACE -Leaf).ToLower() -replace '[^a-z0-9]+', ''
+          $registry = Get-ChildItem "$env:USERPROFILE\.cargo\registry\src" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+          $remaps = @()
+          if ($registry) { $remaps += "--remap-path-prefix=$($registry.FullName)=/cargo" }
+          $remaps += "--remap-path-prefix=$env:GITHUB_WORKSPACE=/$slug"
+          "RUSTFLAGS=$($remaps -join ' ')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Add Rust target
         if: matrix.target != ''
@@ -70,10 +86,51 @@ jobs:
       - name: Build and package
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $platform = '${{ matrix.platform }}'
+          $archive = '${{ matrix.archive }}'
+          $target = '${{ matrix.target }}'
           try {
-            ./scripts/release.ps1 -Platform ${{ matrix.platform }} -Archive ${{ matrix.archive }} -Target "${{ matrix.target }}" *>&1 |
-              Tee-Object -FilePath build.log
-            if ($LASTEXITCODE -ne 0) { throw "release.ps1 退出码 $LASTEXITCODE" }
+            $toml = Get-Content Cargo.toml -Raw
+            $block = [regex]::Match($toml, '(?s)\[workspace\.package\](.*?)\r?\n\[').Groups[1].Value
+            $version = [regex]::Match($block, 'version\s*=\s*"([^"]+)"').Groups[1].Value -replace '^v', ''
+            if (-not $version) { throw 'Cargo.toml 里找不到 [workspace.package] version' }
+
+            $buildArgs = @('build', '--release')
+            if ($target) { $buildArgs += @('--target', $target) }
+            $buildArgs += @('-p', 'fcmp-gpui', '-p', 'fcmp')
+            cargo @buildArgs *>&1 | Tee-Object -FilePath build.log
+            if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（$LASTEXITCODE）" }
+
+            $outDir = if ($target) { "target/$target/release" } else { 'target/release' }
+            $ext = if ($IsWindows) { '.exe' } else { '' }
+            $name = "$env:APP-$version-$platform"
+            $stage = "stage/$name"
+            if (Test-Path stage) { Remove-Item stage -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            foreach ($exe in @(@{ From = 'FastCompare'; To = 'FastCompare' }, @{ From = 'FastCompareCli'; To = 'FastCompareCli' })) {
+              $from = "$outDir/$($exe.From)$ext"
+              if (-not (Test-Path $from)) { throw "缺产物：$from" }
+              Copy-Item $from "$stage/$($exe.To)$ext"
+            }
+            if ($IsWindows) { Copy-Item 'packaging/windows/install-context-menu.ps1' "$stage/右键菜单-安装.ps1" }
+            $built = "$(Get-Date -Format 'yyyy-MM-dd') · 提交 $((git rev-parse --short HEAD).Trim())"
+            (Get-Content 'docs/使用说明.txt' -Raw).Replace('{{BUILD}}', $built) | Set-Content "$stage/使用说明.txt" -Encoding utf8
+
+            New-Item -ItemType Directory -Force -Path dist | Out-Null
+            $asset = "dist/$name.$archive"
+            if (Test-Path $asset) { Remove-Item $asset -Force }
+            Write-Host "打包 $asset"
+            if ($archive -eq 'tar.gz') {
+              Push-Location $stage
+              try { tar -czf "../../$asset" . ; $code = $LASTEXITCODE } finally { Pop-Location }
+              if ($code -ne 0) { throw "tar 打包失败（$code）" }
+            } else {
+              Compress-Archive -Path "$stage/*" -DestinationPath $asset -CompressionLevel Optimal
+            }
+            $sha = (Get-FileHash $asset -Algorithm SHA256).Hash
+            "$sha  $(Split-Path $asset -Leaf)" | Set-Content "$asset.sha256" -Encoding ascii
+            Write-Host "SHA256 $sha"
           } catch {
             # 注解匿名可读：只挑错误行，避免被「Compiling ...」占满 10 条额度。
             $errs = Select-String -Path build.log -Pattern 'error\[E|^error:|error:|panicked at|failed to run|No such file|not found|exit code [1-9]' -ErrorAction SilentlyContinue |
@@ -112,28 +169,37 @@ jobs:
         run: rustup target add aarch64-apple-darwin
 
       - name: Build and package (x64 then arm64)
-        shell: pwsh
+        shell: bash
         run: |
-          foreach ($leg in @(
-            @{ Platform = 'macos-x64';   Target = '' },
-            @{ Platform = 'macos-arm64'; Target = 'aarch64-apple-darwin' }
-          )) {
-            $log = "build-$($leg.Platform).log"
-            try {
-              ./scripts/release.ps1 -Platform $leg.Platform -Archive zip -Target "$($leg.Target)" *>&1 |
-                Tee-Object -FilePath $log
-              if ($LASTEXITCODE -ne 0) { throw "release.ps1 退出码 $LASTEXITCODE" }
-            } catch {
-              $errs = Select-String -Path $log -Pattern 'error\[E|^error:|error:|panicked at|failed to run|No such file|not found|exit code [1-9]' -ErrorAction SilentlyContinue |
-                Select-Object -Last 10
-              if (-not $errs) { $errs = Get-Content $log -Tail 10 -ErrorAction SilentlyContinue }
-              foreach ($line in $errs) {
-                $text = if ($line -is [string]) { $line } else { $line.Line }
-                Write-Host "::error title=build ($($leg.Platform))::$($text.Trim())"
-              }
-              throw
-            }
-          }
+          set -euo pipefail
+          ver=$(sed -n '/^\[workspace.package\]/,/^\[/p' Cargo.toml | grep -m1 '^version' | sed -E 's/.*"([^"]+)".*/\1/')
+          built="$(date +%Y-%m-%d) · 提交 $(git rev-parse --short HEAD)"
+          for leg in "macos-x64:" "macos-arm64:aarch64-apple-darwin"; do
+            platform="${leg%%:*}"
+            target="${leg##*:}"
+            out="target/release"
+            [ -n "$target" ] && out="target/$target/release"
+            build=(build --release)
+            [ -n "$target" ] && build+=(--target "$target")
+            echo "==> $platform ($out)"
+            cargo "${build[@]}" -p fcmp-gpui -p fcmp
+            name="FastCompare-$ver-$platform"
+            app="stage/$name/FastCompare.app"
+            rm -rf "stage/$name"
+            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+            install -m 755 "$out/FastCompare" "$app/Contents/MacOS/FastCompare"
+            install -m 755 "$out/FastCompareCli" "$app/Contents/MacOS/FastCompareCli"
+            sed "s/@VERSION@/$ver/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+            printf 'APPL????' > "$app/Contents/PkgInfo"
+            sed "s/{{BUILD}}/$built/" "docs/使用说明.txt" > "stage/$name/使用说明.txt"
+            # 临时签名：Apple Silicon 上未签名的可执行文件会被内核直接杀掉
+            codesign --force --deep --sign - "$app"
+            codesign --verify "$app"
+            mkdir -p dist
+            # zip -y 保住 .app 里的可执行位与符号链接（Compress-Archive 会抹成 644）
+            (cd "stage/$name" && zip -qry "../../dist/$name.zip" .)
+            (cd dist && shasum -a 256 "$name.zip" > "$name.zip.sha256")
+          done
 
       - name: Upload archives
         uses: actions/upload-artifact@v4

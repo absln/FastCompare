@@ -11,8 +11,8 @@
       - 超阈值退出码 1，可直接挂进本地 DoD 或 CI（CI 机器慢的话先 -Update 重存）。
 
 .EXAMPLE
-    .\scripts\perf-smoke.ps1
-    .\scripts\perf-smoke.ps1 -Update      # 用本次结果覆盖 baseline（换机器/大版本后）
+    .\tools\dev\perf-smoke.ps1
+    .\tools\dev\perf-smoke.ps1 -Update      # 用本次结果覆盖 baseline（换机器/大版本后）
 #>
 param(
     [string]$Baseline = (Join-Path $PSScriptRoot '..\perf\baseline.json'),

@@ -166,8 +166,8 @@ JSON 报告字段：`mode`、`left`/`right`（路径、大小、行数、编码�
 ## 资源管理器右键菜单
 
 ```powershell
-powershell -File scripts/install-context-menu.ps1            # 注册（HKCU，无需管理员）
-powershell -File scripts/install-context-menu.ps1 -Uninstall # 移除
+powershell -File packaging/windows/install-context-menu.ps1            # 注册（HKCU，无需管理员）
+powershell -File packaging/windows/install-context-menu.ps1 -Uninstall # 移除
 ```
 
 界面里不用开命令行：主页左栏「外观与系统集成」的 `右键菜单 · 安装 / 已安装 ✓` 一键装 / 卸（主题切换也在同一处，顶栏右侧不再放按钮和计数）。
@@ -241,7 +241,7 @@ docs               需求 / 功能文档、历史资料与截图
 ## 已知限制
 
 - **界面中英文**：首页「外观与系统集成」可切中文 / English，选择存 `session.json`，也可用 `FCMP_LANG=zh|en` 临时覆盖；界面固定文案与带变量句子均有英文（两条守卫单测 `every_fixed_ui_string_has_english` / `every_templated_ui_string_has_english` 扫源码把关），命令行输出按决定保持英文单语。残留英文界面未实机点验。
-- **界面不向无障碍 / 自动化工具暴露**：GPUI 是自绘窗口，Windows UIA 树里只有标题栏和一个 `System` 菜单，按钮、列表行、输入框对读屏软件和外部自动化都不可见。界面回归靠 `FCMP_DEBUG_*` 启动钩子起一个确定状态再截图（见 [docs/调试钩子.md](docs/调试钩子.md) 与 `scripts/capture-window.ps1`）。补 AX 暴露是明确搁置项，不是待修 bug。
+- **界面不向无障碍 / 自动化工具暴露**：GPUI 是自绘窗口，Windows UIA 树里只有标题栏和一个 `System` 菜单，按钮、列表行、输入框对读屏软件和外部自动化都不可见。界面回归靠 `FCMP_DEBUG_*` 启动钩子起一个确定状态再截图（见 [docs/调试钩子.md](docs/调试钩子.md) 与 `tools/dev/capture-window.ps1`）。补 AX 暴露是明确搁置项，不是待修 bug。
 - 试过 xdiff 式「锚点分解」（把两侧各只出现一次的行当切分点），在 30 万行 / 100 处与 160 万行 / 1600 处分散改写上实测反而慢 12%、内存多 8%，已放弃；现在用前后缀裁剪 + 流式哈希。
 - 命令行与界面都已经把 1 GB 对文件压到 106 MB / 146 MB（界面超过 64 MiB 的一侧改为按行号回读）。小文件仍走映射，随机访问更省事。
 - 流式路径靠 64 位行哈希判等，碰撞概率在 10⁻⁹ 量级，理论上存在「不同内容被当作相同」；要绝对严格就加 `--mapped` 复核。

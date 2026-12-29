@@ -3,9 +3,9 @@
 # Everything is written under HKEY_CURRENT_USER, so no admin rights are needed
 # and nothing outside this user's profile is touched.
 #
-#   .\scripts\install-context-menu.ps1              # register
-#   .\scripts\install-context-menu.ps1 -Uninstall   # remove
-#   .\scripts\install-context-menu.ps1 -Exe C:\path\to\fcmp-gpui.exe
+#   .\packaging\windows\install-context-menu.ps1              # register
+#   .\packaging\windows\install-context-menu.ps1 -Uninstall   # remove
+#   .\packaging\windows\install-context-menu.ps1 -Exe C:\path\to\fcmp-gpui.exe
 #
 # File/folder/drive menus only carry two static verbs:
 #   「选为左侧（fcmp）」 plants the comparison anchor.

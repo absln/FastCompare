@@ -9,8 +9,8 @@
     docs/归档依赖复核清单.md。
 
 .EXAMPLE
-    .\scripts\archive-deps.ps1
-    .\scripts\archive-deps.ps1 -Audit      # 顺带跑 cargo audit（需要已安装，且能联网取库）
+    .\tools\dev\archive-deps.ps1
+    .\tools\dev\archive-deps.ps1 -Audit      # 顺带跑 cargo audit（需要已安装，且能联网取库）
 #>
 param(
     [switch]$Audit

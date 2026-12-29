@@ -1,25 +1,23 @@
 # 发布与部署契约（FastCompare / DbGlass / MarkDocs 三仓共用）
 
 三款应用是同一套基础架构的三个实例：同样的 crate 分层（`*-core` + `*-app`）、同样的
-版本真源、同样的打包脚本、同样的清单格式、同样的 CI/release 两个作业。
+版本真源、同样的打包步骤、同样的清单格式、同样的 CI/release 两个作业。
 **下面这些文件在三仓库里逐字节相同**，改一处就必须三处一起改：
 
 | 文件 | 作用 |
 | --- | --- |
 | `tools/release/make-manifest.mjs` | 生成 `schema 1` 清单（`latest.json`，换 `--base-url` 即得镜像清单） |
-| `scripts/release.ps1` | 本地一条命令出包（编译 → 打包 → 清单 → 可选打 tag 推送） |
-| `scripts/ci/locate-fxc.ps1` | CI 上找 Windows SDK 的 `fxc.exe`（GPUI 的 HLSL 要用）+ 路径重映射 |
 | `.github/workflows/ci.yml` | fmt + clippy（带注解）+ test（带注解）+ audit + Windows release 闸门 |
-| `.github/workflows/release.yml` | `build`（调 `scripts/release.ps1`）→ `publish`（发版 + 提交清单） |
+| `.github/workflows/release.yml` | `build`（编 + 打包，打包逻辑就在这份 workflow 里）→ `publish`（发版 + 提交清单） |
 
-每个仓库只允许在两处写自己的名字：`scripts/release.ps1` 顶部的 `$cfg`，
-以及两个 workflow 顶部的 `env:` 块。除此之外不应该有差异。
+每个仓库只允许在 workflow 顶部的 `env:` 块与 `Build`/`Package` 步骤里的 App 名、
+可执行文件名处写自己的名字。除此之外不应该有差异。
 
 ## 版本真源
 
 只有一处：根 `Cargo.toml` 的 `[workspace.package].version`。
 应用内比较、git tag、清单里的 `version`、发布资产名，四处必须是同一个数；
-`release.yml` 的 `Check version matches the tag` 和 `scripts/release.ps1 -Push` 都会校这一条。
+`release.yml` 的 `Check version matches the tag` 会校这一条。
 
 ## 产物与命名
 
@@ -27,10 +25,9 @@
 
 ```
 <App>-<version>-<platform>.zip        # Windows 绿色包 / macOS 应用包（里面是 .app）
-<App>-<version>-<platform>.tar.gz     # Linux 包（-Archive tar.gz）
+<App>-<version>-<platform>.tar.gz     # Linux 包
 <asset>.sha256                        # 与 sha256sum 输出同格式
 latest.json                            # 清单（GitHub 下载地址，收全所有平台）
-VERSION.txt                            # 本次构建的人读摘要
 ```
 
 `<platform>` 是 `windows-x64` / `windows-arm64` / `linux-x64` / `linux-arm64` / `macos-x64` / `macos-arm64`
@@ -40,32 +37,21 @@ VERSION.txt                            # 本次构建的人读摘要
 
 ## 多平台
 
-平台上的一切差异都收敛到两个命令行参数，脚本本身不分支：
+平台上的一切差异都收敛到 `build.matrix` 的一行（`os` + `platform`）与 `Package` 步骤里的分支
+（Windows 出 `zip`、Linux 出 `tar.gz`、macOS 先拼 `.app` 再 `zip -qry`）：
 
-```powershell
-pwsh -File .\scripts\release.ps1 -Platform windows-x64   -Archive zip
-pwsh -File .\scripts\release.ps1 -Platform windows-arm64 -Archive zip
-pwsh -File .\scripts\release.ps1 -Platform linux-x64     -Archive tar.gz
-pwsh -File .\scripts\release.ps1 -Platform linux-arm64   -Archive tar.gz
-pwsh -File .\scripts\release.ps1 -Platform macos-x64     -Archive zip
-# arm64 在 Intel 的 mac runner 上交叉编译（本账户下 arm64 托管机经常拿不到，见下）
-pwsh -File .\scripts\release.ps1 -Platform macos-arm64   -Archive zip -Target aarch64-apple-darwin
-```
-
-- `-Platform` 只影响资产名与 `VERSION.txt`，缺省取 `$cfg.Platform`。
-- `-Target <三元组>` 走交叉编译：产物会落在 `target/<三元组>/release/`，脚本自动去那里取，
-  留空就是原生编译。现在只有 mac arm64 腿用它（Intel 机器上出 arm64 包）。
-- `-Archive` 决定压成 `zip`（`Compress-Archive`）还是 `tar.gz`（`tar -czf`，Windows 自带的 GNU tar 也能跑）。
-- `macos-*` 会走另一条打包分支：先拼出 `FastCompare.app/Contents/{MacOS,Info.plist,PkgInfo}`，
-  再用 `codesign --sign -` 做一次临时签名，最后用 `zip -qry` 压（`Compress-Archive` 会把可执行位抹成
-  644，解压出来的 app 点了没反应）。CI 的 macOS runner 是自带的 macOS + pwsh，无需额外依赖。
+- `platform` 只影响资产名。
+- mac 腿走交叉编译：产物落在 `target/<三元组>/release/`，打包步骤按 `matrix.target` 去那里取。
+- macOS 包要先拼出 `FastCompare.app/Contents/{MacOS,Info.plist,PkgInfo}`，再用
+  `codesign --sign -` 做一次临时签名，最后用 `zip -qry` 压（`Compress-Archive` 会把可执行位抹成
+  644，解压出来的 app 点了没反应）。`Info.plist` 是 `packaging/macos/Info.plist` 模板加版本号。
   分发上仍是非签名包：首次打开要右键 →「打开」，这是没有开发者证书前的唯一办法。
 - **macOS runner 标签的实测结论（2026-12）**：`macos-15-intel`（Intel x64）秒分配；
   `macos-latest` / `macos-15` / `macos-26`（都是 arm64）在本账户下经常排队拿不到机器，
   排满 15 分钟会被 GitHub 直接置 `cancelled`，注解原文是
   “The job was not acquired by Runner of type hosted after multiple attempts” +
   “Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.”。
-  所以两条 mac 腿都跑在 `macos-15-intel` 上，arm64 靠 `-Target aarch64-apple-darwin` 交叉编译；
+  所以两条 mac 腿都跑在 `macos-15-intel` 上，arm64 靠 `--target aarch64-apple-darwin` 交叉编译；
   `ci.yml` 的 mac 腿同理写死 `macos-15-intel`。
 - **两条 mac 腿必须串行，不能并排排队（2026-12 实测）**：本账户同一时刻只给一台 macOS runner，
   两条腿并排时先到的那台跑起来、后到的那条排满 15 分钟被置 `cancelled`，整个 run 连带
@@ -74,9 +60,9 @@ pwsh -File .\scripts\release.ps1 -Platform macos-arm64   -Archive zip -Target aa
   一个 artifact；`publish` 的 `needs` 是 `[build, build-mac]`。重发同版本时要等上一台 mac runner
   真的释放了再打 tag，否则新作业照样在队列里等满 15 分钟。
 - **同一个版本可以反复跑**：`dist/` 不清空，各平台的包与 `.sha256` 累积并存；
-  每次跑都会重出清单，`make-manifest.mjs` 把 `dist/` 里本版本的所有资产一次收全，
+  每跑一次都会重出清单，`make-manifest.mjs` 把 `dist/` 里本版本的所有资产一次收全，
   所以清单天然带多条 `assets`，客户端按平台串自己挑。
-- CI 里对应 `release.yml` 的 `build.matrix`：一条腿一个平台，各传各的 artifact；
+- CI 里 `build.matrix` 一条腿一个平台，各传各的 artifact；
   `publish` 用 `download-artifact` 的 `merge-multiple` 合并回 `dist/`，再重出清单——**不能**
   直接用某条腿生成的那份清单，否则只会有自己平台的包。
 
@@ -129,19 +115,20 @@ CI 的 Linux 腿现在会连 GUI 壳一起 `cargo clippy`/`cargo test`，这类�
 三款应用的解析都在各自 `crates/*-app/src/update.rs`，都吃这份 schema 1；
 MarkDocs 还额外兼容 0.2.2 及更早发的那种扁平 `{version,url,sha256_url}`，老用户不会卡住。
 
+
 ## 发一次版
 
 ```powershell
 # 1. 改版本（唯一真源）
-#    Cargo.toml -> [workspace.package] version = "0.1.4"
-# 2. 出本地包并直接发布
-pwsh -File .\scripts\release.ps1 -Push
+#    Cargo.toml -> [workspace.package] version = "0.2.14"
+# 2. 打 tag 推上去，六平台包与清单都交给 CI
+git tag -a v0.2.14 -m "FastCompare 0.2.14"
+git push origin master
+git push origin v0.2.14
 ```
 
-不带 `-Push` 只在本地产出 `dist\` 下的 zip / `.sha256` / 清单 / `VERSION.txt`；
-带 `-Push` 会校版本 → 打 `v<version>` tag → 推分支与 tag → 由 `release.yml` 出正式 release。
-
-`-SkipBuild` 复用已有 `target\release\` 产物，`-Register` 打完顺手注册文件关联（MarkDocs）。
+`release.yml` 收到 `v*` tag 后：各平台腿各编各的包并上传 artifact，`publish` 合并成 `dist/` 后
+重出清单、发 GitHub Release，再把 `latest.json` 提交回默认分支。本地不再需要（也没有）出包脚本。
 
 ## 镜像
 
@@ -167,8 +154,8 @@ pwsh -File .\scripts\release.ps1 -Push
 > Gitee 源已于 2026-12 移除：`gitee.com/absln/fastcompare` 这个镜像仓从来没建起来（连用户都不存在，
 > 一切路径 404），维护一座空镜像没有意义。老配置里残留的 `gitee` 会按「自动」处理，不需要用户手改。
 
-## 本地与 CI 必须同构
+## 打包实现只有一处
 
-`scripts/release.ps1` 是唯一的打包实现：本地跑它、CI 的 `build` 作业也跑它。
-所以本地包和 CI 包同名、同结构、同摘要口径，出问题可以直接对照。
-不要在 workflow 里另写一段打包 PowerShell——那是上一代的写法，已经清掉了。
+`release.yml` 的 `Build` + `Package` 步骤是唯一的打包实现：编 `--release`、组装 `stage/`、
+压成 `zip` / `tar.gz`、出 `.sha256`。三仓逻辑相同，只有 App 名、可执行文件名、
+macOS 的 `packaging/macos/Info.plist` 不同。
