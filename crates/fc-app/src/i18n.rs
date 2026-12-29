@@ -799,6 +799,8 @@ static EN: &[(&str, &str)] = &[
     ("没有其它有差异的文件了", "No other differing files"),
     ("没有选中的行", "No row selected"),
     ("没有要保存的修改", "Nothing to save"),
+    ("这一侧没有要保存的修改", "Nothing to save on this side"),
+    ("这一侧这一段已经一样，没有改", "This side already matches here, nothing changed"),
     ("名称不能为空", "The name can't be empty"),
     (
         "名字、两侧路径、过滤规则都能改；改完回车应用，当前这对会按新设置重扫",
@@ -2083,6 +2085,9 @@ static EN_PATTERNS: &[(&str, &str)] = &[
         "Saved: {} · the original is backed up in %TEMP%\\fcmp-undo",
     ),
     ("已保存（{}）", "Saved ({})"),
+    ("已保存（{} {} 行）", "Saved ({} {} rows)"),
+    ("已保存（{} 1 格）", "Saved ({} 1 cell)"),
+    ("保存到归档（{} {} 行）", "Saved into archive ({} {} rows)"),
     ("已保存会话「{}」", "Saved session '{}'"),
     ("已处理 {}/{} 处 · 剩 {}", "Reviewed {}/{} blocks · {} left"),
     ("已从{}菜单移除", "Removed from the {} menu"),

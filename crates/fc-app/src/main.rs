@@ -6929,80 +6929,55 @@ impl Fcmp {
     }
 
     /// Ctrl+S 时把网格的两侧改动写回去（本地文件走 `ops`，归档成员整份换）。
-    /// `saved` / `failed` 是给调用方拼提示用的。
-    fn save_grid(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.has_grid_edits() {
-            return false;
-        }
-        let Some(rel) = self.selected.clone() else {
-            return false;
+    /// 只保存当前所在侧的格子改动，另一侧留在内存。
+    fn save_grid_side(&mut self, side: Side, cx: &mut Context<Self>) {
+        let slot = side_slot(side);
+        let Some(bytes) = self.grid_bytes[slot].clone() else {
+            self.status = tr("这一侧没有要保存的修改").into();
+            cx.notify();
+            return;
         };
-        let mut saved: Vec<String> = Vec::new();
-        let mut failed: Vec<String> = Vec::new();
-        let mut jobs: Vec<Job> = Vec::new();
-        for side in [Side::Left, Side::Right] {
-            let at = if side == Side::Left { 0 } else { 1 };
-            let Some(bytes) = self.grid_bytes[at].clone() else {
-                continue;
-            };
-            let Some((base, rel, archive)) = self.grid_target(side) else {
-                failed.push(tr("找不到这一侧的文件").to_string());
-                continue;
-            };
-            let name = if side == Side::Left {
-                tr("左")
-            } else {
-                tr("右")
-            };
-            if archive {
-                saved.push(trf(format!("{name} 1 格")));
-                jobs.push(Job::WriteMember {
-                    target: base,
-                    rel: rel.clone(),
-                    bytes,
-                });
-                continue;
-            }
-            let path = if rel.is_empty() {
-                base.clone()
-            } else {
-                base.join(&rel)
-            };
-            match apply::commit(
-                &mut self.ops,
-                &path,
-                bytes,
-                trf(format!("保存表格改动（{name}）")),
-            ) {
-                Ok(true) => saved.push(trf(format!("{name} 1 格"))),
-                Ok(false) => {}
-                Err(err) => failed.push(format!("{name}：{err}")),
-            }
-        }
-        self.grid_bytes = [None, None];
-        self.clear_edit_history();
-        let _ = cx;
-        if !failed.is_empty() {
-            self.status = trf(format!("保存失败：{}", failed.join("；"))).into();
-            return true;
-        }
-        if !jobs.is_empty() {
+        let Some((base, rel, archive)) = self.grid_target(side) else {
+            self.status = tr("找不到这一侧的文件").into();
+            cx.notify();
+            return;
+        };
+        let name = side_label(side);
+        if archive {
+            self.grid_bytes[slot] = None;
+            self.grid_undo[slot].clear();
+            self.grid_redo[slot].clear();
             self.start_jobs(
-                jobs,
-                trf(format!("保存到归档（{}）", saved.join("，"))),
+                vec![Job::WriteMember { target: base, rel: rel.clone(), bytes }],
+                trf(format!("保存到归档（{}）", name)),
                 Some(rel),
                 cx,
             );
-            return true;
+            return;
         }
-        if let Some(index) = self.cursor_index() {
-            self.open_diff(index, cx);
-            self.status = trf(format!("已保存（{}）", saved.join("，"))).into();
-        } else {
-            self.status = trf(format!("已保存（{}）", saved.join("，"))).into();
-            cx.notify();
+        let path = if rel.is_empty() { base.clone() } else { base.join(&rel) };
+        match apply::commit(
+            &mut self.ops,
+            &path,
+            bytes,
+            trf(format!("保存表格改动（{}）", name)),
+        ) {
+            Ok(true) => {
+                self.grid_bytes[slot] = None;
+                self.grid_undo[slot].clear();
+                self.grid_redo[slot].clear();
+                if let Some(index) = self.cursor_index() {
+                    self.open_diff(index, cx);
+                }
+                self.status = trf(format!("已保存（{} 1 格）", name)).into();
+                cx.notify();
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.status = trf(format!("保存失败：{}", err)).into();
+                cx.notify();
+            }
         }
-        true
     }
 
     /// 当前比较规则：忽略空白 / 忽略大小写。界面把「只差空白或大小写」的行
@@ -9322,151 +9297,106 @@ impl Fcmp {
         )
     }
 
-    /// Ctrl+S：把两侧的改动按行号写回各自文件（目录直接写，归档成员整份换）。
+    /// 当前保存要作用在哪一侧：正在编辑的行 → 选中的半栏 → 兜底左。
+    fn current_side(&self) -> Side {
+        self.line_edit
+            .as_ref()
+            .map(|edit| edit.side)
+            .or(self.selected_side)
+            .or(self.focus_side)
+            .unwrap_or(Side::Left)
+    }
+
+    /// 清掉这一侧的内存改动与撤销/重做栈，另一侧原样保留。
+    fn clear_side_edits(&mut self, side: Side) {
+        let slot = side_slot(side);
+        self.overrides.put_side(side, edit::SideEdits::default());
+        self.undo_edits[slot].clear();
+        self.redo_edits[slot].clear();
+        self.grid_undo[slot].clear();
+        self.grid_redo[slot].clear();
+    }
+
+    /// Ctrl+S：只把当前所在侧的改动写回文件，另一侧留在内存；归档成员整份换。
     fn save_edits(&mut self, cx: &mut Context<Self>) {
         // 网格（CSV / TSV / xlsx）的格子改动是整份字节，单独一条保存路。
-        if self.has_grid_edits() && self.save_grid(cx) {
+        if self.has_grid_edits() {
+            self.save_grid_side(self.current_side(), cx);
             return;
         }
-        if self.overrides.is_empty() {
-            self.status = tr("没有要保存的修改").into();
+        let side = self.current_side();
+        if !self.overrides.has_side(side) {
+            self.status = tr("这一侧没有要保存的修改").into();
             cx.notify();
             return;
         }
-        // 「两个文件直接比」：改动直接按行号写回这两个文件。
-        if self.pair {
-            let mut saved = Vec::new();
-            let mut failed = Vec::new();
-            for (side, path) in [
-                (Side::Left, PathBuf::from(self.left_path.trim())),
-                (Side::Right, PathBuf::from(self.right_path.trim())),
-            ] {
-                let changes = self.overrides.of(side).clone();
-                let splices = self.overrides.splices(side).to_vec();
-                if changes.is_empty() && splices.is_empty() {
-                    continue;
-                }
-                let name = if side == Side::Left {
-                    tr("左")
-                } else {
-                    tr("右")
-                };
-                let wrote = std::fs::read(&path)
-                    .map_err(|err| trf(format!("读不了 {}：{err}", path.display())))
-                    .and_then(|bytes| edit::patched_bytes_with(&bytes, &changes, &splices))
-                    .and_then(|(bytes, count)| {
-                        apply::commit(
-                            &mut self.ops,
-                            &path,
-                            bytes,
-                            trf(format!("保存行编辑（{name} {count} 行）")),
-                        )
-                        .map(|wrote| (wrote, count))
-                    });
-                match wrote {
-                    Ok((true, count)) => saved.push(trf(format!("{name} {count} 行"))),
-                    Ok((false, _)) => {}
-                    Err(err) => failed.push(format!("{name}：{err}")),
-                }
-            }
-            self.overrides.clear();
-            self.clear_edit_history();
-            self.line_edit = None;
-            if !failed.is_empty() {
-                self.status = trf(format!("保存失败：{}", failed.join("；"))).into();
-                cx.notify();
-                return;
-            }
-            self.status = trf(format!("已保存（{}）", saved.join("，"))).into();
-            self.open_files(
-                PathBuf::from(self.left_path.trim()),
-                PathBuf::from(self.right_path.trim()),
-                cx,
-            );
-            return;
-        }
-        let (Some(session), Some(rel)) = (self.session.as_ref(), self.selected.clone()) else {
+        let Some((base, rel, archive)) = self.grid_target(side) else {
+            self.status = tr("找不到要写回的文件").into();
+            cx.notify();
             return;
         };
-        let left = PathBuf::from(&session.left_label);
-        let right = PathBuf::from(&session.right_label);
-        let mut saved = Vec::new();
-        let mut failed = Vec::new();
-        let mut jobs = Vec::new();
-        for (side, base) in [(Side::Left, &left), (Side::Right, &right)] {
-            let changes = self.overrides.of(side).clone();
-            let splices = self.overrides.splices(side).to_vec();
-            if changes.is_empty() && splices.is_empty() {
-                continue;
-            }
-            let name = if side == Side::Left {
-                tr("左")
-            } else {
-                tr("右")
-            };
-            if archive_ops::is_archive(base) {
-                // 归档成员：读出原字节 → 套改动 → 整份写回成员。
-                match archive_ops::read_any_entry(base, &rel)
-                    .and_then(|bytes| edit::patched_bytes_with(&bytes, &changes, &splices))
-                {
-                    Ok((_, 0)) => {}
-                    Ok((bytes, count)) => {
-                        saved.push(trf(format!("{name} {count} 行")));
-                        jobs.push(Job::WriteMember {
-                            target: base.clone(),
-                            rel: rel.clone(),
-                            bytes,
-                        });
-                    }
-                    Err(err) => failed.push(format!("{name}：{err}")),
+        let changes = self.overrides.of(side).clone();
+        let splices = self.overrides.splices(side).to_vec();
+        let name = side_label(side);
+
+        if archive {
+            match archive_ops::read_any_entry(&base, &rel)
+                .and_then(|bytes| edit::patched_bytes_with(&bytes, &changes, &splices))
+            {
+                Ok((_, 0)) => {
+                    self.status = tr("这一侧这一段已经一样，没有改").into();
+                    cx.notify();
                 }
-            } else {
-                let path = base.join(&rel);
-                let wrote = std::fs::read(&path)
-                    .map_err(|err| trf(format!("读不了 {}：{err}", path.display())))
-                    .and_then(|bytes| edit::patched_bytes_with(&bytes, &changes, &splices))
-                    .and_then(|(bytes, count)| {
-                        apply::commit(
-                            &mut self.ops,
-                            &path,
-                            bytes,
-                            trf(format!("保存行编辑（{name} {count} 行）")),
-                        )
-                        .map(|wrote| (wrote, count))
-                    });
-                match wrote {
-                    Ok((true, count)) => saved.push(trf(format!("{name} {count} 行"))),
-                    Ok((false, _)) => {}
-                    Err(err) => failed.push(err),
+                Ok((bytes, count)) => {
+                    self.clear_side_edits(side);
+                    self.start_jobs(
+                        vec![Job::WriteMember { target: base, rel: rel.clone(), bytes }],
+                        trf(format!("保存到归档（{} {} 行）", name, count)),
+                        Some(rel),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    self.status = trf(format!("保存失败：{}", err)).into();
+                    cx.notify();
                 }
             }
-        }
-        self.overrides.clear();
-        self.clear_edit_history();
-        self.line_edit = None;
-        if !failed.is_empty() {
-            self.status = trf(format!("保存失败：{}", failed.join("；"))).into();
-            cx.notify();
             return;
         }
-        if !jobs.is_empty() {
-            self.start_jobs(
-                jobs,
-                trf(format!("保存到归档（{}）", saved.join("，"))),
-                Some(rel),
-                cx,
-            );
-            return;
+
+        let path = if rel.is_empty() { base.clone() } else { base.join(&rel) };
+        let wrote = std::fs::read(&path)
+            .map_err(|err| trf(format!("读不了 {}：{err}", path.display())))
+            .and_then(|bytes| edit::patched_bytes_with(&bytes, &changes, &splices))
+            .and_then(|(bytes, count)| {
+                apply::commit(
+                    &mut self.ops,
+                    &path,
+                    bytes,
+                    trf(format!("保存行编辑（{name} {count} 行）")),
+                )
+                .map(|wrote| (wrote, count))
+            });
+        match wrote {
+            Ok((true, count)) => {
+                self.clear_side_edits(side);
+                if self.line_edit.as_ref().map(|e| e.side) == Some(side) {
+                    self.line_edit = None;
+                }
+                self.sync_pending = None;
+                self.refresh_edited(cx);
+                self.status = trf(format!("已保存（{} {} 行）", name, count)).into();
+                cx.notify();
+            }
+            Ok((false, _)) => {
+                self.status = tr("这一侧这一段已经一样，没有改").into();
+                cx.notify();
+            }
+            Err(err) => {
+                self.status = trf(format!("保存失败：{}", err)).into();
+                cx.notify();
+            }
         }
-        if let Some(index) = self.cursor_index() {
-            self.open_diff(index, cx);
-        }
-        self.status = trf(format!(
-            "已保存：{} · 原文备份在 %TEMP%\\fcmp-undo",
-            saved.join("，")
-        ))
-        .into();
-        cx.notify();
     }
 
     /// 丢掉未保存的改动。
