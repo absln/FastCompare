@@ -190,6 +190,7 @@ jobs:
             install -m 755 "$out/FastCompare" "$app/Contents/MacOS/FastCompare"
             install -m 755 "$out/FastCompareCli" "$app/Contents/MacOS/FastCompareCli"
             sed "s/@VERSION@/$ver/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+            cp packaging/macos/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
             printf 'APPL????' > "$app/Contents/PkgInfo"
             sed "s/{{BUILD}}/$built/" "docs/使用说明.txt" > "stage/$name/使用说明.txt"
             # 临时签名：Apple Silicon 上未签名的可执行文件会被内核直接杀掉
