@@ -1,0 +1,82 @@
+name: publish stage
+description: 收集已经产出的平台包，重算更新清单并追加到 Release，同时把清单提交回默认分支。
+
+inputs:
+  pattern:
+    description: artifact 名通配；后段的平台此刻还没有 artifact，自然不会参与这一段的清单
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Check version matches the tag
+      shell: bash
+      run: |
+        tag="${GITHUB_REF_NAME#v}"
+        cargo_version=$(sed -n '/^\[workspace.package\]/,/^\[/p' Cargo.toml | grep -m1 '^version' | sed -E 's/.*"([^"]+)".*/\1/')
+        echo "tag=$tag cargo=$cargo_version"
+        test "$tag" = "$cargo_version"
+        {
+          echo "TAG=${GITHUB_REF_NAME}"
+          echo "VER=$cargo_version"
+        } >> "$GITHUB_ENV"
+
+    - name: Collect the assets produced so far
+      uses: actions/download-artifact@v4
+      with:
+        pattern: ${{ inputs.pattern }}
+        merge-multiple: true
+        path: dist
+
+    - name: Regenerate the manifest
+      shell: bash
+      run: |
+        set -euo pipefail
+        ls -l dist
+        node tools/release/make-manifest.mjs --dir dist --tag "$TAG" --version "$VER" \
+          --base-url "https://github.com/${{ github.repository }}/releases/download/$TAG/" \
+          --out dist/latest.json
+
+    # 同一个 Release 分三次追加：后段的同名文件（清单）就地覆盖。
+    - name: Append to the GitHub Release
+      uses: softprops/action-gh-release@v2
+      with:
+        files: |
+          dist/*.zip
+          dist/*.tar.gz
+          dist/*.sha256
+          dist/latest.json
+        overwrite_files: true
+        generate_release_notes: true
+        draft: false
+        prerelease: false
+
+    # 清单提交回默认分支，供 jsDelivr / CNB 的 raw 地址读取。
+    - name: Publish the manifest to the default branch
+      shell: bash
+      run: |
+        set -euo pipefail
+        git config user.name  'github-actions[bot]'
+        git config user.email 'github-actions[bot]@users.noreply.github.com'
+        branch="${{ github.event.repository.default_branch }}"
+        # 从远端最新处另起分支推，避免 tag 提交回推分支造成非快进。
+        git fetch origin "$branch"
+        git checkout -B manifests "origin/$branch"
+        cp dist/latest.json latest.json
+        git add latest.json
+        if git diff --cached --quiet; then
+          echo 'manifest unchanged'
+          exit 0
+        fi
+        git commit -m "chore: update latest.json for ${GITHUB_REF_NAME}"
+        for attempt in 1 2 3; do
+          if git push origin "HEAD:$branch"; then exit 0; fi
+          sleep $((attempt * 5))
+          git fetch origin "$branch"
+          git checkout -B manifests "origin/$branch"
+          cp dist/latest.json latest.json
+          git add latest.json
+          git diff --cached --quiet || git commit -m "chore: update latest.json for ${GITHUB_REF_NAME}"
+        done
+        echo "推送清单失败：默认分支在持续变动" >&2
+        exit 1

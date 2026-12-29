@@ -1,6 +1,8 @@
 name: release
 
 # 打 v* tag 出包并发 Release；手动触发只出 artifact。打包逻辑就在本文件里（Build + Package）。
+# 发布分三段：Windows → Linux → macOS。每段完成即上传资产、重算 latest.json、提交回默认分支，
+# Windows 不用干等 mac 腿（本账户只有一台 macOS runner，两个架构串行出，通常最慢）。
 
 on:
   push:
@@ -17,7 +19,7 @@ env:
   # ==========================
 
 jobs:
-  build:
+  build-win:
     name: build (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -30,14 +32,6 @@ jobs:
           - os: windows-11-arm
             platform: windows-arm64
             archive: zip
-          - os: ubuntu-22.04
-            platform: linux-x64
-            archive: tar.gz
-          - os: ubuntu-22.04-arm
-            platform: linux-arm64
-            archive: tar.gz
-          # 两条 mac 腿排在下面的 build-mac 串行出：本账户只有一台 macOS runner，
-          # 并排排队后到的那条会满 15 分钟被 cancelled。
     steps:
       - uses: actions/checkout@v4
 
@@ -45,20 +39,7 @@ jobs:
         with:
           key: ${{ matrix.platform }}
 
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libxkbcommon-dev libxkbcommon-x11-dev \
-            libwayland-dev \
-            libx11-dev libx11-xcb-dev libxcb1-dev \
-            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
-            libfontconfig1-dev libfreetype6-dev libgtk-3-dev \
-            libxcursor-dev pkg-config
-
       - name: Prepare toolchain
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -77,11 +58,6 @@ jobs:
           if ($registry) { $remaps += "--remap-path-prefix=$($registry.FullName)=/cargo" }
           $remaps += "--remap-path-prefix=$env:GITHUB_WORKSPACE=/$slug"
           "RUSTFLAGS=$($remaps -join ' ')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Add Rust target
-        if: matrix.target != ''
-        shell: pwsh
-        run: rustup target add ${{ matrix.target }}
 
       - name: Build and package
         shell: pwsh
@@ -149,6 +125,103 @@ jobs:
           name: ${{ env.ARTIFACT }}-${{ matrix.platform }}
           path: |
             dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  build-linux:
+    name: build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x64
+            archive: tar.gz
+          - os: ubuntu-22.04-arm
+            platform: linux-arm64
+            archive: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
+            libfontconfig1-dev libfreetype6-dev libgtk-3-dev \
+            libxcursor-dev pkg-config
+
+      - name: Build and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $platform = '${{ matrix.platform }}'
+          $archive = '${{ matrix.archive }}'
+          $target = '${{ matrix.target }}'
+          try {
+            $toml = Get-Content Cargo.toml -Raw
+            $block = [regex]::Match($toml, '(?s)\[workspace\.package\](.*?)\r?\n\[').Groups[1].Value
+            $version = [regex]::Match($block, 'version\s*=\s*"([^"]+)"').Groups[1].Value -replace '^v', ''
+            if (-not $version) { throw 'Cargo.toml 里找不到 [workspace.package] version' }
+
+            $buildArgs = @('build', '--release')
+            if ($target) { $buildArgs += @('--target', $target) }
+            $buildArgs += @('-p', 'fcmp-gpui', '-p', 'fcmp')
+            cargo @buildArgs *>&1 | Tee-Object -FilePath build.log
+            if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（$LASTEXITCODE）" }
+
+            $outDir = if ($target) { "target/$target/release" } else { 'target/release' }
+            $ext = if ($IsWindows) { '.exe' } else { '' }
+            $name = "$env:APP-$version-$platform"
+            $stage = "stage/$name"
+            if (Test-Path stage) { Remove-Item stage -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            foreach ($exe in @(@{ From = 'FastCompare'; To = 'FastCompare' }, @{ From = 'FastCompareCli'; To = 'FastCompareCli' })) {
+              $from = "$outDir/$($exe.From)$ext"
+              if (-not (Test-Path $from)) { throw "缺产物：$from" }
+              Copy-Item $from "$stage/$($exe.To)$ext"
+            }
+            $built = "$(Get-Date -Format 'yyyy-MM-dd') · 提交 $((git rev-parse --short HEAD).Trim())"
+            (Get-Content 'docs/使用说明.txt' -Raw).Replace('{{BUILD}}', $built) | Set-Content "$stage/使用说明.txt" -Encoding utf8
+
+            New-Item -ItemType Directory -Force -Path dist | Out-Null
+            $asset = "dist/$name.$archive"
+            if (Test-Path $asset) { Remove-Item $asset -Force }
+            Write-Host "打包 $asset"
+            if ($archive -eq 'tar.gz') {
+              Push-Location $stage
+              try { tar -czf "../../$asset" . ; $code = $LASTEXITCODE } finally { Pop-Location }
+              if ($code -ne 0) { throw "tar 打包失败（$code）" }
+            } else {
+              Compress-Archive -Path "$stage/*" -DestinationPath $asset -CompressionLevel Optimal
+            }
+            $sha = (Get-FileHash $asset -Algorithm SHA256).Hash
+            "$sha  $(Split-Path $asset -Leaf)" | Set-Content "$asset.sha256" -Encoding ascii
+            Write-Host "SHA256 $sha"
+          } catch {
+            $errs = Select-String -Path build.log -Pattern 'error\[E|^error:|error:|panicked at|failed to run|No such file|not found|exit code [1-9]' -ErrorAction SilentlyContinue |
+              Select-Object -Last 10
+            if (-not $errs) { $errs = Get-Content build.log -Tail 10 -ErrorAction SilentlyContinue }
+            foreach ($line in $errs) {
+              $text = if ($line -is [string]) { $line } else { $line.Line }
+              Write-Host "::error title=build::$($text.Trim())"
+            }
+            throw
+          }
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}-${{ matrix.platform }}
+          path: |
             dist/*.tar.gz
             dist/*.sha256
           if-no-files-found: error
@@ -211,81 +284,50 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
-  publish:
-    name: publish
-    needs: [build, build-mac]
-    if: startsWith(github.ref, 'refs/tags/v')
+  # 三段发布：下载「到目前为止已产出」的包（后段的平台此刻还没有 artifact，自然不参与），
+  # 重算清单、上传到同一个 Release、再把清单提交回默认分支。
+  publish-win:
+    name: publish (windows)
+    needs: [build-win]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.build-win.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check version matches the tag
-        run: |
-          tag="${GITHUB_REF_NAME#v}"
-          cargo_version=$(sed -n '/^\[workspace.package\]/,/^\[/p' Cargo.toml | grep -m1 '^version' | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "tag=$tag cargo=$cargo_version"
-          test "$tag" = "$cargo_version"
-          {
-            echo "TAG=${GITHUB_REF_NAME}"
-            echo "VER=$cargo_version"
-          } >> "$GITHUB_ENV"
+      - uses: ./.github/actions/publish-stage
+        with:
+          pattern: ${{ env.ARTIFACT }}-windows*
 
-      - name: Collect all platform assets
-        uses: actions/download-artifact@v4
+  publish-linux:
+    name: publish (linux)
+    needs: [publish-win, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.publish-win.result == 'success' && needs.build-linux.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/publish-stage
         with:
           pattern: ${{ env.ARTIFACT }}-*
-          merge-multiple: true
-          path: dist
 
-      - name: Regenerate manifest from all assets
-        run: |
-          set -euo pipefail
-          ls -l dist
-          node tools/release/make-manifest.mjs --dir dist --tag "$TAG" --version "$VER" \
-            --base-url "https://github.com/${{ github.repository }}/releases/download/$TAG/" \
-            --out dist/latest.json
+  # 即便 Linux 那段失败也照发 mac：mac 用户至少能拿到自己那份。
+  publish-mac:
+    name: publish (macos)
+    needs: [publish-linux, build-mac]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-mac.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - uses: ./.github/actions/publish-stage
         with:
-          files: |
-            dist/*.zip
-            dist/*.tar.gz
-            dist/*.sha256
-            dist/latest.json
-          generate_release_notes: true
-          draft: false
-          prerelease: false
-
-      # 清单提交回默认分支，供 CNB / jsDelivr 的 raw 地址读取。
-      - name: Publish manifest to the default branch
-        run: |
-          set -euo pipefail
-          git config user.name  'github-actions[bot]'
-          git config user.email 'github-actions[bot]@users.noreply.github.com'
-          cp dist/latest.json latest.json
-          git add latest.json
-          if git diff --cached --quiet; then
-            echo 'manifest unchanged'
-          else
-            git commit -m "chore: update latest.json for ${GITHUB_REF_NAME}"
-            branch="${{ github.event.repository.default_branch }}"
-            # 远端可能又动过：拉回线性追加重试，不用 --force。
-            for attempt in 1 2 3; do
-              git fetch origin "$branch"
-              git rebase "origin/$branch"
-              if git push origin "HEAD:$branch"; then exit 0; fi
-              sleep $((attempt * 5))
-            done
-            echo "推送清单失败：默认分支在持续变动" >&2
-            exit 1
-          fi
+          pattern: ${{ env.ARTIFACT }}-*
 
   # 缺一个包却全绿会静默过关，单独复查把 run 标红。
   verify-assets:
     name: verify assets
-    needs: [publish]
-    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.publish.result == 'success'
+    needs: [publish-mac]
+    if: always() && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
