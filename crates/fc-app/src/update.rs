@@ -384,7 +384,7 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 /// 更新日志的文件名：仓库默认分支根上的那份 markdown。
-const CHANGELOG_FILE: &str = "CHANGELOG_zh.md";
+const CHANGELOG_FILE: &str = "CHANGELOG.md";
 
 /// 读更新日志的两条地址，顺序跟 [`manifest_urls`] 一致：选中的源排第一，另一条兜底。
 ///
@@ -446,7 +446,7 @@ fn section_of(text: &str, version: &str) -> Option<String> {
 
 /// 本版本自带的更新日志：编译期把仓库里那份打进来，离线也看得到。
 pub fn local_notes() -> Option<String> {
-    section_of(include_str!("../../../CHANGELOG_zh.md"), APP_VERSION)
+    section_of(include_str!("../../../CHANGELOG.md"), APP_VERSION)
 }
 
 /// 某个版本的更新日志正文：先问源上的最新文件，读不到就用本版本自带的那份。
@@ -566,7 +566,7 @@ mod tests {
         // 仓库里那份必须有当前版本的一段，否则「关于」页永远看不到日志
         assert!(
             local_notes().is_some(),
-            "CHANGELOG_zh.md 里缺 {APP_VERSION} 的段落"
+            "CHANGELOG.md 里缺 {APP_VERSION} 的段落"
         );
     }
 
