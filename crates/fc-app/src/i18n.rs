@@ -800,7 +800,10 @@ static EN: &[(&str, &str)] = &[
     ("没有选中的行", "No row selected"),
     ("没有要保存的修改", "Nothing to save"),
     ("这一侧没有要保存的修改", "Nothing to save on this side"),
-    ("这一侧这一段已经一样，没有改", "This side already matches here, nothing changed"),
+    (
+        "这一侧这一段已经一样，没有改",
+        "This side already matches here, nothing changed",
+    ),
     ("名称不能为空", "The name can't be empty"),
     (
         "名字、两侧路径、过滤规则都能改；改完回车应用，当前这对会按新设置重扫",

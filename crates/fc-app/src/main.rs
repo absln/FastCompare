@@ -6948,14 +6948,22 @@ impl Fcmp {
             self.grid_undo[slot].clear();
             self.grid_redo[slot].clear();
             self.start_jobs(
-                vec![Job::WriteMember { target: base, rel: rel.clone(), bytes }],
+                vec![Job::WriteMember {
+                    target: base,
+                    rel: rel.clone(),
+                    bytes,
+                }],
                 trf(format!("保存到归档（{}）", name)),
                 Some(rel),
                 cx,
             );
             return;
         }
-        let path = if rel.is_empty() { base.clone() } else { base.join(&rel) };
+        let path = if rel.is_empty() {
+            base.clone()
+        } else {
+            base.join(&rel)
+        };
         match apply::commit(
             &mut self.ops,
             &path,
@@ -9350,7 +9358,11 @@ impl Fcmp {
                 Ok((bytes, count)) => {
                     self.clear_side_edits(side);
                     self.start_jobs(
-                        vec![Job::WriteMember { target: base, rel: rel.clone(), bytes }],
+                        vec![Job::WriteMember {
+                            target: base,
+                            rel: rel.clone(),
+                            bytes,
+                        }],
                         trf(format!("保存到归档（{} {} 行）", name, count)),
                         Some(rel),
                         cx,
@@ -9364,7 +9376,11 @@ impl Fcmp {
             return;
         }
 
-        let path = if rel.is_empty() { base.clone() } else { base.join(&rel) };
+        let path = if rel.is_empty() {
+            base.clone()
+        } else {
+            base.join(&rel)
+        };
         let wrote = std::fs::read(&path)
             .map_err(|err| trf(format!("读不了 {}：{err}", path.display())))
             .and_then(|bytes| edit::patched_bytes_with(&bytes, &changes, &splices))
