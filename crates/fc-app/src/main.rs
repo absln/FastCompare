@@ -22495,7 +22495,8 @@ impl Fcmp {
         let cell_w = geom.cell_w;
         // 中缝里那枚箭头按钮：`to` 是「写到哪一侧」，箭头就指那边。
         // 删行那枚（指向有内容的一侧）用另一种底色，和「写过去」区分开，不会看混。
-        let chip_box = |glyph: &'static str, delete: bool| -> AnyElement {
+        // 普通行的段首箭头与选中行浮动的一对箭头共用这同一套外观。
+        let arrow_btn = |delete: bool| -> gpui::Div {
             let (bg, border, fg) = if delete {
                 (0x4a3a3a, 0x7a5a5a, 0xffb3b3)
             } else {
@@ -22515,6 +22516,10 @@ impl Fcmp {
                 .text_xs()
                 .text_color(rgb(fg))
                 .cursor_pointer()
+                .hover(|style| style.bg(rgb(0x2a2f38)))
+        };
+        let chip_box = |glyph: &'static str, delete: bool| -> AnyElement {
+            arrow_btn(delete)
                 .child(SharedString::from(glyph))
                 .into_any_element()
         };
@@ -22791,18 +22796,8 @@ impl Fcmp {
         // 整行跑到右边去够；这里同时把段首箭头藏掉，屏幕上只有这一对箭头。
         if self.sel.is_some_and(|(a, b)| pos == a.min(b)) {
             let pill = |label: &'static str, side: Side, cx: &mut Context<Self>| {
-                div()
+                arrow_btn(false)
                     .id(SharedString::from(format!("sel-row-sync-{label}")))
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(0x4d6b8c))
-                    .bg(rgb(0x2b3a52))
-                    .text_xs()
-                    .text_color(rgb(FG))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x2a2f38)))
                     .tooltip({
                         let tip = self.tip(
                             match side {
@@ -22821,7 +22816,6 @@ impl Fcmp {
                             .into()
                         }
                     })
-                    .child(label)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _event, _window, cx| {
@@ -22829,6 +22823,7 @@ impl Fcmp {
                             this.apply_selection(side, cx);
                         }),
                     )
+                    .child(label)
                     .into_any_element()
             };
             // 选区浮动条（UX-23 / UX-51）：也跟着箭头搬到中缝里、贴在中缝正中，
@@ -22843,7 +22838,7 @@ impl Fcmp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap_1()
+                    .gap(px(CHIP_GAP))
                     .child(pill(trs("→"), Side::Right, cx))
                     .child(pill(trs("←"), Side::Left, cx)),
             );
