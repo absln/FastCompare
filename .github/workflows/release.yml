@@ -1,14 +1,6 @@
 name: release
 
-# 打 tag（v0.1.4 这种）就出包并发 release；手动跑一次只留 artifact，不发布。
-#
-# 三款应用（FastCompare / DbGlass / MarkDocs）共用这一套结构：
-#   build   —— 每个平台一条腿，跑 scripts/release.ps1，产物传 artifact
-#   publish —— 校 tag 与版本一致 → 合并所有平台的包 → 重出清单 → 发 GitHub Release → 提交清单
-# 差异只在下面的 env 与 build 的 matrix 里，契约见 docs/RELEASE.md。
-#
-# 打包逻辑全在 scripts/release.ps1 里（本地同一条命令），workflow 只负责调用与发布，
-# 这样 YAML 里没有大段 PowerShell，排查起来也只需盯一个脚本。
+# 打 v* tag 出包并发 Release；手动触发只出 artifact。打包逻辑在 scripts/release.ps1。
 
 on:
   push:
@@ -30,12 +22,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      # 加平台就在这里加一条。六个平台都用原生 runner 编，不做交叉编译：
-      # platform 决定资产名后缀，archive 决定压成 zip 还是 tar.gz。
-      # macOS 两条腿出的 zip 里是 FastCompare.app（见 scripts/release.ps1 的 $onMac 分支）。
-      # 标签实测（2026-12）：macos-15-intel = Intel x64，秒分配；macos-latest = macOS 26 arm64，
-      # 秒分配；而 macos-15 / macos-26 这类 arm64 固定版本标签在本账户下一直排队拿不到机器，
-      # 排队满 15 分钟会被 GitHub 直接置为 cancelled，所以 arm64 腿只能用 macos-latest。
       matrix:
         include:
           - os: windows-latest
@@ -50,9 +36,8 @@ jobs:
           - os: ubuntu-22.04-arm
             platform: linux-arm64
             archive: tar.gz
-          # macOS 两条腿不在这里：它们并排排队时本账户只有一台 macOS runner 可用，
-          # 后到的那条会排满 15 分钟被 GitHub 直接置 cancelled（v0.1.13 就撞上了）。
-          # 改成下面的 build-mac 一个作业串行出两包。
+          # 两条 mac 腿排在下面的 build-mac 串行出：本账户只有一台 macOS runner，
+          # 并排排队后到的那条会满 15 分钟被 cancelled。
     steps:
       - uses: actions/checkout@v4
 
@@ -60,8 +45,6 @@ jobs:
         with:
           key: ${{ matrix.platform }}
 
-      # GPUI on Linux needs X11/Wayland/xkbcommon/fontconfig headers at build time;
-      # rfd's GTK backend also wants gtk+-3.0 via pkg-config.
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -74,20 +57,16 @@ jobs:
             libfontconfig1-dev libfreetype6-dev libgtk-3-dev \
             libxcursor-dev pkg-config
 
-      # 找 Windows SDK 的 fxc.exe 并设定 RUSTFLAGS（GPUI 的 HLSL 要它）。
       - name: Prepare toolchain
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/ci/locate-fxc.ps1
 
-      # 交叉编译（mac arm64 在 Intel 机器上出）要先装目标三元组的标准库。
       - name: Add Rust target
         if: matrix.target != ''
         shell: pwsh
         run: rustup target add ${{ matrix.target }}
 
-      # 编译 + 打包 + 出清单，和本机 `scripts/release.ps1` 完全同一条路。
-      # 失败时把日志尾巴打成注解：完整日志要登录才能下，注解匿名可读，排障不用猜。
       - name: Build and package
         shell: pwsh
         run: |
@@ -96,9 +75,7 @@ jobs:
               Tee-Object -FilePath build.log
             if ($LASTEXITCODE -ne 0) { throw "release.ps1 退出码 $LASTEXITCODE" }
           } catch {
-            # 只挑错误行发注解：GitHub 每个 check run 只留前 10 条注解，
-            # 之前把日志尾巴逐行发出去，10 条全被「Compiling ...」占满，
-            # 真正的报错反而看不到。
+            # 注解匿名可读：只挑错误行，避免被「Compiling ...」占满 10 条额度。
             $errs = Select-String -Path build.log -Pattern 'error\[E|^error:|error:|panicked at|failed to run|No such file|not found|exit code [1-9]' -ErrorAction SilentlyContinue |
               Select-Object -Last 10
             if (-not $errs) { $errs = Get-Content build.log -Tail 10 -ErrorAction SilentlyContinue }
@@ -119,11 +96,7 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
-  # macOS：一台 Intel 机器上先出 x64、再出 arm64（交叉编译），两包一起传 artifact。
-  #
-  # 以前 x64 / arm64 是两条并行的矩阵腿，但本账户下 macOS runner 一次只给一台：
-  # 两条腿同时排队时后到的那条会排满 15 分钟被 GitHub 直接置 cancelled
-  # （v0.1.13 的 macos-arm64 就是这样丢的）。串行跑慢一点，但一定出得来。
+  # 两条 mac 腿在一台 Intel runner 上串行出（本账户只有一台 macOS runner，并排排队会被取消）。
   build-mac:
     name: build (macos)
     runs-on: macos-15-intel
@@ -174,13 +147,11 @@ jobs:
   publish:
     name: publish
     needs: [build, build-mac]
-    # 手动触发只出 artifact：乱发 release 会让所有用户的「检查更新」跳到一个空版本。
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      # tag 与 workspace version 必须一致：客户端拿 tag 当版本号比较，错一位就永远「有新版本」。
       - name: Check version matches the tag
         run: |
           tag="${GITHUB_REF_NAME#v}"
@@ -192,7 +163,6 @@ jobs:
             echo "VER=$cargo_version"
           } >> "$GITHUB_ENV"
 
-      # 把所有平台的包合并到一个 dist：清单要一次收全，不能只用某一条腿生成的那份。
       - name: Collect all platform assets
         uses: actions/download-artifact@v4
         with:
@@ -200,7 +170,7 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Regenerate manifests from all assets
+      - name: Regenerate manifest from all assets
         run: |
           set -euo pipefail
           ls -l dist
@@ -220,9 +190,8 @@ jobs:
           draft: false
           prerelease: false
 
-      # 客户端先读默认分支根上的 plain 清单（CNB 镜像与 jsDelivr 都读这个文件），
-      # 所以每次发版都把它提交回去。只同步这一个文件：别的产物都在 dist/ 里，不该进仓库。
-      - name: Publish manifests to the default branch
+      # 清单提交回默认分支，供 CNB / jsDelivr 的 raw 地址读取。
+      - name: Publish manifest to the default branch
         run: |
           set -euo pipefail
           git config user.name  'github-actions[bot]'
@@ -230,12 +199,11 @@ jobs:
           cp dist/latest.json latest.json
           git add latest.json
           if git diff --cached --quiet; then
-            echo 'manifests unchanged'
+            echo 'manifest unchanged'
           else
-            git commit -m "chore: update manifests for ${GITHUB_REF_NAME}"
+            git commit -m "chore: update latest.json for ${GITHUB_REF_NAME}"
             branch="${{ github.event.repository.default_branch }}"
-            # 发版期间可能有人往默认分支推（v0.1.2 就撞上了：push 被拒 → 作业整条标红）。
-            # 先拉回远端再线性追加重试几次，不用 --force。
+            # 远端可能又动过：拉回线性追加重试，不用 --force。
             for attempt in 1 2 3; do
               git fetch origin "$branch"
               git rebase "origin/$branch"
@@ -245,3 +213,38 @@ jobs:
             echo "推送清单失败：默认分支在持续变动" >&2
             exit 1
           fi
+
+  # 缺一个包却全绿会静默过关，单独复查把 run 标红。
+  verify-assets:
+    name: verify assets
+    needs: [publish]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.ARTIFACT }}-*
+          merge-multiple: true
+          path: dist
+
+      - name: Assert every platform archive is present
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          missing=0
+          for name in \
+            "${APP}-${ver}-windows-x64.zip" \
+            "${APP}-${ver}-windows-arm64.zip" \
+            "${APP}-${ver}-linux-x64.tar.gz" \
+            "${APP}-${ver}-linux-arm64.tar.gz" \
+            "${APP}-${ver}-macos-x64.zip" \
+            "${APP}-${ver}-macos-arm64.zip"
+          do
+            if [ -f "dist/$name" ]; then
+              echo "ok   $name"
+            else
+              echo "::error title=missing asset::$name 没产出（这个平台那条腿失败了）"
+              missing=1
+            fi
+          done
+          exit "$missing"

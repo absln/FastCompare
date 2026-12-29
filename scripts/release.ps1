@@ -32,7 +32,6 @@ $cfg = @{
     App        = 'FastCompare'                                   # 包名前缀，也用于 tag 说明
     Platform   = 'windows-x64'                                   # 资产名里的平台串
     Slug       = 'absln/FastCompare'                             # GitHub owner/repo
-    GiteeSlug  = ''                                              # Gitee 镜像已停用（2026-12 去掉这条源），留空
     Packages   = @('fcmp-gpui', 'fcmp')                          # cargo build -p …
     ExeMap     = [ordered]@{                                     # target\release 里的可执行名 → 包内名（不含后缀，.exe 按宿主补）
         'FastCompare'    = 'FastCompare'
