@@ -127,15 +127,16 @@ git push origin master
 git push origin v0.2.14
 ```
 
-`release.yml` 收到 `v*` tag 后：各平台腿各编各的包并上传 artifact，`publish` 合并成 `dist/` 后
-重出清单、发 GitHub Release，再把 `latest.json` 提交回默认分支。本地不再需要（也没有）出包脚本。
+`release.yml` 收到 `v*` tag 后：各平台腿各编各的包并上传 artifact，三段 `publish` 依次把已产出
+的资产发到 GitHub Release、同步到 CNB Release、提交清单回默认分支。本地不再需要出包脚本。
 
 ## 镜像
 
-- **CNB**：只做仓库镜像——CNB 侧按平台设置同步 GitHub 的分支与 tag，Repository 不再跑构建，
-  也不接收 Actions 推送。发布作业把 `latest.json` 提交回默认分支，CNB 跟着同步；
-  客户端读 `https://cnb.cool/absln/fastcompare/-/git/raw/master/latest.json`，里面的二进制地址仍指向 GitHub。
-- 不再需要 `CNB_TOKEN`，也没有回填工作流；二进制只在 GitHub Release，CNB 只提供清单的可达副本。
+- **CNB**：每段发布把本段资产同步到 CNB Release，清单换成 CNB 下载地址提交回默认分支，仓库镜像
+  仍由 CNB 侧从 GitHub 同步。客户端读
+  `https://cnb.cool/absln/fastcompare/-/git/raw/master/latest.json`，里面的二进制地址就是 CNB。
+- 同步在 `publish-stage` 的 `Sync this stage to CNB` 里用 CNB OpenAPI 完成，依赖仓库 secret
+  `CNB_TOKEN`；没有这个 secret 时该步骤跳过，清单继续指向 GitHub。
 
 ## 客户端更新源
 
