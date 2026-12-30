@@ -297,6 +297,7 @@ jobs:
       - uses: ./.github/actions/publish-stage
         with:
           pattern: ${{ env.ARTIFACT }}-windows*
+          cnb_token: ${{ secrets.CNB_TOKEN }}
 
   publish-linux:
     name: publish (linux)
@@ -309,6 +310,7 @@ jobs:
       - uses: ./.github/actions/publish-stage
         with:
           pattern: ${{ env.ARTIFACT }}-*
+          cnb_token: ${{ secrets.CNB_TOKEN }}
 
   # 即便 Linux 那段失败也照发 mac：mac 用户至少能拿到自己那份。
   publish-mac:
@@ -322,6 +324,7 @@ jobs:
       - uses: ./.github/actions/publish-stage
         with:
           pattern: ${{ env.ARTIFACT }}-*
+          cnb_token: ${{ secrets.CNB_TOKEN }}
 
   # 缺一个包却全绿会静默过关，单独复查把 run 标红。
   verify-assets:
