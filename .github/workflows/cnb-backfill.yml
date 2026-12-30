@@ -1,0 +1,88 @@
+name: cnb-backfill
+
+# 一次性补录：把已经发过的版本的资产复制到 CNB，并把默认分支清单改用 CNB 地址。
+# 正常链路见 .github/actions/publish-stage；这份只用于补历史版本，用完可删。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 要补录的 tag
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Copy the release assets to CNB
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          repo="absln/$(echo "${GITHUB_REPOSITORY##*/}" | tr '[:upper:]' '[:lower:]')"
+          api="https://api.cnb.cool/$repo"
+          auth=(-H "Authorization: Bearer $CNB_TOKEN" -H "Accept: application/vnd.cnb.api+json")
+          send=(-H 'Content-Type: application/json')
+
+          mkdir -p dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist -p '*.zip' -p '*.tar.gz'
+          node tools/release/make-manifest.mjs --dir dist --tag "$TAG" --version "${TAG#v}" \
+            --base-url "https://cnb.cool/$repo/-/releases/download/$TAG/" \
+            --out dist/latest-cnb.json
+
+          rel_id=$(curl -fsS "${auth[@]}" "$api/-/releases/tags/$TAG" | jq -r '.id // empty')
+          if [ -z "$rel_id" ]; then
+            body=$(printf '%s\n\n- [简体中文](%s)' '### 更新日志' "https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CHANGELOG.md")
+            rel_id=$(curl -fsS "${auth[@]}" "${send[@]}" -X POST "$api/-/releases" \
+              -d "$(jq -cn --arg tag "$TAG" --arg body "$body" \
+                --arg target "${{ github.event.repository.default_branch }}" \
+                '{tag_name:$tag,name:$tag,body:$body,target_commitish:$target,draft:false,prerelease:false}')" \
+              | jq -r '.id')
+          fi
+
+          put() {
+            local file="$1" name="$2" size info upload verify id
+            size=$(stat -c%s "$file")
+            for id in $(curl -fsS "${auth[@]}" "$api/-/releases/$rel_id" \
+              | jq -r --arg n "$name" '.assets[]? | select(.name==$n) | .id'); do
+              curl -fsS "${auth[@]}" -X DELETE "$api/-/releases/$rel_id/assets/$id" > /dev/null
+            done
+            info=$(curl -fsS "${auth[@]}" "${send[@]}" -X POST "$api/-/releases/$rel_id/asset-upload-url" \
+              -d "$(jq -cn --arg n "$name" --argjson s "$size" '{asset_name:$n,size:$s}')")
+            upload=$(printf '%s' "$info" | jq -r '.upload_url')
+            verify=$(printf '%s' "$info" | jq -r '.verify_url')
+            curl -fsS -X PUT -H 'Content-Type: application/octet-stream' -T "$file" "$upload" > /dev/null
+            curl -fsS "${auth[@]}" "${send[@]}" -X POST -d '{}' "$verify" > /dev/null
+            echo "CNB <- $name"
+          }
+
+          for f in dist/*.zip dist/*.tar.gz; do put "$f" "$(basename "$f")"; done
+          put dist/latest-cnb.json latest.json
+          curl -fsS "${auth[@]}" "${send[@]}" -X PATCH "$api/-/releases/$rel_id" \
+            -d '{"make_latest":"true"}' > /dev/null
+
+      - name: Point the default-branch manifest at CNB
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name  'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          branch="${{ github.event.repository.default_branch }}"
+          git fetch origin "$branch"
+          git checkout -B manifests "origin/$branch"
+          cp dist/latest-cnb.json latest.json
+          git add latest.json
+          if git diff --cached --quiet; then
+            echo 'manifest unchanged'
+            exit 0
+          fi
+          git commit -m "chore: point latest.json at CNB for ${TAG}"
+          git push origin "HEAD:$branch"
