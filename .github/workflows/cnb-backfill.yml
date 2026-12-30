@@ -37,7 +37,8 @@ jobs:
             --base-url "https://cnb.cool/$repo/-/releases/download/$TAG/" \
             --out dist/latest-cnb.json
 
-          rel_id=$(curl -fsS "${auth[@]}" "$api/-/releases/tags/$TAG" | jq -r '.id // empty')
+          rel=$(curl -sS "${auth[@]}" "$api/-/releases/tags/$TAG" || true)
+          rel_id=$(printf '%s' "$rel" | jq -r '.id // empty' 2> /dev/null || true)
           if [ -z "$rel_id" ]; then
             body=$(printf '%s\n\n- [简体中文](%s)' '### 更新日志' "https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CHANGELOG.md")
             rel_id=$(curl -fsS "${auth[@]}" "${send[@]}" -X POST "$api/-/releases" \
