@@ -3,7 +3,7 @@
   "releases": [
     {
       "version": "0.2.18",
-      "date": "2026-12-31T07:00:18Z",
+      "date": "2026-12-31T07:19:43Z",
       "assets": [
         {
           "name": "FastCompare-0.2.18-linux-arm64.tar.gz",
@@ -14,6 +14,16 @@
           "name": "FastCompare-0.2.18-linux-x64.tar.gz",
           "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.18/FastCompare-0.2.18-linux-x64.tar.gz",
           "digest": "sha256:db20c5e3f1eb829f28b0c587e0c365458184e9979ef46549d07f7efa1f4dd2cd"
+        },
+        {
+          "name": "FastCompare-0.2.18-macos-arm64.zip",
+          "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.18/FastCompare-0.2.18-macos-arm64.zip",
+          "digest": "sha256:71afd68b673b4dfa3f12920f0d36dd78ac891c63cb8cf26c1014deb9a674eaac"
+        },
+        {
+          "name": "FastCompare-0.2.18-macos-x64.zip",
+          "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.18/FastCompare-0.2.18-macos-x64.zip",
+          "digest": "sha256:7f6cc079a7ec253bb1d429189eb5526099242f1bf92386bc89da98e6acda6ff0"
         },
         {
           "name": "FastCompare-0.2.18-windows-arm64.zip",
