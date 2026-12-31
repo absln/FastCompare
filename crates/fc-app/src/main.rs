@@ -50,7 +50,7 @@ use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, FontWeight as Weight,
     KeyDownEvent, Keystroke, MouseButton, Pixels, ScrollDelta, ScrollEvent, ScrollStrategy,
     SharedString, Subscription, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
-    WindowControlArea, WindowOptions, div, img, px, size, uniform_list,
+    WindowControlArea, WindowOptions, div, img, list, px, size, uniform_list,
 };
 use highlight::{Lang, changed_mask, pieces};
 use i18n::{tr, trf, trs};
@@ -141,6 +141,24 @@ const CONTEXT_CHOICES: [usize; 4] = [3, 5, 10, 0];
 const FONT_DEFAULT: f32 = 14.0;
 const FONT_MIN: f32 = 9.0;
 const FONT_MAX: f32 = 28.0;
+
+/// 文本视图的跳转：折行以后行高不再一致，统一按「把这一行放到顶部 / 中部」表达。
+trait LineListScroll {
+    fn scroll_to_item(&self, ix: usize, strategy: ScrollStrategy);
+}
+
+impl LineListScroll for gpui::ListState {
+    fn scroll_to_item(&self, ix: usize, strategy: ScrollStrategy) {
+        self.scroll_to(gpui::ListOffset {
+            item_ix: ix,
+            offset_in_item: px(0.0),
+        });
+        if matches!(strategy, ScrollStrategy::Center) {
+            let viewport = f32::from(self.viewport_bounds().size.height);
+            self.scroll_by(px(-viewport * 0.35));
+        }
+    }
+}
 /// 大段相同行一次铺多少行，剩下的给一行「继续展开」。
 const FOLD_STEP: usize = 200;
 /// 目录表格的列宽：两侧半栏共用同一套数字，表头和数据行才对得上。
@@ -2197,6 +2215,8 @@ struct Fcmp {
     show_numbers: bool,
     /// 正文字号（px）：`Ctrl+滚轮` 调的档位，随会话存（R7）。
     font_px: f32,
+    /// 自动换行（R7）：长行折到下一行，关着就按横向偏移看。
+    wrap: bool,
     /// 分段显示：只列差异块及其上下文，中间的相同行折叠。
     sections_on: bool,
     /// 分段时差异块前后留几行相同行（3 / 5 / 10 / 0，随会话存）。
@@ -2205,10 +2225,12 @@ struct Fcmp {
     open_gaps: HashMap<usize, usize>,
     /// 差异跳转记住的位置（过滤后列表里的下标）。
     line_focus: usize,
-    line_scroll: UniformListScrollHandle,
+    line_list: gpui::ListState,
+    /// 这一帧算好的行表：列表逐项渲染共用一份（每项各算一遍会把一帧拖成十几遍）。
+    rows_cache: RefCell<Option<Rc<Vec<SectionRow>>>>,
     /// 列表这一帧实际铺出来的可见行区间（`start..end`，可见行下标）。
-    /// uniform_list 的渲染回调直接给 range，比拿滚动像素猜行号可靠。
-    line_view: (usize, usize),
+    /// 行高不再一致（折行），按滚动锚点 + 视口高度算，比拿像素除行高可靠。
+    line_view: Cell<(usize, usize)>,
     /// 表格模式钉住的表头行让掉了几行（N）：列表第 i 项其实是 `rows[i + N]`。
     /// 渲染时算一次存这儿，跳转/概览条拖拽按同一个偏移换回列表下标。
     list_skip: Cell<usize>,
@@ -2517,12 +2539,14 @@ impl Fcmp {
             path_backup: None,
             show_numbers: true,
             font_px: FONT_DEFAULT,
+            wrap: false,
             sections_on: true,
             context: SECTION_CONTEXT,
             open_gaps: HashMap::new(),
             line_focus: 0,
-            line_scroll: UniformListScrollHandle::new(),
-            line_view: (0, 0),
+            line_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(600.0)),
+            rows_cache: RefCell::new(None),
+            line_view: Cell::new((0, 0)),
             list_skip: Cell::new(0),
             hover_band: None,
             status_hold: None,
@@ -6178,7 +6202,7 @@ impl Fcmp {
                         right: pair.1,
                         key,
                         focus,
-                        top: self.line_view.0.min(focus),
+                        top: self.line_view.get().0.min(focus),
                     })
                 })
                 .flatten()
@@ -6855,7 +6879,7 @@ impl Fcmp {
             self.sel = None;
         }
         self.line_focus = pos;
-        self.line_scroll
+        self.line_list
             .scroll_to_item(self.item_ix(pos), ScrollStrategy::Center);
         // 状态行跟着光标走：有选区就说选了几行、里面几处差异；没有就说现在是第几行。
         // （以前只有 F7 会写状态，用箭头挪完光标还挂着上一处的「第 x/y 处差异」。）
@@ -6883,7 +6907,7 @@ impl Fcmp {
 
     /// 当前页有多少行（翻页键一次走这么多）：取列表报上来的视口高度，兜底 20 行。
     fn page_rows(&self) -> usize {
-        let (start, end) = self.line_view;
+        let (start, end) = self.line_view.get();
         end.saturating_sub(start).max(5)
     }
 
@@ -6995,7 +7019,7 @@ impl Fcmp {
             SectionRow::Gap { .. } | SectionRow::Fold { .. } | SectionRow::More { .. } => false,
         }) {
             self.line_focus = pos;
-            self.line_scroll
+            self.line_list
                 .scroll_to_item(self.item_ix(pos), ScrollStrategy::Center);
         }
         self.status = trf(format!(
@@ -7330,7 +7354,7 @@ impl Fcmp {
             .saturating_sub(anchor.focus)
             .min(rows.len() - 1);
         self.line_focus = found;
-        self.line_scroll
+        self.line_list
             .scroll_to_item(self.item_ix(top), ScrollStrategy::Top);
         debug_event(&format!(
             "restore: 光标回到第 {found} 行（原 {}）",
@@ -7566,8 +7590,97 @@ impl Fcmp {
             _ => (self.font_px + step as f32).clamp(FONT_MIN, FONT_MAX),
         };
         self.status = trf(format!("正文字号 {} px", self.font_px.round() as u32)).into();
+        // 字号变了行高也变，列表量过的行高作废。
+        self.line_list.remeasure();
         self.remember_rules();
         cx.notify();
+    }
+
+    /// 自动换行：长行折到下一行（日志、单行 JSON 不用再横向挪）。
+    fn toggle_wrap(&mut self, cx: &mut Context<Self>) {
+        self.wrap = !self.wrap;
+        self.status = if self.wrap {
+            tr("自动换行已打开：长行折到下一行").into()
+        } else {
+            tr("自动换行已关闭：长行按横向偏移看").into()
+        };
+        self.line_list.remeasure();
+        self.remember_rules();
+        cx.notify();
+    }
+
+    /// 半栏正文一行放得下几个字符：等宽字体按字号估字宽，至少 8 个。
+    fn wrap_cols(&self, cell_w: f32) -> usize {
+        let gutter = if self.show_numbers { 70.0 } else { 26.0 };
+        let chars = ((cell_w - gutter).max(40.0) / (self.font_px * 0.55)).floor();
+        (chars as usize).max(8)
+    }
+
+    /// 折行正文：按能放下的字符数切成若干视觉行，语法着色和改动底色跨行照样保留。
+    fn wrapped_body(
+        &self,
+        text: &str,
+        toks: &[highlight::Tok],
+        mask: Option<&[bool]>,
+        fg: u32,
+        changed_bg: u32,
+        cell_w: f32,
+    ) -> AnyElement {
+        let cols = self.wrap_cols(cell_w);
+        let mut lines: Vec<AnyElement> = Vec::new();
+        let mut spans: Vec<AnyElement> = Vec::new();
+        let mut used = 0usize;
+        let flush = |spans: &mut Vec<AnyElement>, lines: &mut Vec<AnyElement>| {
+            lines.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .children(spans.drain(..))
+                    .into_any_element(),
+            );
+        };
+        for piece in pieces(text, toks, mask, fg) {
+            let mut rest = piece.text.as_str();
+            loop {
+                let take = cols.saturating_sub(used).min(rest.chars().count());
+                if take == 0 {
+                    flush(&mut spans, &mut lines);
+                    used = 0;
+                    continue;
+                }
+                let cut = rest
+                    .char_indices()
+                    .nth(take)
+                    .map(|(ix, _)| ix)
+                    .unwrap_or(rest.len());
+                let (head, tail) = rest.split_at(cut);
+                let mut span = div().whitespace_nowrap().text_color(rgb(piece.color));
+                if piece.changed {
+                    span = span.bg(rgb(changed_bg));
+                }
+                spans.push(
+                    span.child(SharedString::from(head.to_string()))
+                        .into_any_element(),
+                );
+                used += take;
+                rest = tail;
+                if rest.is_empty() {
+                    break;
+                }
+                flush(&mut spans, &mut lines);
+                used = 0;
+            }
+        }
+        if !spans.is_empty() || lines.is_empty() {
+            flush(&mut spans, &mut lines);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .children(lines)
+            .into_any_element()
     }
 
     fn open_lines_rules(&mut self, cx: &mut Context<Self>) {
@@ -7640,6 +7753,7 @@ impl Fcmp {
             ignore_minor: self.ignore_minor,
             lines: self.ignore_lines_text.clone(),
             font: self.font_px.round() as u32,
+            wrap: self.wrap,
             align: match self.align {
                 Align::Standard => String::new(),
                 Align::Myers => "myers".to_string(),
@@ -7666,6 +7780,7 @@ impl Fcmp {
         if rules.font > 0 {
             self.font_px = (rules.font as f32).clamp(FONT_MIN, FONT_MAX);
         }
+        self.wrap = rules.wrap;
         self.align = match rules.align.as_str() {
             "myers" => Align::Myers,
             "patience" => Align::Patience,
@@ -10766,6 +10881,29 @@ impl Fcmp {
         pos + self.list_skip.get()
     }
 
+    /// 视口覆盖的行区间：折行后行高不一，用列表的滚动锚点 + 视口高度换算，
+    /// 不拿像素除行高（除出来在高行上会少算一大截）。
+    fn line_span(&self, rows_len: usize) -> (usize, usize) {
+        if rows_len == 0 {
+            return (0, 0);
+        }
+        let first = self
+            .line_list
+            .logical_scroll_top()
+            .item_ix
+            .min(rows_len - 1);
+        let line_h = self
+            .line_list
+            .bounds_for_item(first)
+            .map(|bounds| f32::from(bounds.size.height))
+            .filter(|h| *h > 1.0)
+            .unwrap_or(self.font_px * 1.7);
+        let viewport = f32::from(self.line_list.viewport_bounds().size.height);
+        let viewport = if viewport > 1.0 { viewport } else { 480.0 };
+        let count = ((viewport / line_h.max(1.0)).ceil() as usize).max(1);
+        (first, (first + count).min(rows_len))
+    }
+
     /// 表格模式：把表头钉在列表顶上（R2-2），像 Excel 的「冻结首行」。
     ///
     /// 为什么不用「滚动到第几行再决定画不画」：gpui 的滚动只重绘列表本身，
@@ -10931,15 +11069,15 @@ impl Fcmp {
         }
     }
 
-    /// 当前视口落在文件行的哪一段（`[起, 止]`）。可见行区间来自列表自己的渲染回调
-    /// （`line_view`），不靠滚动像素除以行高 —— uniform_list 的行高在不同视图里不齐，
-    /// 用回调给的 range 才准。折叠条 / 分批条不算「看到的行」，它们是摘要，挤进来会
+    /// 当前视口落在文件行的哪一段（`[起, 止]`）。可见行区间按滚动锚点换算
+    /// （`line_view`），不靠滚动像素除以行高 —— 折行以后行高不一样，除出来是歪的。
+    /// 折叠条 / 分批条不算「看到的行」，它们是摘要，挤进来会
     /// 让视口带一下涨到整条，反而看不出实际读到哪儿。
     fn view_span(&self, rows: &[SectionRow]) -> Option<(usize, usize)> {
         if rows.is_empty() {
             return None;
         }
-        let (start, end) = self.line_view;
+        let (start, end) = self.line_view.get();
         let start = start.min(rows.len() - 1);
         let end = end.clamp(start + 1, rows.len());
         let mut top = None;
@@ -11096,7 +11234,7 @@ impl Fcmp {
                         return;
                     };
                     mover.update(cx, |this, cx| {
-                        this.line_scroll
+                        this.line_list
                             .scroll_to_item(this.item_ix(row), ScrollStrategy::Top);
                         cx.notify();
                     });
@@ -11199,12 +11337,12 @@ impl Fcmp {
                 }
                 // 滚轮向前（delta 为正）是把内容往回拉，顶部行号要减小。
                 let listed = rows.len().saturating_sub(this.list_skip.get());
-                let top = this.line_view.0 as f32;
+                let top = this.line_view.get().0 as f32;
                 let target = (top - lines)
                     .round()
                     .clamp(0.0, listed.saturating_sub(1) as f32)
                     as usize;
-                this.line_scroll.scroll_to_item(target, ScrollStrategy::Top);
+                this.line_list.scroll_to_item(target, ScrollStrategy::Top);
                 cx.stop_propagation();
                 cx.notify();
             }))
@@ -11280,7 +11418,7 @@ impl Fcmp {
             return;
         };
         self.line_focus = band.start;
-        self.line_scroll
+        self.line_list
             .scroll_to_item(self.item_ix(band.start), ScrollStrategy::Top);
         let no = rows.get(band.start).and_then(|row| match row {
             SectionRow::Line(ix) => diff.lines.get(*ix),
@@ -11447,7 +11585,7 @@ impl Fcmp {
             return;
         };
         self.line_focus = pos;
-        self.line_scroll
+        self.line_list
             .scroll_to_item(self.item_ix(pos), ScrollStrategy::Center);
         self.status = trf(format!(
             "查找「{}」· 第 {}/{} 个匹配 · 第 {} 行",
@@ -11843,7 +11981,7 @@ impl Fcmp {
         // 光标也换到书签那一侧，否则跳到了却在另一栏闪。
         self.selected_side = Some(target_side);
         self.line_focus = pos;
-        self.line_scroll
+        self.line_list
             .scroll_to_item(self.item_ix(pos), ScrollStrategy::Center);
         self.status = trf(format!(
             "书签 {which}/{} · {}第 {target} 行",
@@ -12136,7 +12274,7 @@ impl Fcmp {
             return;
         };
         self.line_focus = pos;
-        self.line_scroll
+        self.line_list
             .scroll_to_item(self.item_ix(pos), ScrollStrategy::Center);
         let at = starts
             .iter()
@@ -12250,7 +12388,7 @@ impl Fcmp {
                 .position(|row| matches!(row, SectionRow::Fold { start: at, .. } if *at == start))
             {
                 self.line_focus = pos;
-                self.line_scroll
+                self.line_list
                     .scroll_to_item(self.item_ix(pos), ScrollStrategy::Top);
             }
             cx.notify();
@@ -12272,7 +12410,7 @@ impl Fcmp {
             .position(|row| matches!(row, SectionRow::Line(at) if *at == start + shown))
         {
             self.line_focus = pos;
-            self.line_scroll
+            self.line_list
                 .scroll_to_item(self.item_ix(pos), ScrollStrategy::Top);
         }
         cx.notify();
@@ -12293,7 +12431,7 @@ impl Fcmp {
                 .position(|row| matches!(row, SectionRow::Gap { start: at, .. } if *at == start))
             {
                 self.line_focus = pos;
-                self.line_scroll
+                self.line_list
                     .scroll_to_item(self.item_ix(pos), ScrollStrategy::Top);
             }
             cx.notify();
@@ -16445,7 +16583,7 @@ impl Fcmp {
             if len > 0 {
                 self.sel = Some((0, len - 1));
                 self.line_focus = 0;
-                self.line_scroll
+                self.line_list
                     .scroll_to_item(self.item_ix(0), ScrollStrategy::Top);
                 let note = self.selection_note();
                 self.status = note.into();
@@ -18422,6 +18560,12 @@ impl Fcmp {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _event, _window, cx| this.open_lines_rules(cx)),
+                ),
+            );
+            bar = bar.child(
+                rule_toggle("wrap", tr("自动换行").to_string(), self.wrap).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| this.toggle_wrap(cx)),
                 ),
             );
             if self.current_is_html() {
@@ -21648,7 +21792,10 @@ impl Fcmp {
                 .into_any_element(),
             Some(FileView::Lines { diff, .. }) => {
                 {
-                    let rows = self.visible_rows();
+                    // 列表每项都要拿同一份行表：算一次放进缓存，逐项渲染去取，
+                    // 不然一帧里按可见行数把整份行表算上十几遍。
+                    let rows: Rc<Vec<SectionRow>> = Rc::new(self.visible_rows());
+                    self.rows_cache.replace(Some(rows.clone()));
                     if rows.is_empty() {
                         let mut empty = div()
                             .flex()
@@ -21683,6 +21830,8 @@ impl Fcmp {
                         }
                         empty.into_any_element()
                     } else {
+                        // 可见区间先算出来：概览条那条视口带照它画，页大小也照它算。
+                        self.line_view.set(self.line_span(rows.len()));
                         // 概览条贴在列表右边（竖向 minimap）：差异分布 + 点哪跳哪。
                         let strip = self.overview_strip(&rows, diff, cx);
                         // 多行选中时的整段同步条：选中一段文本 = 一个比较块，
@@ -21744,6 +21893,9 @@ impl Fcmp {
                         let (sticky, list_skip) = self.table_head(&rows, half_w, cx);
                         self.list_skip.set(list_skip);
                         let listed = rows.len().saturating_sub(list_skip);
+                        if self.line_list.item_count() != listed {
+                            self.line_list.reset(listed);
+                        }
                         div()
                         .flex()
                         .flex_col()
@@ -21812,46 +21964,46 @@ impl Fcmp {
                                             ),
                                         )
                                         .child(
-                                            uniform_list(
-                                                "lines",
-                                                listed,
+                                            list(
+                                                self.line_list.clone(),
                                                 cx.processor(
-                                                    move |this, range: Range<usize>, _window, cx| {
-                                                        let mut items =
-                                                            Vec::with_capacity(range.len());
-                                                        let rows = this.visible_rows();
-                                                        // 列表这一帧铺了哪几行 —— 概览条上那条视口带照这个画。
-                                                        // 但 gpui 每帧还会用 `0..1` 探一次行高（measure_item），
-                                                        // 那不是视口，照它记会把视口一直算成第 0 行，所以单行的那次不记。
-                                                        if range.len() > 1
-                                                            && this.line_view
-                                                                != (range.start, range.end)
+                                                    move |this, pos: usize, _window, cx| {
+                                                        let cached = this.rows_cache.borrow().clone();
+                                                        let Some(rows) = cached else {
+                                                            return div().into_any_element();
+                                                        };
+                                                        // 滚动只重画列表本身，父级不重跑：在这里顺手把
+                                                        // 可见区间刷新出来，概览条的视口带才跟得上。
+                                                        let span = this.line_span(rows.len());
+                                                        let (seen_from, seen_to) = this.line_view.get();
+                                                        // 行高是量出来的，收敛前会小幅抖动：只认起点变化和
+                                                        // 明显的终点变化，免得每帧 notify 起来停不下。
+                                                        if span.0 != seen_from
+                                                            || span.1.abs_diff(seen_to) > 2
                                                         {
-                                                            this.line_view =
-                                                                (range.start, range.end);
+                                                            this.line_view.set(span);
                                                             cx.notify();
                                                         }
                                                         if !matches!(
                                                             this.file,
                                                             Some(FileView::Lines { .. })
                                                         ) {
-                                                            return items;
+                                                            return div().into_any_element();
                                                         }
-                                                        for pos in range {
-                                                            if let Some(row) = this.row_at(
-                                                                &rows,
-                                                                pos + list_skip,
-                                                                half_w,
-                                                                cx,
-                                                            ) {
-                                                                items.push(row);
-                                                            }
-                                                        }
-                                                        items
+                                                        this.row_at(
+                                                            &rows,
+                                                            pos + list_skip,
+                                                            half_w,
+                                                            cx,
+                                                        )
+                                                        .unwrap_or_else(|| {
+                                                            div()
+                                                                .h(px(this.font_px * 1.7))
+                                                                .into_any_element()
+                                                        })
                                                     },
                                                 ),
                                             )
-                                            .track_scroll(&self.line_scroll)
                                             .flex_1()
                                             .min_h_0()
                                             .min_w_0()
@@ -23428,6 +23580,8 @@ impl Fcmp {
                     .child(div().w(px(2.0)).h(px(16.0)).bg(rgb(ACCENT)).flex_shrink_0())
                     .child(div().whitespace_nowrap().child(SharedString::from(after)))
                     .into_any_element()
+            } else if self.wrap {
+                self.wrapped_body(&text, &toks, mask.as_deref(), fg, changed_bg, cell_w)
             } else {
                 let spans: Vec<AnyElement> = pieces(&text, &toks, mask.as_deref(), fg)
                     .into_iter()
@@ -23477,6 +23631,7 @@ impl Fcmp {
                 .pr_2()
                 .font_family("Consolas")
                 .text_size(px(self.font_px))
+                .when(self.wrap, |style| style.items_start())
                 .when(is_editing, |style| style.bg(rgb(0x1c2b3f)))
                 .when(header, |style| {
                     style
@@ -23581,6 +23736,7 @@ impl Fcmp {
             .flex()
             .w(px(half_w * 2.0 + 1.0))
             .items_center()
+            .when(self.wrap, |style| style.items_start())
             .child(cell(Side::Left, left, left_bg, left_fg, left_changed))
             .child(gutter)
             .child(cell(Side::Right, right, right_bg, right_fg, right_changed));

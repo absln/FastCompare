@@ -691,6 +691,15 @@ static EN: &[(&str, &str)] = &[
     ("忽略大小写", "Ignore case"),
     ("忽略空白", "Ignore whitespace"),
     ("忽略行规则", "Ignore line rules"),
+    ("自动换行", "Wrap lines"),
+    (
+        "自动换行已打开：长行折到下一行",
+        "Wrap lines on: long lines fold onto the next row",
+    ),
+    (
+        "自动换行已关闭：长行按横向偏移看",
+        "Wrap lines off: long lines are viewed with the horizontal shift",
+    ),
     (
         "忽略行规则已清空，所有行都参与比较",
         "Line rules cleared; every line is compared again",

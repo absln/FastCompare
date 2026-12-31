@@ -27,6 +27,9 @@ pub struct Rules {
     /// 正文字号（px）：`Ctrl+滚轮` 调的档位（R7）。0 = 用默认档。
     #[serde(default)]
     pub font: u32,
+    /// 正文自动换行（R7）。
+    #[serde(default)]
+    pub wrap: bool,
     /// 对齐算法：`standard` / `myers` / `patience`，空 = 标准。
     #[serde(default)]
     pub align: String,
@@ -69,6 +72,7 @@ impl Default for Rules {
             ignore_minor: false,
             lines: String::new(),
             font: 0,
+            wrap: false,
             align: String::new(),
             context: default_context(),
             filter: String::new(),
