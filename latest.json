@@ -3,8 +3,18 @@
   "releases": [
     {
       "version": "0.2.22",
-      "date": "2026-12-31T13:03:25Z",
+      "date": "2026-12-31T13:05:16Z",
       "assets": [
+        {
+          "name": "FastCompare-0.2.22-linux-arm64.tar.gz",
+          "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.22/FastCompare-0.2.22-linux-arm64.tar.gz",
+          "digest": "sha256:52b37860ec99dc574cb9c2583f553f6b65c3797a7b08fc127ee7851c0e50a796"
+        },
+        {
+          "name": "FastCompare-0.2.22-linux-x64.tar.gz",
+          "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.22/FastCompare-0.2.22-linux-x64.tar.gz",
+          "digest": "sha256:02816f5c7ce6a728af58ce3b8de8c3b10760c8927e530f12793d0a440f2a09dc"
+        },
         {
           "name": "FastCompare-0.2.22-windows-arm64.zip",
           "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.22/FastCompare-0.2.22-windows-arm64.zip",
