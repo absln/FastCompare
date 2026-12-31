@@ -1835,6 +1835,7 @@ static EN_PATTERNS: &[(&str, &str)] = &[
         "Ignoring {} line rules: a matching line never counts as a change",
     ),
     ("行规则认不出来：{}", "Line rule not understood: {}"),
+    ("正文字号 {} px", "Text size {} px"),
     (
         "这一侧没有要保存的修改，{}还有改动：点那一栏再按 Ctrl+S",
         "Nothing to save on this side; {} still has edits — click that column, then press Ctrl+S",

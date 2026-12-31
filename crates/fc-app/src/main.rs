@@ -48,9 +48,9 @@ use std::sync::{Arc, Mutex};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, FontWeight as Weight,
-    KeyDownEvent, Keystroke, MouseButton, Pixels, ScrollStrategy, SharedString, Subscription,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowControlArea,
-    WindowOptions, div, img, px, size, uniform_list,
+    KeyDownEvent, Keystroke, MouseButton, Pixels, ScrollDelta, ScrollEvent, ScrollStrategy,
+    SharedString, Subscription, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
+    WindowControlArea, WindowOptions, div, img, px, size, uniform_list,
 };
 use highlight::{Lang, changed_mask, pieces};
 use i18n::{tr, trf, trs};
@@ -137,6 +137,10 @@ fn scan_limit() -> usize {
 const SECTION_CONTEXT: usize = 3;
 /// 工具栏可选的上下文行数，点一下换下一个。
 const CONTEXT_CHOICES: [usize; 4] = [3, 5, 10, 0];
+/// 正文字号（px）默认值与可调范围：字母以 `.text_sm()` 的 14px 为基准，行高自动跟着字走。
+const FONT_DEFAULT: f32 = 14.0;
+const FONT_MIN: f32 = 9.0;
+const FONT_MAX: f32 = 28.0;
 /// 大段相同行一次铺多少行，剩下的给一行「继续展开」。
 const FOLD_STEP: usize = 200;
 /// 目录表格的列宽：两侧半栏共用同一套数字，表头和数据行才对得上。
@@ -2191,6 +2195,8 @@ struct Fcmp {
     /// 正有文件从系统里拖在窗口上：记下指针落在哪半边，松开就放到那一侧。
     drop_side: Option<Side>,
     show_numbers: bool,
+    /// 正文字号（px）：`Ctrl+滚轮` 调的档位，随会话存（R7）。
+    font_px: f32,
     /// 分段显示：只列差异块及其上下文，中间的相同行折叠。
     sections_on: bool,
     /// 分段时差异块前后留几行相同行（3 / 5 / 10 / 0，随会话存）。
@@ -2510,6 +2516,7 @@ impl Fcmp {
             path_shift: std::rc::Rc::new(std::cell::RefCell::new([0, 0])),
             path_backup: None,
             show_numbers: true,
+            font_px: FONT_DEFAULT,
             sections_on: true,
             context: SECTION_CONTEXT,
             open_gaps: HashMap::new(),
@@ -7552,6 +7559,17 @@ impl Fcmp {
         self.ignore_lines_text = text;
     }
 
+    /// 字号档位：`step` 为 0 时回默认档；行高由字自己撑，不用另算。
+    fn zoom_font(&mut self, step: i32, cx: &mut Context<Self>) {
+        self.font_px = match step {
+            0 => FONT_DEFAULT,
+            _ => (self.font_px + step as f32).clamp(FONT_MIN, FONT_MAX),
+        };
+        self.status = trf(format!("正文字号 {} px", self.font_px.round() as u32)).into();
+        self.remember_rules();
+        cx.notify();
+    }
+
     fn open_lines_rules(&mut self, cx: &mut Context<Self>) {
         self.lines_open = true;
         cx.notify();
@@ -7621,6 +7639,7 @@ impl Fcmp {
             ignore_case: self.ignore_case,
             ignore_minor: self.ignore_minor,
             lines: self.ignore_lines_text.clone(),
+            font: self.font_px.round() as u32,
             align: match self.align {
                 Align::Standard => String::new(),
                 Align::Myers => "myers".to_string(),
@@ -7644,6 +7663,9 @@ impl Fcmp {
         self.ignore_case = rules.ignore_case;
         self.ignore_minor = rules.ignore_minor;
         self.set_ignore_lines(rules.lines.clone());
+        if rules.font > 0 {
+            self.font_px = (rules.font as f32).clamp(FONT_MIN, FONT_MAX);
+        }
         self.align = match rules.align.as_str() {
             "myers" => Align::Myers,
             "patience" => Align::Patience,
@@ -16147,6 +16169,19 @@ impl Fcmp {
         }
 
         // ---- L2 视图层 ----
+        // 正文字号（R7）：Ctrl+= / Ctrl+- 调一档，Ctrl+0 回默认；Ctrl+滚轮在列表上。
+        if keystroke.modifiers.control && !keystroke.modifiers.alt {
+            let step = match keystroke.key.as_str() {
+                "=" | "+" => Some(1),
+                "-" | "_" => Some(-1),
+                "0" => Some(0),
+                _ => None,
+            };
+            if let Some(step) = step {
+                return self.zoom_font(step, cx);
+            }
+        }
+
         // 文本视图：↑↓ 走行、PageUp/Dn 翻页、Home/End 到头，带 Shift 就是拉选区（UX-07）。
         // 网格视图自己吃方向键，所以这里只在 `Lines` 视图里接。
         if matches!(self.file, Some(FileView::Lines { .. }))
@@ -21739,6 +21774,27 @@ impl Fcmp {
                                         .flex_1()
                                         .min_h_0()
                                         .min_w_0()
+                                        // Ctrl+滚轮改字号（R7）：滚轮上放大、下缩小，其余照常滚动。
+                                        .on_scroll(cx.listener(
+                                            |this, event: &ScrollEvent, _window, cx| {
+                                                if !(event.modifiers.control
+                                                    || event.modifiers.platform)
+                                                {
+                                                    return;
+                                                }
+                                                cx.stop_propagation();
+                                                let dy = match event.delta {
+                                                    ScrollDelta::Pixels(delta) => {
+                                                        f32::from(delta.y)
+                                                    }
+                                                    ScrollDelta::Lines(delta) => delta.y,
+                                                };
+                                                if dy == 0.0 {
+                                                    return;
+                                                }
+                                                this.zoom_font(if dy > 0.0 { -1 } else { 1 }, cx);
+                                            },
+                                        ))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(
@@ -23420,7 +23476,7 @@ impl Fcmp {
                 .pl_1()
                 .pr_2()
                 .font_family("Consolas")
-                .text_sm()
+                .text_size(px(self.font_px))
                 .when(is_editing, |style| style.bg(rgb(0x1c2b3f)))
                 .when(header, |style| {
                     style
@@ -23442,7 +23498,7 @@ impl Fcmp {
                 div()
                     .w(px(12.0))
                     .flex_shrink_0()
-                    .text_xs()
+                    .text_size(px((self.font_px - 2.0).max(8.0)))
                     .text_color(rgb(ACCENT))
                     .child(if booked {
                         SharedString::from("●")
@@ -23456,7 +23512,7 @@ impl Fcmp {
                         .w(px(48.0))
                         .flex_shrink_0()
                         .text_right()
-                        .text_xs()
+                        .text_size(px((self.font_px - 2.0).max(8.0)))
                         .text_color(rgb(if override_for(side, no).is_some() {
                             0xe0b050
                         } else {

@@ -24,6 +24,9 @@ pub struct Rules {
     /// 忽略行规则原文（一行一条，`re:` 走正则）：命中的行不参与比较（R6）。
     #[serde(default)]
     pub lines: String,
+    /// 正文字号（px）：`Ctrl+滚轮` 调的档位（R7）。0 = 用默认档。
+    #[serde(default)]
+    pub font: u32,
     /// 对齐算法：`standard` / `myers` / `patience`，空 = 标准。
     #[serde(default)]
     pub align: String,
@@ -65,6 +68,7 @@ impl Default for Rules {
             ignore_case: false,
             ignore_minor: false,
             lines: String::new(),
+            font: 0,
             align: String::new(),
             context: default_context(),
             filter: String::new(),
