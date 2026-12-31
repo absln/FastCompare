@@ -130,14 +130,17 @@ FastCompareCli <left> <right> [--mode auto|text|bin]
                     [--whitespace none|trailing|all]
                     [--ignore-case] [--ignore-blank]
                     [--context N] [--json] [--stats-only] [--mapped]
+                    [--max-diffs N]
                     [--preview-adopt left|right]
 
-FastCompareCli <left> <right> --dir [--json] [--stats-only]
+FastCompareCli <left> <right> --dir [--json] [--stats-only] [--max-diffs N]
 
 FastCompareCli <left> <right> --struct [--json]   # JSON / HTML / DOCX 按路径比
 ```
 
 退出码：`0` 一致、`1` 有差异、`2` 出错，可直接用于 CI。
+
+`--max-diffs N`：数到 N 处差异就收手，剩下的不再看也不再打印；报告里会写明早停过、真实总数可能更多，退出码照旧是 `1`。CI 只关心「有没有差异」时，大目录更快出结论。
 
 文本比较默认走流式（不映射文件，1 GB 峰值 106 MB）；`--mapped` 强制旧的映射路径，用于对照基准或复核哈希碰撞这种极端情形。
 

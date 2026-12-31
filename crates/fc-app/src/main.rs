@@ -19,7 +19,9 @@
 mod apply;
 mod archive_ops;
 mod bookmarks;
+mod crashlog;
 mod dpi;
+mod draft;
 mod dropzone;
 mod edit;
 mod fileview;
@@ -3356,6 +3358,8 @@ impl Fcmp {
                     .timer(std::time::Duration::from_secs(2))
                     .await;
                 let tick = this.update(cx, |this, cx| {
+                    // 有未保存的改动就顺手记进草稿，崩了也丢不了（R8）。
+                    this.remember_draft();
                     if this.session.is_none() || this.busy {
                         return false;
                     }
@@ -3384,6 +3388,7 @@ impl Fcmp {
 
     /// 把「上次比较 + 标签页 + 会话列表」写回磁盘。
     fn persist(&self) {
+        self.remember_draft();
         let tabs: Vec<store::TabRec> = self
             .tabs
             .iter()
@@ -6385,8 +6390,19 @@ impl Fcmp {
         };
         let left = side_of(&session.left_label);
         let right = side_of(&session.right_label);
+        // 上次在这一份上崩过：磁盘没变就把草稿放回来（R8）。
+        let restored = (self.overrides.is_empty())
+            .then(|| self.draft_paths(&rel))
+            .flatten()
+            .and_then(|(left, right)| draft::load(&left, &right));
+        if let Some(edits) = restored.clone() {
+            self.overrides = edits;
+        }
         let overrides = self.overrides.clone();
-        self.status = trf(format!("读取 {rel} …")).into();
+        self.status = match &restored {
+            Some(edits) => trf(format!("已恢复上次未保存的改动（{} 处）", edits.len())).into(),
+            None => trf(format!("读取 {rel} …")).into(),
+        };
         self.file = None;
         // 换了文件，上一张热力图作废。
         self.heat = None;
@@ -9943,6 +9959,7 @@ impl Fcmp {
                     self.line_edit = None;
                 }
                 self.sync_pending = None;
+                self.remember_draft();
                 self.refresh_edited(cx);
                 self.status = trf(format!("已保存（{} {} 行）", name, count)).into();
                 cx.notify();
@@ -9965,6 +9982,7 @@ impl Fcmp {
         }
         let grid = self.has_grid_edits();
         self.overrides.clear();
+        self.remember_draft();
         self.grid_bytes = [None, None];
         self.clear_edit_history();
         self.line_edit = None;
@@ -14015,6 +14033,28 @@ impl Fcmp {
             Side::Left => PathBuf::from(&session.left_label),
             Side::Right => PathBuf::from(&session.right_label),
         })
+    }
+
+    /// 这一份文件在磁盘上的两侧真身；归档成员、单侧缺失都没有可直接落盘的路径，
+    /// 也就不记草稿。
+    fn draft_paths(&self, rel: &str) -> Option<(PathBuf, PathBuf)> {
+        let pick = |side: Side| {
+            let base = self.base(side)?;
+            let path = if base.is_file() { base } else { base.join(rel) };
+            path.is_file().then_some(path)
+        };
+        Some((pick(Side::Left)?, pick(Side::Right)?))
+    }
+
+    /// 把当前这一份的未保存改动记进草稿，两侧都干净就顺手删掉旧草稿（R8）。
+    fn remember_draft(&self) {
+        let Some(rel) = self.selected.as_deref() else {
+            return;
+        };
+        let Some((left, right)) = self.draft_paths(rel) else {
+            return;
+        };
+        draft::save(&left, &right, &self.overrides);
     }
 
     /// 当前会话里有一侧是归档文件：里面的成员没有可直接重读的磁盘路径，
@@ -25424,6 +25464,16 @@ fn main() {
     // Must happen before any window exists, or the layout is drawn at monitor
     // scale inside a window that was sized for unaware pixels.
     dpi::enable_per_monitor();
+    // 崩了要留痕：「关于」页能打开那个目录，排障不用只靠截图（R9）。
+    crashlog::install();
+    crashlog::note(&format!(
+        "启动 {}（{}）",
+        update::APP_VERSION,
+        std::env::current_exe()
+            .map(|exe| exe.display().to_string())
+            .unwrap_or_default()
+    ));
+    draft::prune(14);
     debug_event(&format!(
         "--- start {:?}",
         std::env::args().skip(1).collect::<Vec<_>>()

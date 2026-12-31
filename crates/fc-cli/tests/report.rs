@@ -34,6 +34,56 @@ fn run(args: &[&str]) -> String {
 }
 
 #[test]
+fn max_diffs_stops_after_the_first_block_and_says_so() {
+    let dir = tmpdir("max-diffs");
+    let (left, right) = text_pair(&dir);
+    // 三处独立差异（b / d / f 各换一句，中间隔着相同的行），早停到 1 处就收手。
+    fs::write(&left, "a\nb\nc\nd\ne\nf\n").unwrap();
+    fs::write(&right, "a\nB\nc\nD\ne\nF\n").unwrap();
+    let text = run(&[
+        "--max-diffs",
+        "1",
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+    ]);
+
+    assert!(text.contains("-b"), "第一处差异照常打出来：{text}");
+    assert!(!text.contains("\n-d\n"), "第二处以后不再打印：{text}");
+    assert!(
+        text.contains("stopped early at --max-diffs"),
+        "报告要标注早停过：{text}"
+    );
+    assert!(
+        text.contains("3 changed block"),
+        "总数照旧是整份文件的：{text}"
+    );
+}
+
+#[test]
+fn dir_max_diffs_stops_counting_and_flags_the_report() {
+    let dir = tmpdir("dir-max-diffs");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    fs::create_dir_all(&left).unwrap();
+    fs::create_dir_all(&right).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(left.join(name), "one\n").unwrap();
+        fs::write(right.join(name), "two\n").unwrap();
+    }
+    let text = run(&[
+        "--dir",
+        "--max-diffs",
+        "1",
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+    ]);
+    assert!(
+        text.contains("stopped early at --max-diffs"),
+        "目录报告要标注早停：{text}"
+    );
+}
+
+#[test]
 fn csv_report_lists_changed_lines_only() {
     let dir = tmpdir("txt-csv");
     let (left, right) = text_pair(&dir);
