@@ -50,6 +50,7 @@ pub use dircmp::{
 };
 pub use dirdiff::{
     ContentMode, DirEntry, DirOptions, DirReport, DirStats, Status as DirStatus, compare_dirs,
+    compare_dirs_limited,
 };
 pub use error::{Error, Result};
 pub use hexdiff::{DiffRuns, HexCell, HexRow, HexSummary};

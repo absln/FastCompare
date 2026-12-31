@@ -61,6 +61,25 @@ pub fn fmt_mtime(ms: i64) -> String {
     }
 }
 
+/// 秒级时间戳 → `2026-12-09 18:40:05`，日志这类要精确到秒的地方用。
+pub fn clock(secs: i64) -> String {
+    match chrono::DateTime::from_timestamp(secs, 0) {
+        Some(at) => at
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string(),
+        None => String::new(),
+    }
+}
+
+/// 当前 epoch 秒。
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|dur| dur.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// 本机日期分组名：今天 / 昨天 / `2026-12-13`。`secs` 与 `now` 都是 epoch 秒。
 ///
 /// 会话列表按天分桶用这个，跨时区/夏令时交给 chrono 的本地时区算，不做手工 ±86400。

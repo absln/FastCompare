@@ -14,7 +14,7 @@ use crate::i18n::trf;
 ///
 /// 行号是**当时的视图行号**（0 基、右开）。同一侧的若干次替换按记录顺序回放就能
 /// 复现当时看到的内容，所以「同步 → 再同步」可以一层层叠在内存里。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Splice {
     pub at: usize,
     pub until: usize,
@@ -26,7 +26,7 @@ pub struct Splice {
 /// 两种改法可以并存：先按行号换单行（`left` / `right`，行号对着磁盘原文件），
 /// 再按顺序回放整段替换（`*_splices`）。一旦某一侧有了整段替换，之后这一侧的
 /// 单行改动都记成一行的整段替换，行号才不会错位。
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Overrides {
     pub left: BTreeMap<usize, String>,
     pub right: BTreeMap<usize, String>,

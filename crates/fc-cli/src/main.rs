@@ -107,6 +107,11 @@ struct Cli {
     #[arg(long)]
     precision: Option<u32>,
 
+    /// Stop as soon as this many differences are found. The exit code still says
+    /// "differs", the report notes it stopped early and the real total may be larger
+    #[arg(long, value_name = "N")]
+    max_diffs: Option<usize>,
+
     /// Read-only preview: list what "make the right like the left" (or the other
     /// way round) would change, without writing anything
     #[arg(long, value_enum)]
@@ -185,6 +190,12 @@ fn main() -> ExitCode {
 
 fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if cli.max_diffs == Some(0) {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--max-diffs 至少是 1",
+        )));
+    }
     if cli.dir {
         return dir_report(&cli);
     }
@@ -247,13 +258,33 @@ fn diff_opts(cli: &Cli) -> Result<DiffOptions, Box<dyn std::error::Error>> {
     })
 }
 
+/// `--max-diffs N`：只留前 N 处差异，后面的不再打印；统计照旧是整份文件的。
+fn cap_diff(diff: &mut DiffResult, max: Option<usize>) -> bool {
+    let Some(max) = max else {
+        return false;
+    };
+    let mut seen = 0usize;
+    for (ix, hunk) in diff.hunks.iter().enumerate() {
+        if hunk.tag == Tag::Equal {
+            continue;
+        }
+        seen += 1;
+        if seen > max {
+            diff.hunks.truncate(ix);
+            return true;
+        }
+    }
+    false
+}
+
 fn text_report(
     cli: &Cli,
     left: &TextFile,
     right: &TextFile,
     opts: &DiffOptions,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let diff = diff_files(left, right, opts);
+    let mut diff = diff_files(left, right, opts);
+    let stopped = cap_diff(&mut diff, cli.max_diffs);
     let ending = FinalNewline::of(left, right);
     let format = cli.format();
 
@@ -304,6 +335,9 @@ fn text_report(
             )?;
         }
     }
+    if stopped && format == ReportArg::Text {
+        println!("stopped early at --max-diffs: the real total may be larger");
+    }
 
     Ok(exit_code(diff.stats.hunks, ending.differs()))
 }
@@ -315,7 +349,8 @@ fn text_report_streamed(
     left: &Scan,
     right: &Scan,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let diff = streamdiff::diff_scans(left, right);
+    let mut diff = streamdiff::diff_scans(left, right);
+    let stopped = cap_diff(&mut diff, cli.max_diffs);
     let ending = FinalNewline::of_paths(&left.path, &right.path);
     let format = cli.format();
 
@@ -367,6 +402,9 @@ fn text_report_streamed(
                 cli.context,
             )?;
         }
+    }
+    if stopped && format == ReportArg::Text {
+        println!("stopped early at --max-diffs: the real total may be larger");
     }
 
     Ok(exit_code(diff.stats.hunks, ending.differs()))
@@ -1459,7 +1497,12 @@ fn load_tables(
 fn dir_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     // 跟界面的默认规则一致：智能档 —— Word 比正文、Excel 比单元格、文本折 BOM/CRLF，
     // 其余逐字节。目录扫描只把「疑似差异」挑出来，结论由这条规则定。
-    let mut report = fc_core::compare_dirs(&cli.left, &cli.right, &fc_core::DirOptions::smart())?;
+    let mut report = fc_core::compare_dirs_limited(
+        &cli.left,
+        &cli.right,
+        &fc_core::DirOptions::smart(),
+        cli.max_diffs,
+    )?;
     // 大小不同 ≠ 内容不同：同一份文本一侧带 UTF-8 BOM、或 CRLF 与 LF 混用，字节数会差几个。
     // 归档等没有本地路径的来源走不到智能档，这里按文本口径再复核一遍兜底。
     for entry in &mut report.entries {
@@ -1545,6 +1588,9 @@ fn dir_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             );
             if report.truncated {
                 println!("entries truncated at the safety limit");
+            }
+            if report.stopped_early {
+                println!("stopped early at --max-diffs: the real total may be larger");
             }
         }
     }

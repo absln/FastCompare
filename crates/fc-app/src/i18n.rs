@@ -1448,6 +1448,9 @@ static EN: &[(&str, &str)] = &[
     ("已装好，正在重启…", "Installed, restarting…"),
     ("重试", "Retry"),
     ("软件更新", "Software Update"),
+    ("诊断日志", "Diagnostics"),
+    ("打开日志目录", "Open log folder"),
+    ("已打开日志目录", "Opened the log folder"),
     ("请求线程意外退出", "The request thread exited unexpectedly"),
     ("目录", "Folder"),
     ("没有可撤销的操作", "Nothing to undo"),
@@ -1472,6 +1475,10 @@ static EN: &[(&str, &str)] = &[
 /// 带变量的中文句子 → 英文句子骨架（整句里 `{}` 是变量位，英文里用 `{0}`、`{1}`…）。
 static EN_PATTERNS: &[(&str, &str)] = &[
     ("检查失败：{}", "Check failed: {}"),
+    (
+        "已恢复上次未保存的改动（{} 处）",
+        "Restored the edits left unsaved last time ({} places)",
+    ),
     (
         "（右图 {}×{} 已缩放到 {}×{}）",
         " (right image {}×{} scaled to {}×{})",

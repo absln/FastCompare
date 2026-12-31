@@ -919,6 +919,46 @@ impl Fcmp {
                             }),
                     ),
             )
+            .child(cfg_section(trs("诊断日志")))
+            .child(
+                cfg_card().child(
+                    div()
+                        .id("cfg-logdir")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py(px(9.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(BG)))
+                        .child(div().text_sm().text_color(rgb(DIM)).child("▤"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(FG))
+                                .child(trs("打开日志目录")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(rgb(DIM))
+                                .child(SharedString::from(
+                                    crate::crashlog::dir().display().to_string(),
+                                )),
+                        )
+                        .child(div().text_sm().text_color(rgb(DIM)).child("›"))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            let dir = crate::crashlog::dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            cx.reveal_path(&dir);
+                            this.status = tr("已打开日志目录").into();
+                            cx.notify();
+                        })),
+                ),
+            )
             .child(cfg_section(trs("软件更新")))
             .child(
                 cfg_card()

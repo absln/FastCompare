@@ -150,6 +150,8 @@ pub struct DirReport {
     pub stats: DirStats,
     pub elapsed_ms: u128,
     pub truncated: bool,
+    /// 差异已到 `--max-diffs` 的上限，后面的没再看：总数可能更多。
+    pub stopped_early: bool,
     pub errors: usize,
     pub left_label: String,
     pub right_label: String,
@@ -304,9 +306,19 @@ pub fn open_source(path: &Path) -> std::io::Result<Box<dyn Source>> {
 }
 
 pub fn compare_dirs(left: &Path, right: &Path, opts: &DirOptions) -> std::io::Result<DirReport> {
+    compare_dirs_limited(left, right, opts, None)
+}
+
+/// 同上，但找到 `max_diffs` 处差异就不再往下看（CLI `--max-diffs`）。
+pub fn compare_dirs_limited(
+    left: &Path,
+    right: &Path,
+    opts: &DirOptions,
+    max_diffs: Option<usize>,
+) -> std::io::Result<DirReport> {
     let mut left_source = open_source(left)?;
     let mut right_source = open_source(right)?;
-    compare_sources(&mut *left_source, &mut *right_source, opts)
+    compare_sources_limited(&mut *left_source, &mut *right_source, opts, max_diffs)
 }
 
 pub fn compare_sources(
@@ -314,12 +326,22 @@ pub fn compare_sources(
     right: &mut dyn Source,
     opts: &DirOptions,
 ) -> std::io::Result<DirReport> {
+    compare_sources_limited(left, right, opts, None)
+}
+
+pub fn compare_sources_limited(
+    left: &mut dyn Source,
+    right: &mut dyn Source,
+    opts: &DirOptions,
+    max_diffs: Option<usize>,
+) -> std::io::Result<DirReport> {
     let started = Instant::now();
     let left_manifest = left.scan()?;
     let right_manifest = right.scan()?;
 
     let mut builder = Builder {
         opts: *opts,
+        max_diffs,
         left,
         right,
         left_map: HashMap::new(),
@@ -329,6 +351,7 @@ pub fn compare_sources(
         entries: Vec::new(),
         stats: DirStats::default(),
         truncated: false,
+        stopped: false,
     };
     builder.index(left_manifest, true);
     builder.index(right_manifest, false);
@@ -339,6 +362,7 @@ pub fn compare_sources(
         stats: builder.stats,
         elapsed_ms: started.elapsed().as_millis(),
         truncated: builder.truncated,
+        stopped_early: builder.stopped,
         errors: 0,
         left_label: builder.left.label(),
         right_label: builder.right.label(),
@@ -350,6 +374,8 @@ type Meta = (bool, u64, Option<i64>);
 
 struct Builder<'a> {
     opts: DirOptions,
+    /// 差异数到这么多就停；`None` 是看完全部。
+    max_diffs: Option<usize>,
     left: &'a mut dyn Source,
     right: &'a mut dyn Source,
     left_map: HashMap<String, Meta>,
@@ -359,9 +385,18 @@ struct Builder<'a> {
     entries: Vec<DirEntry>,
     stats: DirStats,
     truncated: bool,
+    /// `--max-diffs` 到数了：剩下的不再看。
+    stopped: bool,
 }
 
 impl<'a> Builder<'a> {
+    /// 差异（不同 / 只在左侧 / 只在右侧）数到 `max_diffs` 了吗。
+    fn at_cap(&self) -> bool {
+        self.max_diffs.is_some_and(|max| {
+            self.stats.different + self.stats.left_only + self.stats.right_only >= max
+        })
+    }
+
     fn index(&mut self, manifest: Vec<ManifestEntry>, left: bool) {
         let (map, children) = if left {
             (&mut self.left_map, &mut self.left_children)
@@ -385,6 +420,9 @@ impl<'a> Builder<'a> {
     }
 
     fn walk(&mut self, parent: &str, depth: usize) -> (bool, usize) {
+        if self.stopped {
+            return (false, 0);
+        }
         if self.truncated || self.entries.len() >= MAX_ENTRIES {
             self.truncated = true;
             return (false, 0);
@@ -406,6 +444,9 @@ impl<'a> Builder<'a> {
         let mut same_count = 0usize;
 
         for rel in names.into_keys() {
+            if self.stopped {
+                break;
+            }
             let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
             if self.opts.ignore_git && name == ".git" {
                 continue;
@@ -548,6 +589,9 @@ impl<'a> Builder<'a> {
                     all_same = false;
                 }
                 (None, None) => {}
+            }
+            if self.at_cap() {
+                self.stopped = true;
             }
         }
 
