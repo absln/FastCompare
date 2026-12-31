@@ -6,7 +6,9 @@ use fc_core::diff::{DiffOptions, DiffResult, Tag, WsPolicy, diff_files};
 use fc_core::hexdiff::{self, HexCell};
 use fc_core::report::{Lines, csv_quote, html_escape, html_row, html_shell as html_head};
 use fc_core::streamdiff::{self, LineReader, Pair, Scan};
-use fc_core::{DirStatus, Error, FileInfo, FinalNewline, Mode, TextFile, TextReport, binary};
+use fc_core::{
+    DirStatus, Error, FileInfo, FinalNewline, LineMatcher, Mode, TextFile, TextReport, binary,
+};
 #[derive(Parser, Debug)]
 #[command(
     name = "fcmp",
@@ -34,6 +36,11 @@ struct Cli {
     /// Ignore blank lines (diff -B style)
     #[arg(long)]
     ignore_blank: bool,
+
+    /// Lines matching this rule count as equal, and so never show up as a change.
+    /// `;` separated; `re:` prefix goes regex, otherwise `*` / `?` wildcard
+    #[arg(long, value_name = "RULE")]
+    ignore_lines: Option<String>,
 
     /// Context lines around each change
     #[arg(long, default_value_t = 3)]
@@ -187,11 +194,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     if cli.table {
         return table_report(&cli);
     }
-    let opts = DiffOptions {
-        ws: cli.whitespace.into(),
-        ignore_case: cli.ignore_case,
-        ignore_blank: cli.ignore_blank,
-    };
+    let opts = diff_opts(&cli)?;
     let mode: Mode = cli.mode.into();
 
     if mode == Mode::Binary || cli.hex {
@@ -221,6 +224,27 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
         (Err(err), _) | (_, Err(err)) => Err(Box::new(err)),
     }
+}
+
+/// 文本比较规则；`--ignore-lines` 的规则表在这里编译一次。
+fn diff_opts(cli: &Cli) -> Result<DiffOptions, Box<dyn std::error::Error>> {
+    let rules = match cli.ignore_lines.as_deref() {
+        Some(text) => Some(LineMatcher::parse(&text.replace(';', "\n")).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("--ignore-lines 认不出来：{err}"),
+            )
+        })?),
+        None => None,
+    };
+    Ok(DiffOptions {
+        ws: cli.whitespace.into(),
+        ignore_case: cli.ignore_case,
+        ignore_blank: cli.ignore_blank,
+        ignore_lines: rules
+            .filter(|rules| !rules.is_empty())
+            .map(std::sync::Arc::new),
+    })
 }
 
 fn text_report(
@@ -298,11 +322,7 @@ fn text_report_streamed(
     // 走流式管线时也一样：`--preview-adopt` 只列要改哪几处，不写盘。
     if let Some(side) = cli.preview_adopt {
         // 流式路径不接 `opts`，口径按命令行现算一份，只用于这一段提示。
-        let opts = DiffOptions {
-            ws: cli.whitespace.into(),
-            ignore_case: cli.ignore_case,
-            ignore_blank: cli.ignore_blank,
-        };
+        let opts = diff_opts(cli)?;
         print_adopt_preview_streamed(cli, left, right, &opts, &diff, side);
         return Ok(exit_code(diff.stats.hunks, ending.differs()));
     }
@@ -665,6 +685,9 @@ fn describe_opts(opts: &DiffOptions) -> String {
     }
     if opts.ignore_blank {
         parts.push("忽略空行".to_string());
+    }
+    if let Some(rules) = &opts.ignore_lines {
+        parts.push(format!("忽略 {} 条行规则", rules.len()));
     }
     parts.join(" · ")
 }

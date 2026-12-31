@@ -20,6 +20,8 @@ crc32fast = "1"
 # 目录扫描清单的磁盘缓存：bincode 比 JSON 省一个数量级，读 4 万项在 10 ms 级。
 bincode = "1"
 sha2 = "0.10"
+# 忽略行规则的 `re:` 口径；cargo 里本来就有（dev 依赖传递），直接引不增体积。
+regex = "1"
 thiserror = "2"
 zip = { version = "2", default-features = false, features = ["deflate", "deflate64"] }
 sevenz-rust = "0.6.1"

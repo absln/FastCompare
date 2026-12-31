@@ -103,6 +103,47 @@ fn ignore_case_option() {
 }
 
 #[test]
+fn ignore_line_rules_make_matching_lines_equal() {
+    use std::sync::Arc;
+    let left = ["header", "-- 生成时间 1", "body", "id=41"];
+    let right = ["header", "-- 生成时间 2", "body", "id=42"];
+    assert_eq!(
+        diff_slices(&left, &right, &DiffOptions::default())
+            .stats
+            .hunks,
+        2
+    );
+    let rules = Arc::new(fc_core::LineMatcher::parse("-- *\nre:^id=\\d+$").unwrap());
+    let quiet = diff_slices(
+        &left,
+        &right,
+        &DiffOptions {
+            ignore_lines: Some(rules),
+            ..Default::default()
+        },
+    );
+    assert_eq!(quiet.stats.hunks, 0, "命中行规则的行不算差异");
+    assert_eq!(quiet.stats.added + quiet.stats.removed, 0);
+}
+
+#[test]
+fn ignore_line_rules_leave_unmatched_lines_alone() {
+    use std::sync::Arc;
+    let left = ["keep", "-- 旧"];
+    let right = ["keep", "changed"];
+    let rules = Arc::new(fc_core::LineMatcher::parse("-- *").unwrap());
+    let diff = diff_slices(
+        &left,
+        &right,
+        &DiffOptions {
+            ignore_lines: Some(rules),
+            ..Default::default()
+        },
+    );
+    assert_eq!(diff.stats.hunks, 1, "另一侧对不上的行仍然报出来");
+}
+
+#[test]
 fn ignore_blank_lines() {
     let left = ["a", "", "b"];
     let right = ["a", "", "", "b"];

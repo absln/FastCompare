@@ -690,6 +690,28 @@ static EN: &[(&str, &str)] = &[
     ("忽略次要差异", "Ignore minor differences"),
     ("忽略大小写", "Ignore case"),
     ("忽略空白", "Ignore whitespace"),
+    ("忽略行规则", "Ignore line rules"),
+    (
+        "忽略行规则已清空，所有行都参与比较",
+        "Line rules cleared; every line is compared again",
+    ),
+    (
+        "忽略行规则：命中的行整行不参与比较",
+        "Ignore line rules: a matching line never counts as a change",
+    ),
+    ("按这套规则重比", "Recompare with these rules"),
+    (
+        "一行一条 · `re:` 开头按正则 · 其余按通配（`*`、`?`）",
+        "One rule per line · `re:` prefix for regex · otherwise wildcard (`*`, `?`)",
+    ),
+    (
+        "一行一条，例如 -- * 或 re:^\\s*//",
+        "One per line, e.g. -- * or re:^\\s*//",
+    ),
+    (
+        "回车应用 · Esc 关闭 · 一行一条，`#` 开头当注释",
+        "Enter applies · Esc closes · one rule per line, `#` starts a comment",
+    ),
     (
         "换焦点侧（决定 F2 编辑哪一栏）",
         "Switch focus side (decides which column F2 edits)",
@@ -1807,6 +1829,16 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ),
     ("，忽略 {} 列", ", {} columns ignored"),
     (" · 忽略 {} 列", " · {} columns ignored"),
+    ("忽略行 {}", "Ignore lines {}"),
+    (
+        "忽略 {} 条行规则：命中的行整行不参与比较",
+        "Ignoring {} line rules: a matching line never counts as a change",
+    ),
+    ("行规则认不出来：{}", "Line rule not understood: {}"),
+    (
+        "这一侧没有要保存的修改，{}还有改动：点那一栏再按 Ctrl+S",
+        "Nothing to save on this side; {} still has edits — click that column, then press Ctrl+S",
+    ),
     ("，按 {} 位小数判等", ", equal at {} decimals"),
     (" · {} 位小数判等", " · equal at {} decimals"),
     (

@@ -856,6 +856,15 @@ enum Side {
     Right,
 }
 
+impl Side {
+    fn flip(self) -> Self {
+        match self {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        }
+    }
+}
+
 /// 正在就地编辑的那一行：哪一侧、哪个差异行、缓冲区与光标。
 #[derive(Clone, Debug)]
 struct LineEdit {
@@ -1949,6 +1958,12 @@ struct Fcmp {
     /// 会被配成同一行、标成浅色的次要差异。
     ignore_ws: bool,
     ignore_case: bool,
+    /// 忽略行规则（R6）：命中的行整行不参与比较。`ignore_lines_text` 是界面上那份原文，
+    /// `ignore_lines` 是编译好的规则表，两边同步。
+    ignore_lines_text: String,
+    ignore_lines: Option<std::sync::Arc<fc_core::LineMatcher>>,
+    /// 忽略行规则弹层开着没有。
+    lines_open: bool,
     /// 把次要差异当普通相同行（BC 的「忽略不重要差异」）。
     ignore_minor: bool,
     /// HTML 按内容比（O6）：开了就把 .html/.htm 摊成纯文本再逐行比，
@@ -2377,6 +2392,9 @@ impl Fcmp {
             align: Align::Standard,
             ignore_ws: false,
             ignore_case: false,
+            ignore_lines_text: String::new(),
+            ignore_lines: None,
+            lines_open: false,
             ignore_minor: std::env::var("FCMP_DEBUG_IGNORE_MINOR").is_ok(),
             html_text: false,
             table_mode: false,
@@ -4772,6 +4790,120 @@ impl Fcmp {
             .into_any_element()
     }
 
+    /// 忽略行规则弹层（R6）：一行一条，回车应用、Esc 关掉。
+    fn lines_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let empty = self.ignore_lines_text.is_empty();
+        let shown = if empty {
+            tr("一行一条，例如 -- * 或 re:^\\s*//").to_string()
+        } else {
+            self.ignore_lines_text.clone()
+        };
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(gpui::black().opacity(0.45))
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(110.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, window, cx| {
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(560.0))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(ACCENT))
+                    .bg(rgb(PANEL))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(FG))
+                            .child(tr("忽略行规则：命中的行整行不参与比较")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(tr("一行一条 · `re:` 开头按正则 · 其余按通配（`*`、`?`）")),
+                    )
+                    .child(
+                        div()
+                            .min_h(px(72.0))
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(ACCENT))
+                            .bg(rgb(FIELD))
+                            .text_sm()
+                            .text_color(rgb(if empty { DIM } else { FG }))
+                            .child(SharedString::from(shown)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("lines-apply")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(ACCENT))
+                                    .text_sm()
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .child(tr("按这套规则重比"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            this.commit_lines_rules(cx)
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("lines-cancel")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .text_sm()
+                                    .text_color(rgb(DIM))
+                                    .cursor_pointer()
+                                    .child(tr("取消"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            this.lines_open = false;
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(tr("回车应用 · Esc 关闭 · 一行一条，`#` 开头当注释")),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// 表格设置弹层（O5）：主键列和数值容差，回车确认、Tab 换字段、Esc 关掉。
     fn table_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
         let field = |label: &str,
@@ -7159,6 +7291,7 @@ impl Fcmp {
             },
             ignore_case: self.ignore_case,
             ignore_blank: false,
+            ignore_lines: self.ignore_lines.clone(),
         }
     }
 
@@ -7410,6 +7543,42 @@ impl Fcmp {
         self.recompare_current(cx);
     }
 
+    /// 换一份忽略行规则：解析不出来就只留原文、规则不生效（重比前不会静默改口径）。
+    fn set_ignore_lines(&mut self, text: String) {
+        self.ignore_lines = fc_core::LineMatcher::parse(&text)
+            .ok()
+            .filter(|rules| !rules.is_empty())
+            .map(std::sync::Arc::new);
+        self.ignore_lines_text = text;
+    }
+
+    fn open_lines_rules(&mut self, cx: &mut Context<Self>) {
+        self.lines_open = true;
+        cx.notify();
+    }
+
+    /// 提交忽略行规则：认不出来就把弹层留着、把错说清楚，别按半套规则去比。
+    fn commit_lines_rules(&mut self, cx: &mut Context<Self>) {
+        match fc_core::LineMatcher::parse(&self.ignore_lines_text) {
+            Ok(rules) => {
+                let count = rules.len();
+                self.ignore_lines = (!rules.is_empty()).then(|| std::sync::Arc::new(rules));
+                self.lines_open = false;
+                self.status = if count == 0 {
+                    tr("忽略行规则已清空，所有行都参与比较").into()
+                } else {
+                    trf(format!("忽略 {count} 条行规则：命中的行整行不参与比较")).into()
+                };
+                self.remember_rules();
+                self.recompare_current(cx);
+            }
+            Err(err) => {
+                self.status = trf(format!("行规则认不出来：{err}")).into();
+                cx.notify();
+            }
+        }
+    }
+
     /// 打开时次要差异按相同处理：摘要、目录筛选、「仅差异」、概览条一起换口径，
     /// 不只是换个颜色（BUG-03）。
     fn toggle_ignore_minor(&mut self, cx: &mut Context<Self>) {
@@ -7451,6 +7620,7 @@ impl Fcmp {
             ignore_ws: self.ignore_ws,
             ignore_case: self.ignore_case,
             ignore_minor: self.ignore_minor,
+            lines: self.ignore_lines_text.clone(),
             align: match self.align {
                 Align::Standard => String::new(),
                 Align::Myers => "myers".to_string(),
@@ -7473,6 +7643,7 @@ impl Fcmp {
         self.ignore_ws = rules.ignore_ws;
         self.ignore_case = rules.ignore_case;
         self.ignore_minor = rules.ignore_minor;
+        self.set_ignore_lines(rules.lines.clone());
         self.align = match rules.align.as_str() {
             "myers" => Align::Myers,
             "patience" => Align::Patience,
@@ -9559,7 +9730,17 @@ impl Fcmp {
         }
         let side = self.current_side();
         if !self.overrides.has_side(side) {
-            self.status = tr("这一侧没有要保存的修改").into();
+            // 选中的这一侧没改动、另一侧有：别只说「没有要保存的修改」，
+            // 不然看着满屏改动却按不动 Ctrl+S，会以为保存坏了。
+            self.status = if self.overrides.has_side(side.flip()) {
+                trf(format!(
+                    "这一侧没有要保存的修改，{}还有改动：点那一栏再按 Ctrl+S",
+                    side_label(side.flip())
+                ))
+                .into()
+            } else {
+                tr("这一侧没有要保存的修改").into()
+            };
             cx.notify();
             return;
         }
@@ -15665,6 +15846,32 @@ impl Fcmp {
             return;
         }
 
+        // 忽略行规则弹层：回车应用（换行用 Ctrl+回车）、Esc 关掉。
+        if self.lines_open {
+            match keystroke.key.as_str() {
+                "escape" => {
+                    self.lines_open = false;
+                    cx.notify();
+                }
+                "enter" if keystroke.modifiers.control => {
+                    self.ignore_lines_text.push('\n');
+                    cx.notify();
+                }
+                "enter" => self.commit_lines_rules(cx),
+                "backspace" => {
+                    self.ignore_lines_text.pop();
+                    cx.notify();
+                }
+                _ => {
+                    if let Some(text) = typed_text(keystroke) {
+                        self.ignore_lines_text.push_str(&text);
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+
         // 表格设置弹层：Tab 换一格、回车重比、Esc 关掉。
         if self.table_open {
             match keystroke.key.as_str() {
@@ -18166,6 +18373,20 @@ impl Fcmp {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _event, _window, cx| this.toggle_ignore_minor(cx)),
+                ),
+            );
+            bar = bar.child(
+                rule_toggle(
+                    "ignore-lines",
+                    match &self.ignore_lines {
+                        Some(rules) => trf(format!("忽略行 {}", rules.len())),
+                        None => tr("忽略行规则").to_string(),
+                    },
+                    self.ignore_lines.is_some(),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| this.open_lines_rules(cx)),
                 ),
             );
             if self.current_is_html() {
@@ -23407,15 +23628,17 @@ impl Fcmp {
             MouseButton::Left,
             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 let x = f32::from(event.position.x);
-                let half = f32::from(window.viewport_size().width) / 2.0;
+                let viewport_w = f32::from(window.viewport_size().width);
                 // 中缝判定：坐标交给和渲染同一个 `DiffGeom`（含 320 / 240 两个下限），
                 // 窄窗口下才不算歪。落在缝里就只认箭头，不再「顺便选中这一行」——
                 // 中缝是按钮区，不是文本区。
-                let geom = DiffGeom::new(f32::from(window.viewport_size().width));
+                let geom = DiffGeom::new(viewport_w);
                 let n_slots = chips.len() + one_sided.is_some() as usize;
                 let slot_hit = geom.slot(x, n_slots);
                 if let Some(slot) = slot_hit {
-                    debug_event(&format!("gutter-hit pos={pos} x={x} n={n_slots} slot={slot}"));
+                    debug_event(&format!(
+                        "gutter-hit pos={pos} x={x} n={n_slots} slot={slot}"
+                    ));
                     // 选了行时中缝归选区那一对药丸管，不再响应段首 / 删行（它们也已经藏起来了）。
                     if this.sel.is_some() {
                         return;
@@ -23427,12 +23650,13 @@ impl Fcmp {
                     } else if let Some((ix, held)) = one_sided {
                         this.delete_run(ix, held, cx);
                     }
-                }
-                // 落在中缝里（含留白）都不归左右栏选行。
-                if slot_hit.is_some() {
                     return;
                 }
-                let side = if x < half { Side::Left } else { Side::Right };
+                // 左右栏的分界按渲染宽度算（`cell_w` + 中缝），不是窗口对半：
+                // 中缝有 52 px，按对半算会把左栏右侧那截当成右栏。
+                let Some(side) = pane_side(x, viewport_w) else {
+                    return;
+                };
                 // Shift+点：从当前行（或已有选区的起点）拉到这一行（UX-07）。
                 if event.modifiers.shift {
                     let anchor = this.sel.map(|(a, _)| a).unwrap_or(this.line_focus);
@@ -23472,8 +23696,9 @@ impl Fcmp {
                     return;
                 }
                 let x = f32::from(event.position.x);
-                let half = f32::from(window.viewport_size().width) / 2.0;
-                let side = if x < half { Side::Left } else { Side::Right };
+                let Some(side) = pane_side(x, f32::from(window.viewport_size().width)) else {
+                    return;
+                };
                 let ix = if side == Side::Left {
                     left_ix
                 } else {
@@ -23511,8 +23736,9 @@ impl Fcmp {
             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 let x = f32::from(event.position.x);
                 let y = f32::from(event.position.y);
-                let half = f32::from(window.viewport_size().width) / 2.0;
-                let side = if x < half { Side::Left } else { Side::Right };
+                let Some(side) = pane_side(x, f32::from(window.viewport_size().width)) else {
+                    return;
+                };
                 match if side == Side::Left {
                     left_ix
                 } else {
@@ -24932,6 +25158,9 @@ impl Render for Fcmp {
         if self.session_form.is_some() {
             root = root.child(self.session_form_overlay(cx));
         }
+        if self.lines_open {
+            root = root.child(self.lines_overlay(cx));
+        }
         if self.table_open {
             root = root.child(self.table_overlay(cx));
         }
@@ -25220,7 +25449,10 @@ mod tests {
         assert_eq!(geom.slot(write, 2), Some(0));
         assert_eq!(geom.slot(second, 2), Some(1));
         // 两枚正中间那条缝正好等距，按左边那枚算；两边都不会掉进「什么都不发生」。
-        assert_eq!(geom.slot(geom.slot_x(2) + CHIP_W + CHIP_GAP / 2.0, 2), Some(0));
+        assert_eq!(
+            geom.slot(geom.slot_x(2) + CHIP_W + CHIP_GAP / 2.0, 2),
+            Some(0)
+        );
         assert!(geom.slot(geom.slot_x(2) + CHIP_W + 1.0, 2).is_some());
         // 留白也认最近的箭头。
         assert_eq!(geom.slot(geom.cell_w + 1.0, 2), Some(0));

@@ -1011,6 +1011,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// 解包缓存是进程级静态表：这两条用例共用它，必须串行跑。
+    static CACHE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn fake_unpack<'a>(
         archive: &'a Path,
         runs: &'a AtomicUsize,
@@ -1023,6 +1026,7 @@ mod tests {
 
     #[test]
     fn extraction_is_reused_until_the_archive_changes() {
+        let _serial = CACHE_TESTS.lock().unwrap();
         clear_extraction_cache();
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("packed.7z");
@@ -1047,6 +1051,7 @@ mod tests {
 
     #[test]
     fn cache_keeps_only_the_last_few_archives() {
+        let _serial = CACHE_TESTS.lock().unwrap();
         clear_extraction_cache();
         let dir = tempfile::tempdir().unwrap();
         let runs = AtomicUsize::new(0);

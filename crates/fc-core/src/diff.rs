@@ -8,9 +8,12 @@
 //!   the real file.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use serde::Serialize;
 use similar::{DiffOp, TextDiff};
+
+use crate::linefilter::LineMatcher;
 
 use crate::textfile::TextFile;
 
@@ -67,17 +70,13 @@ pub struct Stats {
     pub minor: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct DiffOptions {
     pub ws: WsPolicy,
     pub ignore_case: bool,
     pub ignore_blank: bool,
-}
-
-impl DiffOptions {
-    pub fn plain(&self) -> bool {
-        self.ws == WsPolicy::None && !self.ignore_case && !self.ignore_blank
-    }
+    /// 忽略行规则：命中的行整行不参与比较。
+    pub ignore_lines: Option<Arc<LineMatcher>>,
 }
 
 impl Default for DiffOptions {
@@ -86,7 +85,23 @@ impl Default for DiffOptions {
             ws: WsPolicy::None,
             ignore_case: false,
             ignore_blank: false,
+            ignore_lines: None,
         }
+    }
+}
+
+impl DiffOptions {
+    pub fn plain(&self) -> bool {
+        self.ws == WsPolicy::None
+            && !self.ignore_case
+            && !self.ignore_blank
+            && self.ignore_lines.is_none()
+    }
+
+    /// 挂上忽略行规则；空规则表等于没开。
+    pub fn with_ignore_lines(mut self, rules: Option<Arc<LineMatcher>>) -> Self {
+        self.ignore_lines = rules.filter(|rules| !rules.is_empty());
+        self
     }
 }
 
@@ -147,7 +162,7 @@ pub fn diff_slices(left: &[&str], right: &[&str], opts: &DiffOptions) -> DiffRes
         }
         let mut stats = Stats::default();
         if !opts.plain() {
-            let (split, minor_lines, minor_hunks) = split_minor(hunks, left, right);
+            let (split, minor_lines, minor_hunks) = split_minor(hunks, left, right, opts);
             hunks = split;
             stats.minor = minor_lines;
             stats.hunks = minor_hunks;
@@ -195,7 +210,7 @@ pub fn diff_slices(left: &[&str], right: &[&str], opts: &DiffOptions) -> DiffRes
     if !opts.plain() {
         // 归一化把「只差空白/大小写」的行也算成相同了。逐行回看原文，把它们
         // 标成次要差异，界面与报告才能分开着色；统计里 hunk 数照旧计入。
-        let (split, minor_lines, minor_hunks) = split_minor(hunks, left, right);
+        let (split, minor_lines, minor_hunks) = split_minor(hunks, left, right, opts);
         hunks = split;
         stats.minor = minor_lines;
         stats.hunks += minor_hunks;
@@ -210,8 +225,13 @@ pub fn diff_slices(left: &[&str], right: &[&str], opts: &DiffOptions) -> DiffRes
 }
 
 /// 把 `Equal` 段里原文其实不同的行切成 `Minor` 段。左右长度不等时只配对到
-/// 较短的一侧，多出来的行保持 `Equal`。
-fn split_minor(hunks: Vec<Hunk>, left: &[&str], right: &[&str]) -> (Vec<Hunk>, usize, usize) {
+/// 较短的一侧，多出来的行保持 `Equal`。命中忽略行规则的行不进 `Minor`。
+fn split_minor(
+    hunks: Vec<Hunk>,
+    left: &[&str],
+    right: &[&str],
+    opts: &DiffOptions,
+) -> (Vec<Hunk>, usize, usize) {
     let mut out = Vec::with_capacity(hunks.len());
     let mut minor_lines = 0usize;
     let mut minor_hunks = 0usize;
@@ -226,7 +246,12 @@ fn split_minor(hunks: Vec<Hunk>, left: &[&str], right: &[&str]) -> (Vec<Hunk>, u
         let mut run: Option<usize> = None;
         for offset in 0..=paired {
             let differs = offset < paired
-                && left[hunk.left_start + offset] != right[hunk.right_start + offset];
+                && left[hunk.left_start + offset] != right[hunk.right_start + offset]
+                && !ignored_pair(
+                    left[hunk.left_start + offset],
+                    right[hunk.right_start + offset],
+                    opts,
+                );
             match (differs, run) {
                 (true, None) => run = Some(offset),
                 (false, Some(start)) => {
@@ -272,10 +297,21 @@ fn push_equal_tail(out: &mut Vec<Hunk>, hunk: &Hunk, from: usize, to: usize) {
 }
 
 fn same_line(left: &str, right: &str, opts: &DiffOptions) -> bool {
+    if ignored_pair(left, right, opts) {
+        return true;
+    }
     if opts.plain() {
         left == right
     } else {
         normalize(left, opts) == normalize(right, opts)
+    }
+}
+
+/// 两侧的原文都命中忽略行规则：这一对算相同，也不该再标成次要差异。
+fn ignored_pair(left: &str, right: &str, opts: &DiffOptions) -> bool {
+    match &opts.ignore_lines {
+        Some(rules) => rules.matches(left) && rules.matches(right),
+        None => false,
     }
 }
 
@@ -415,6 +451,11 @@ impl<'a> Keys<'a> {
         for (index, line) in lines.iter().enumerate() {
             if opts.ignore_blank && line.trim().is_empty() {
                 continue;
+            }
+            if let Some(rules) = &opts.ignore_lines {
+                if rules.matches(line) {
+                    continue;
+                }
             }
             keys.push(normalize(line, opts));
             map.push(index);

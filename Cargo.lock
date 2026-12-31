@@ -1844,6 +1844,7 @@ dependencies = [
  "memmap2",
  "rar-reader",
  "rar-rs",
+ "regex",
  "serde",
  "serde_json",
  "sevenz-rust",
