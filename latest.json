@@ -3,17 +3,17 @@
   "releases": [
     {
       "version": "0.2.21",
-      "date": "2026-12-31T10:16:52Z",
+      "date": "2026-12-31T10:35:30Z",
       "assets": [
         {
           "name": "FastCompare-0.2.21-windows-arm64.zip",
           "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.21/FastCompare-0.2.21-windows-arm64.zip",
-          "digest": "sha256:0d7d3fbc541c07f50bf127d08dd0dc95f2339fef13ec3cbb330509ae2d756580"
+          "digest": "sha256:930d5824faf0292d3a5280c9063883b6ac2b8a8ee05915aaa4e448508c686162"
         },
         {
           "name": "FastCompare-0.2.21-windows-x64.zip",
           "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.21/FastCompare-0.2.21-windows-x64.zip",
-          "digest": "sha256:9262ea1f3ffc1f25c3b3b21fb223f5abc2a8384e26caaa37cf820176777ee03a"
+          "digest": "sha256:629e88790f53d661b580052844f2901cb2122ec70ff8bade125836413c35d1be"
         }
       ]
     }
