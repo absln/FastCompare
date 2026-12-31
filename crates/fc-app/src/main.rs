@@ -22862,17 +22862,27 @@ impl DiffGeom {
         self.cell_w + (GUT_W - span) / 2.0
     }
 
-    /// 落点：`None` 不在中缝里；`Some(None)` 在缝内留白；`Some(Some(i))` 落在第 i 格。
+    /// 落点：`None` 不在中缝里；`Some(i)` 落在第 i 格。
     /// 前 `chips.len()` 格是写过去，最后一格是删行。
-    fn slot(&self, x: f32, n: usize) -> Option<Option<usize>> {
+    ///
+    /// 缝里的留白按「离哪一枚最近」算（含两枚之间那道 2 px 缝）。以前留白一律
+    /// 当空，结果偏半像素点上去什么也不发生，看起来就是「箭头偶尔按不动」。
+    fn slot(&self, x: f32, n: usize) -> Option<usize> {
         if n == 0 || !self.gutter().contains(&x) {
             return None;
         }
-        let left = self.slot_x(n);
-        Some((0..n).find(|&i| {
-            let s = left + i as f32 * (CHIP_W + CHIP_GAP);
-            (s..=s + CHIP_W).contains(&x)
-        }))
+        let step = CHIP_W + CHIP_GAP;
+        let mut best = 0;
+        let mut best_gap = f32::MAX;
+        for i in 0..n {
+            let center = self.slot_x(n) + i as f32 * step + CHIP_W / 2.0;
+            let gap = (x - center).abs();
+            if gap < best_gap {
+                best = i;
+                best_gap = gap;
+            }
+        }
+        Some(best)
     }
 }
 
@@ -23404,7 +23414,8 @@ impl Fcmp {
                 let geom = DiffGeom::new(f32::from(window.viewport_size().width));
                 let n_slots = chips.len() + one_sided.is_some() as usize;
                 let slot_hit = geom.slot(x, n_slots);
-                if let Some(Some(slot)) = slot_hit {
+                if let Some(slot) = slot_hit {
+                    debug_event(&format!("gutter-hit pos={pos} x={x} n={n_slots} slot={slot}"));
                     // 选了行时中缝归选区那一对药丸管，不再响应段首 / 删行（它们也已经藏起来了）。
                     if this.sel.is_some() {
                         return;
@@ -25192,25 +25203,27 @@ mod tests {
         assert_eq!(narrow.cell_w * 2.0 + GUT_W, narrow.half_w * 2.0 + 1.0);
     }
 
-    /// 中缝里的点击：一枚时居中、两枚时左「写过去」右「删行」，
-    /// 缝里的留白既不算写、也不算删（不能被当成「选中这一行」）。
+    /// 中缝里的点击：一枚时整条缝都归它，两枚时按「离哪枚最近」分，
+    /// 两枚之间那道缝与两侧留白都算按钮——偏一点也得有反应。
     #[test]
     fn gutter_hits_land_on_the_arrow_that_is_drawn_there() {
         let geom = DiffGeom::new(2386.0);
         let mid = |n: usize| geom.slot_x(n) + CHIP_W / 2.0;
 
-        // 只有一枚：正中是第 0 格，两侧留白算空。
         let one = mid(1);
-        assert_eq!(geom.slot(one, 1), Some(Some(0)));
-        assert_eq!(geom.slot(geom.cell_w + 1.0, 1), Some(None));
-        assert_eq!(geom.slot(geom.cell_w + GUT_W - 1.0, 1), Some(None));
+        assert_eq!(geom.slot(one, 1), Some(0));
+        assert_eq!(geom.slot(geom.cell_w + 1.0, 1), Some(0));
+        assert_eq!(geom.slot(geom.cell_w + GUT_W - 1.0, 1), Some(0));
 
-        // 两枚并排：第 0 格、第 1 格各认一枚，两格之间那道 2 px 缝是空。
         let write = mid(2);
         let second = geom.slot_x(2) + CHIP_W + CHIP_GAP + CHIP_W / 2.0;
-        assert_eq!(geom.slot(write, 2), Some(Some(0)));
-        assert_eq!(geom.slot(second, 2), Some(Some(1)));
-        assert_eq!(geom.slot(geom.slot_x(2) + CHIP_W + 1.0, 2), Some(None));
+        assert_eq!(geom.slot(write, 2), Some(0));
+        assert_eq!(geom.slot(second, 2), Some(1));
+        // 两枚正中间那条缝正好等距，按左边那枚算；两边都不会掉进「什么都不发生」。
+        assert_eq!(geom.slot(geom.slot_x(2) + CHIP_W + CHIP_GAP / 2.0, 2), Some(0));
+        assert!(geom.slot(geom.slot_x(2) + CHIP_W + 1.0, 2).is_some());
+        // 留白也认最近的箭头。
+        assert_eq!(geom.slot(geom.cell_w + 1.0, 2), Some(0));
 
         // 中缝之外不归中缝管（左右栏照旧按 x 判侧）。
         assert_eq!(geom.slot(geom.cell_w - 1.0, 2), None);
