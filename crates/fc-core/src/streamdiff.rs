@@ -136,7 +136,11 @@ pub fn probe(path: &Path, opts: &DiffOptions) -> Result<Probe> {
     // 次要差异要判断「归一化相同、原文不同」，而流式扫描只留了归一化后的
     // 哈希，分不出原文差别。开了归一化选项就交给映射路径，保证两条路
     // 给出完全一样的段（含 Minor），不出现「CLI 流式没有次要差异、界面有」。
-    if opts.ignore_case || opts.ignore_blank || opts.ws != WsPolicy::None {
+    if opts.ignore_case
+        || opts.ignore_blank
+        || opts.ws != WsPolicy::None
+        || opts.ignore_lines.is_some()
+    {
         return Ok(Probe::Fallback);
     }
 
