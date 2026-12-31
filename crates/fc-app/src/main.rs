@@ -6626,6 +6626,26 @@ impl Fcmp {
         cx.notify();
     }
 
+    /// 点在文件面板的空白处 / 提示处也算选中那一栏：没有行可点的时候，
+    /// `Ctrl+S` 与 `F2` 也得知道是哪一侧。`announce` 为假时只改侧、不动状态行
+    /// （行上那一下自己已经写了提示，别被盖掉）。
+    fn pick_pane(&mut self, side: Side, announce: bool, cx: &mut Context<Self>) {
+        if self.selected_side == Some(side) && self.focus_side == Some(side) {
+            return;
+        }
+        self.selected_side = Some(side);
+        self.focus_side = Some(side);
+        if announce {
+            let label = if side == Side::Left {
+                tr("左侧")
+            } else {
+                tr("右侧")
+            };
+            self.status = trf(format!("已选定{label}：Ctrl+S 只保存这一侧")).into();
+        }
+        cx.notify();
+    }
+
     /// `F2`（文本视图）：就地编辑焦点侧当前这一行。
     fn edit_focused_line(&mut self, cx: &mut Context<Self>) {
         let side = self.focus_side.or(self.selected_side).unwrap_or(Side::Left);
@@ -15877,6 +15897,13 @@ impl Fcmp {
             && keystroke.key == "a"
             && matches!(self.file, Some(FileView::Lines { .. }))
         {
+            // 筛选后一行不剩（「仅差异」下两边一样）：先把行放出来再全选，
+            // 否则这一步什么都不会发生，看着像「Ctrl+A 不管用」。
+            if self.visible_rows().is_empty() && self.line_filter != LineFilter::All {
+                self.line_filter = LineFilter::All;
+                self.line_focus = 0;
+                self.persist();
+            }
             let len = self.visible_rows().len();
             if len > 0 {
                 self.sel = Some((0, len - 1));
@@ -20845,103 +20872,124 @@ impl Fcmp {
     fn file_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // 文本比较同样用两个等宽半栏（按窗口宽度算死），中线落在窗口正中。
         let half_w = ((f32::from(window.viewport_size().width) - 1.0) / 2.0).max(320.0);
-        let body =
-            match &self.file {
-                None => div()
-                    .p_4()
-                    .text_sm()
-                    .text_color(rgb(DIM))
-                    .child(tr("正在读取…"))
-                    .into_any_element(),
-                Some(FileView::Note(text)) => div()
-                    .p_4()
-                    .text_sm()
-                    .text_color(rgb(DIM))
-                    .child(SharedString::from(text.clone()))
-                    .into_any_element(),
-                Some(FileView::Lines { diff, .. }) if diff.lines.is_empty() => div()
-                    .p_4()
-                    .text_sm()
-                    .text_color(rgb(DIM))
-                    .child(tr("空文件"))
-                    .into_any_element(),
-                Some(FileView::Lines { diff, .. }) => {
-                    {
-                        let rows = self.visible_rows();
-                        if rows.is_empty() {
+        let body = match &self.file {
+            None => div()
+                .p_4()
+                .text_sm()
+                .text_color(rgb(DIM))
+                .child(tr("正在读取…"))
+                .into_any_element(),
+            Some(FileView::Note(text)) => div()
+                .p_4()
+                .text_sm()
+                .text_color(rgb(DIM))
+                .child(SharedString::from(text.clone()))
+                .into_any_element(),
+            Some(FileView::Lines { diff, .. }) if diff.lines.is_empty() => div()
+                .p_4()
+                .text_sm()
+                .text_color(rgb(DIM))
+                .child(tr("空文件"))
+                .into_any_element(),
+            Some(FileView::Lines { diff, .. }) => {
+                {
+                    let rows = self.visible_rows();
+                    if rows.is_empty() {
+                        let mut empty = div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_4()
+                            .text_sm()
+                            .text_color(rgb(DIM))
+                            .child(SharedString::from(trf(format!(
+                                "当前筛选（{}）下没有行",
+                                self.line_filter.label()
+                            ))));
+                        if self.line_filter != LineFilter::All {
+                            empty = empty.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(ACCENT))
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(rgb(FG)))
+                                    .child(trs("显示全部行"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.line_filter = LineFilter::All;
+                                            this.line_focus = 0;
+                                            this.persist();
+                                            cx.notify();
+                                        }),
+                                    ),
+                            );
+                        }
+                        empty.into_any_element()
+                    } else {
+                        // 概览条贴在列表右边（竖向 minimap）：差异分布 + 点哪跳哪。
+                        let strip = self.overview_strip(&rows, diff, cx);
+                        // 多行选中时的整段同步条：选中一段文本 = 一个比较块，
+                        // 两个按钮把这块整体写到对面（和 Ctrl+L / Ctrl+R 同一条路）。
+                        // 旧版「列表上方整宽同步条」已被行内浮动条取代（UX-23），
+                        // 这段排版不再挂到画面上，留着只为少动外层结构。
+                        let _sel_bar_legacy = if false {
+                            let pill = |label: &'static str, side: Side, cx: &mut Context<Self>| {
+                                div()
+                                    .id(SharedString::from(format!("sel-sync-{label}")))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .bg(rgb(FIELD))
+                                    .text_xs()
+                                    .text_color(rgb(FG))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(0x2a2f38)))
+                                    .child(label)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _event, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.apply_selection(side, cx);
+                                        }),
+                                    )
+                                    .into_any_element()
+                            };
                             div()
-                                .p_4()
-                                .text_sm()
-                                .text_color(rgb(DIM))
-                                .child(SharedString::from(trf(format!(
-                                    "当前筛选（{}）下没有行",
-                                    self.line_filter.label()
-                                ))))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .bg(rgb(FIELD_ACTIVE))
+                                .border_b_1()
+                                .border_color(rgb(BORDER))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(DIM))
+                                        .child(SharedString::from(self.selection_note())),
+                                )
+                                .child(div().flex_1())
+                                .child(pill(trs("← 同步到左侧"), Side::Left, cx))
+                                .child(pill(trs("同步到右侧 →"), Side::Right, cx))
                                 .into_any_element()
                         } else {
-                            // 概览条贴在列表右边（竖向 minimap）：差异分布 + 点哪跳哪。
-                            let strip = self.overview_strip(&rows, diff, cx);
-                            // 多行选中时的整段同步条：选中一段文本 = 一个比较块，
-                            // 两个按钮把这块整体写到对面（和 Ctrl+L / Ctrl+R 同一条路）。
-                            // 旧版「列表上方整宽同步条」已被行内浮动条取代（UX-23），
-                            // 这段排版不再挂到画面上，留着只为少动外层结构。
-                            let _sel_bar_legacy = if false {
-                                let pill =
-                                    |label: &'static str, side: Side, cx: &mut Context<Self>| {
-                                        div()
-                                            .id(SharedString::from(format!("sel-sync-{label}")))
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(rgb(BORDER))
-                                            .bg(rgb(FIELD))
-                                            .text_xs()
-                                            .text_color(rgb(FG))
-                                            .cursor_pointer()
-                                            .hover(|style| style.bg(rgb(0x2a2f38)))
-                                            .child(label)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _event, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.apply_selection(side, cx);
-                                                }),
-                                            )
-                                            .into_any_element()
-                                    };
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .px_2()
-                                    .py_1()
-                                    .bg(rgb(FIELD_ACTIVE))
-                                    .border_b_1()
-                                    .border_color(rgb(BORDER))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(DIM))
-                                            .child(SharedString::from(self.selection_note())),
-                                    )
-                                    .child(div().flex_1())
-                                    .child(pill(trs("← 同步到左侧"), Side::Left, cx))
-                                    .child(pill(trs("同步到右侧 →"), Side::Right, cx))
-                                    .into_any_element()
-                            } else {
-                                div().into_any_element()
-                            };
-                            let find_bar = if self.find_open {
-                                self.find_bar(cx)
-                            } else {
-                                div().into_any_element()
-                            };
-                            // 表格模式：表头钉在顶上，列表里那几行让掉（不再重复画）。
-                            let (sticky, list_skip) = self.table_head(&rows, half_w, cx);
-                            self.list_skip.set(list_skip);
-                            let listed = rows.len().saturating_sub(list_skip);
-                            div()
+                            div().into_any_element()
+                        };
+                        let find_bar = if self.find_open {
+                            self.find_bar(cx)
+                        } else {
+                            div().into_any_element()
+                        };
+                        // 表格模式：表头钉在顶上，列表里那几行让掉（不再重复画）。
+                        let (sticky, list_skip) = self.table_head(&rows, half_w, cx);
+                        self.list_skip.set(list_skip);
+                        let listed = rows.len().saturating_sub(list_skip);
+                        div()
                         .flex()
                         .flex_col()
                         .h_full()
@@ -20966,130 +21014,164 @@ impl Fcmp {
                                 .w_full()
                                 .min_w_0()
                                 .child(
-                                    uniform_list(
-                                        "lines",
-                                        listed,
-                                        cx.processor(move |this, range: Range<usize>, _window, cx| {
-                                            let mut items = Vec::with_capacity(range.len());
-                                            let rows = this.visible_rows();
-                                            // 列表这一帧铺了哪几行 —— 概览条上那条视口带照这个画。
-                                            // 但 gpui 每帧还会用 `0..1` 探一次行高（measure_item），
-                                            // 那不是视口，照它记会把视口一直算成第 0 行，所以单行的那次不记。
-                                            if range.len() > 1
-                                                && this.line_view != (range.start, range.end)
-                                            {
-                                                this.line_view = (range.start, range.end);
-                                                cx.notify();
-                                            }
-                                            if !matches!(this.file, Some(FileView::Lines { .. })) {
-                                                return items;
-                                            }
-                                            for pos in range {
-                                                if let Some(row) = this.row_at(
-                                                    &rows,
-                                                    pos + list_skip,
-                                                    half_w,
-                                                    cx,
-                                                ) {
-                                                    items.push(row);
-                                                }
-                                            }
-                                            items
-                                        }),
-                                    )
-                                    .track_scroll(&self.line_scroll)
-                                    .flex_1()
-                                    .min_h_0()
-                                    .min_w_0()
-                                    .into_any_element(),
+                                    // 行之间的空白、行尾以下都算这一栏：点一下就把侧钉住。
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .min_w_0()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                |this,
+                                                 event: &gpui::MouseDownEvent,
+                                                 window,
+                                                 cx| {
+                                                    if let Some(side) = pane_side(
+                                                        f32::from(event.position.x),
+                                                        f32::from(window.viewport_size().width),
+                                                    ) {
+                                                        this.pick_pane(side, false, cx);
+                                                    }
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            uniform_list(
+                                                "lines",
+                                                listed,
+                                                cx.processor(
+                                                    move |this, range: Range<usize>, _window, cx| {
+                                                        let mut items =
+                                                            Vec::with_capacity(range.len());
+                                                        let rows = this.visible_rows();
+                                                        // 列表这一帧铺了哪几行 —— 概览条上那条视口带照这个画。
+                                                        // 但 gpui 每帧还会用 `0..1` 探一次行高（measure_item），
+                                                        // 那不是视口，照它记会把视口一直算成第 0 行，所以单行的那次不记。
+                                                        if range.len() > 1
+                                                            && this.line_view
+                                                                != (range.start, range.end)
+                                                        {
+                                                            this.line_view =
+                                                                (range.start, range.end);
+                                                            cx.notify();
+                                                        }
+                                                        if !matches!(
+                                                            this.file,
+                                                            Some(FileView::Lines { .. })
+                                                        ) {
+                                                            return items;
+                                                        }
+                                                        for pos in range {
+                                                            if let Some(row) = this.row_at(
+                                                                &rows,
+                                                                pos + list_skip,
+                                                                half_w,
+                                                                cx,
+                                                            ) {
+                                                                items.push(row);
+                                                            }
+                                                        }
+                                                        items
+                                                    },
+                                                ),
+                                            )
+                                            .track_scroll(&self.line_scroll)
+                                            .flex_1()
+                                            .min_h_0()
+                                            .min_w_0()
+                                            .into_any_element(),
+                                        ),
                                 )
                                 .child(strip),
                         )
                         .into_any_element()
-                        }
                     }
-                    .into_any_element()
                 }
-                Some(FileView::Grid(data)) => self.grid_view(data, half_w, cx),
-                Some(FileView::Sheet(sheet)) if sheet.cells.is_empty() => div()
-                    .p_4()
-                    .text_sm()
-                    .text_color(rgb(DIM))
-                    .child(tr("两张表没有单元格差异"))
-                    .into_any_element(),
-                Some(FileView::Sheet(sheet)) => {
-                    // 多张工作表时顶上那排标签说了算：列表只铺当前这张表的差异格。
-                    let only = (self.sheet_names.len() >= 2)
-                        .then(|| self.sheet_names.get(self.sheet_index).cloned())
-                        .flatten();
-                    let pick: Vec<usize> = sheet
-                        .cells
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, delta)| {
-                            only.as_ref()
-                                .is_none_or(|name| delta.sheet.trim() == name.trim())
-                        })
-                        .map(|(ix, _)| ix)
-                        .collect();
-                    let count = pick.len();
-                    let list = uniform_list(
-                        "cells",
-                        count,
-                        cx.processor(move |this, range: Range<usize>, _window, _cx| {
+                .into_any_element()
+            }
+            Some(FileView::Grid(data)) => self.grid_view(data, half_w, cx),
+            Some(FileView::Sheet(sheet)) if sheet.cells.is_empty() => div()
+                .p_4()
+                .text_sm()
+                .text_color(rgb(DIM))
+                .child(tr("两张表没有单元格差异"))
+                .into_any_element(),
+            Some(FileView::Sheet(sheet)) => {
+                // 多张工作表时顶上那排标签说了算：列表只铺当前这张表的差异格。
+                let only = (self.sheet_names.len() >= 2)
+                    .then(|| self.sheet_names.get(self.sheet_index).cloned())
+                    .flatten();
+                let pick: Vec<usize> = sheet
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, delta)| {
+                        only.as_ref()
+                            .is_none_or(|name| delta.sheet.trim() == name.trim())
+                    })
+                    .map(|(ix, _)| ix)
+                    .collect();
+                let count = pick.len();
+                let list = uniform_list(
+                    "cells",
+                    count,
+                    cx.processor(move |this, range: Range<usize>, _window, _cx| {
+                        let mut items = Vec::with_capacity(range.len());
+                        let Some(FileView::Sheet(sheet)) = this.file.as_ref() else {
+                            return items;
+                        };
+                        for pos in range {
+                            let Some(ix) = pick.get(pos).copied() else {
+                                continue;
+                            };
+                            if let Some(delta) = sheet.cells.get(ix) {
+                                items.push(sheet_row(ix, delta));
+                            }
+                        }
+                        items
+                    }),
+                )
+                .h_full();
+                let mut col = div().flex().flex_col().h_full().w_full().min_w_0();
+                if let Some(tabs) = self.sheet_tabs(cx) {
+                    col = col.child(tabs);
+                }
+                col.child(div().flex_1().min_h_0().child(list))
+                    .into_any_element()
+            }
+            Some(FileView::Image { left, right }) => image_view(self, left, right, cx),
+            Some(FileView::Hex(hex)) => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(hex_header(hex, cx))
+                .child(
+                    uniform_list(
+                        "hex",
+                        hex.rows.len(),
+                        cx.processor(|this, range: Range<usize>, _window, _cx| {
                             let mut items = Vec::with_capacity(range.len());
-                            let Some(FileView::Sheet(sheet)) = this.file.as_ref() else {
+                            let Some(FileView::Hex(hex)) = this.file.as_ref() else {
                                 return items;
                             };
-                            for pos in range {
-                                let Some(ix) = pick.get(pos).copied() else {
-                                    continue;
-                                };
-                                if let Some(delta) = sheet.cells.get(ix) {
-                                    items.push(sheet_row(ix, delta));
+                            for ix in range {
+                                if let Some(row) = hex.rows.get(ix) {
+                                    items.push(hex_row(row));
                                 }
                             }
                             items
                         }),
                     )
-                    .h_full();
-                    let mut col = div().flex().flex_col().h_full().w_full().min_w_0();
-                    if let Some(tabs) = self.sheet_tabs(cx) {
-                        col = col.child(tabs);
-                    }
-                    col.child(div().flex_1().min_h_0().child(list))
-                        .into_any_element()
-                }
-                Some(FileView::Image { left, right }) => image_view(self, left, right, cx),
-                Some(FileView::Hex(hex)) => div()
-                    .flex()
-                    .flex_col()
-                    .size_full()
-                    .child(hex_header(hex, cx))
-                    .child(
-                        uniform_list(
-                            "hex",
-                            hex.rows.len(),
-                            cx.processor(|this, range: Range<usize>, _window, _cx| {
-                                let mut items = Vec::with_capacity(range.len());
-                                let Some(FileView::Hex(hex)) = this.file.as_ref() else {
-                                    return items;
-                                };
-                                for ix in range {
-                                    if let Some(row) = hex.rows.get(ix) {
-                                        items.push(hex_row(row));
-                                    }
-                                }
-                                items
-                            }),
-                        )
-                        .flex_1()
-                        .min_h_0(),
-                    )
-                    .into_any_element(),
-            };
+                    .flex_1()
+                    .min_h_0(),
+                )
+                .into_any_element(),
+        };
 
-        div()
+        // 面板上没有行可点（筛选后为空 / 读不了 / 正在读）：点左半或右半照样算选中这一栏。
+        let has_rows =
+            matches!(self.file, Some(FileView::Lines { .. })) && !self.visible_rows().is_empty();
+        let mut shell = div()
             .flex()
             .flex_col()
             .flex_1()
@@ -21097,8 +21179,21 @@ impl Fcmp {
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .child(div().flex_1().min_h_0().min_w_0().child(body))
-            .into_any_element()
+            .child(div().flex_1().min_h_0().min_w_0().child(body));
+        if !has_rows {
+            shell = shell.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    if let Some(side) = pane_side(
+                        f32::from(event.position.x),
+                        f32::from(window.viewport_size().width),
+                    ) {
+                        this.pick_pane(side, true, cx);
+                    }
+                }),
+            );
+        }
+        shell.into_any_element()
     }
 }
 /// 十六进制视图的头部：差异概览 + 翻页 / 跳转。
@@ -22281,6 +22376,18 @@ impl DiffGeom {
             let s = left + i as f32 * (CHIP_W + CHIP_GAP);
             (s..=s + CHIP_W).contains(&x)
         }))
+    }
+}
+
+/// 点在文件面板的哪一栏上：左 / 右 / 中缝（`None`）。与渲染共用 `DiffGeom`。
+fn pane_side(x: f32, viewport_w: f32) -> Option<Side> {
+    let geom = DiffGeom::new(viewport_w);
+    if x < geom.cell_w {
+        Some(Side::Left)
+    } else if x > geom.cell_w + GUT_W {
+        Some(Side::Right)
+    } else {
+        None
     }
 }
 

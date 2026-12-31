@@ -1784,6 +1784,7 @@ static EN_PATTERNS: &[(&str, &str)] = &[
         "当前筛选（{}）下没有行",
         "No rows under the current filter ({})",
     ),
+    ("显示全部行", "Show all lines"),
     ("第 {} 格", "Cell {}"),
     ("第 {}–{} 栏 / 共 {} 栏", "Columns {}–{} of {}"),
     ("第 {} 栏 / 共 {} 栏", "Column {} of {}"),
@@ -1869,6 +1870,10 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ("回收站：完成 {} 项；{}", "Recycle bin: {} items done; {}"),
     ("会话「{}」已更新", "Session '{}' updated"),
     ("焦点：{}侧{}", "Focus: {} side{}"),
+    (
+        "已选定{}：Ctrl+S 只保存这一侧",
+        "{} selected: Ctrl+S saves this side only",
+    ),
     (
         "结构视图：{} · Ctrl+D 切回全部 · Ctrl+E 折叠层",
         "Structure view: {} · Ctrl+D back to all · Ctrl+E collapses a level",
