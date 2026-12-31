@@ -2,38 +2,18 @@
   "schema": 1,
   "releases": [
     {
-      "version": "0.2.20",
-      "date": "2026-12-31T09:31:20Z",
+      "version": "0.2.21",
+      "date": "2026-12-31T10:16:52Z",
       "assets": [
         {
-          "name": "FastCompare-0.2.20-linux-arm64.tar.gz",
-          "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.20/FastCompare-0.2.20-linux-arm64.tar.gz",
-          "digest": "sha256:3a7ed56793952ee31e40aa881a8d54a5270a06731c06c18902e1d6060fe25c2f"
+          "name": "FastCompare-0.2.21-windows-arm64.zip",
+          "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.21/FastCompare-0.2.21-windows-arm64.zip",
+          "digest": "sha256:0d7d3fbc541c07f50bf127d08dd0dc95f2339fef13ec3cbb330509ae2d756580"
         },
         {
-          "name": "FastCompare-0.2.20-linux-x64.tar.gz",
-          "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.20/FastCompare-0.2.20-linux-x64.tar.gz",
-          "digest": "sha256:54e7575d72f699af8807fd6babd773303a1f9930d37553055f8ad5572e8b8593"
-        },
-        {
-          "name": "FastCompare-0.2.20-macos-arm64.zip",
-          "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.20/FastCompare-0.2.20-macos-arm64.zip",
-          "digest": "sha256:611ffb18ce72f2a188eb1306cf3ddcc19c30cc87b1f94f050fc4d4386711681f"
-        },
-        {
-          "name": "FastCompare-0.2.20-macos-x64.zip",
-          "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.20/FastCompare-0.2.20-macos-x64.zip",
-          "digest": "sha256:02db3b09d95dcc9a650b82a79141197bd6caf48176adb01de16890c02454cc43"
-        },
-        {
-          "name": "FastCompare-0.2.20-windows-arm64.zip",
-          "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.20/FastCompare-0.2.20-windows-arm64.zip",
-          "digest": "sha256:f2ac4faf106589aac3151e90b66241e61714922a7b9bf6399e76cc96622ea2a8"
-        },
-        {
-          "name": "FastCompare-0.2.20-windows-x64.zip",
-          "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.20/FastCompare-0.2.20-windows-x64.zip",
-          "digest": "sha256:3631957f7eb904de66a6a4bd3f4db05ca53c351018e0ad3e2f295e1e184f8a52"
+          "name": "FastCompare-0.2.21-windows-x64.zip",
+          "url": "https://cnb.cool/absln/fastcompare/-/releases/download/v0.2.21/FastCompare-0.2.21-windows-x64.zip",
+          "digest": "sha256:9262ea1f3ffc1f25c3b3b21fb223f5abc2a8384e26caaa37cf820176777ee03a"
         }
       ]
     }
