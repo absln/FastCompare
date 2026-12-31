@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use clap::{Parser, ValueEnum};
 use fc_core::diff::{DiffOptions, DiffResult, Tag, WsPolicy, diff_files};
 use fc_core::hexdiff::{self, HexCell};
+use fc_core::report::{Lines, csv_quote, html_escape, html_row, html_shell as html_head};
 use fc_core::streamdiff::{self, LineReader, Pair, Scan};
 use fc_core::{DirStatus, Error, FileInfo, FinalNewline, Mode, TextFile, TextReport, binary};
 #[derive(Parser, Debug)]
@@ -88,6 +89,16 @@ struct Cli {
     /// Use it when the headers were renamed, so name matching finds nothing.
     #[arg(long)]
     map: Option<String>,
+
+    /// Columns `--table` should skip, e.g. `3,5` (grid column numbers, 1-based).
+    /// Differences in those columns never count.
+    #[arg(long = "ignore-columns")]
+    ignore_columns: Option<String>,
+
+    /// Compare `--table` numbers at this many decimals: values that round to the
+    /// same figure count as equal.
+    #[arg(long)]
+    precision: Option<u32>,
 
     /// Read-only preview: list what "make the right like the left" (or the other
     /// way round) would change, without writing anything
@@ -339,12 +350,6 @@ fn text_report_streamed(
     }
 
     Ok(exit_code(diff.stats.hunks, ending.differs()))
-}
-
-/// Where a printed line comes from: a mapped file or a checkpointed re-read.
-trait Lines {
-    fn count(&self) -> usize;
-    fn line(&mut self, index: usize) -> fc_core::Result<String>;
 }
 
 struct Mapped<'a>(&'a TextFile);
@@ -725,39 +730,12 @@ fn emit_table(
     context: usize,
 ) -> fc_core::Result<()> {
     if format == ReportArg::Csv {
-        // `kind` 列区分「内容改动」与「次要差异（空白 / 大小写）」：没有它，脚本
-        // 会把只差行尾空格的行也当成实改动。
-        let mut out = String::from("side,line,kind,text\n");
-        for hunk in &diff.hunks {
-            if hunk.tag == Tag::Equal {
-                continue;
-            }
-            let kind = if hunk.tag == Tag::Minor {
-                "minor"
-            } else {
-                "change"
-            };
-            for offset in 0..hunk.left_len {
-                let text = left.line(hunk.left_start + offset)?;
-                csv_row(&mut out, "left", hunk.left_start + offset + 1, kind, &text);
-            }
-            for offset in 0..hunk.right_len {
-                let text = right.line(hunk.right_start + offset)?;
-                csv_row(
-                    &mut out,
-                    "right",
-                    hunk.right_start + offset + 1,
-                    kind,
-                    &text,
-                );
-            }
-        }
-        print!("{out}");
+        print!("{}", fc_core::report::diff_csv(left, right, diff)?);
         return Ok(());
     }
 
     let mut out = html_head(left_label, right_label);
-    render_html_diff(&mut out, left, right, diff, context)?;
+    fc_core::report::render_html_diff(&mut out, left, right, diff, context)?;
     out.push_str("</table>\n</body>\n</html>\n");
     print!("{out}");
     Ok(())
@@ -765,202 +743,6 @@ fn emit_table(
 
 /// 把一份文件差异画成四列表（不带 `<table>` 头尾），单文件报告和目录报告里的
 /// 「跳到这个文件的差异」共用这一段。
-fn render_html_diff(
-    out: &mut String,
-    left: &mut dyn Lines,
-    right: &mut dyn Lines,
-    diff: &DiffResult,
-    context: usize,
-) -> fc_core::Result<()> {
-    let count = diff.hunks.len();
-    for (index, hunk) in diff.hunks.iter().enumerate() {
-        match hunk.tag {
-            Tag::Equal => {
-                let prev_change = index > 0 && diff.hunks[index - 1].tag.is_change();
-                let next_change = index + 1 < count && diff.hunks[index + 1].tag.is_change();
-                let len = hunk.left_len;
-                if prev_change && next_change && len > context * 2 {
-                    html_context(out, left, hunk.left_start, context)?;
-                    html_gap(out, len - context * 2);
-                    html_context(out, left, hunk.left_start + len - context, context)?;
-                } else if prev_change {
-                    html_context(out, left, hunk.left_start, context)?;
-                } else if next_change {
-                    html_context(
-                        out,
-                        left,
-                        hunk.left_start + len.saturating_sub(context),
-                        context,
-                    )?;
-                }
-            }
-            Tag::Minor => {
-                for offset in 0..hunk.left_len {
-                    let text = left.line(hunk.left_start + offset)?;
-                    let other = right.line(hunk.right_start + offset)?;
-                    html_row(
-                        out,
-                        "minor",
-                        Some(hunk.left_start + offset + 1),
-                        Some(&text),
-                        Some(hunk.right_start + offset + 1),
-                        Some(&other),
-                    );
-                }
-            }
-            _ => {
-                html_hunk(
-                    out,
-                    hunk.left_start,
-                    hunk.left_len,
-                    hunk.right_start,
-                    hunk.right_len,
-                );
-                for offset in 0..hunk.left_len.max(hunk.right_len) {
-                    let lno = (offset < hunk.left_len).then_some(hunk.left_start + offset + 1);
-                    let rno = (offset < hunk.right_len).then_some(hunk.right_start + offset + 1);
-                    let ltext = match lno {
-                        Some(_) => Some(left.line(hunk.left_start + offset)?),
-                        None => None,
-                    };
-                    let rtext = match rno {
-                        Some(_) => Some(right.line(hunk.right_start + offset)?),
-                        None => None,
-                    };
-                    html_row(out, "diff", lno, ltext.as_deref(), rno, rtext.as_deref());
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn html_context(
-    out: &mut String,
-    left: &mut dyn Lines,
-    start: usize,
-    count: usize,
-) -> fc_core::Result<()> {
-    let end = (start + count).min(left.count());
-    for index in start..end {
-        let text = left.line(index)?;
-        html_row(
-            out,
-            "same",
-            Some(index + 1),
-            Some(&text),
-            Some(index + 1),
-            Some(&text),
-        );
-    }
-    Ok(())
-}
-
-fn html_row(
-    out: &mut String,
-    class: &str,
-    lno: Option<usize>,
-    ltext: Option<&str>,
-    rno: Option<usize>,
-    rtext: Option<&str>,
-) {
-    out.push_str("<tr class=\"");
-    out.push_str(class);
-    out.push_str("\"><td class=\"no\">");
-    if let Some(n) = lno {
-        out.push_str(&n.to_string());
-    }
-    out.push_str("</td><td class=\"code\">");
-    if let Some(text) = ltext {
-        out.push_str(&html_escape(text.trim_end_matches(['\r', '\n'])));
-    }
-    out.push_str("</td><td class=\"no\">");
-    if let Some(n) = rno {
-        out.push_str(&n.to_string());
-    }
-    out.push_str("</td><td class=\"code\">");
-    if let Some(text) = rtext {
-        out.push_str(&html_escape(text.trim_end_matches(['\r', '\n'])));
-    }
-    out.push_str("</td></tr>\n");
-}
-
-fn html_hunk(out: &mut String, lstart: usize, llen: usize, rstart: usize, rlen: usize) {
-    out.push_str(&format!(
-        "<tr class=\"hunk\"><td colspan=\"4\">@@ -{},{} +{},{} @@</td></tr>\n",
-        lstart + 1,
-        llen,
-        rstart + 1,
-        rlen
-    ));
-}
-
-fn html_gap(out: &mut String, lines: usize) {
-    out.push_str(&format!(
-        "<tr class=\"gap\"><td colspan=\"4\">… {lines} 行相同 …</td></tr>\n"
-    ));
-}
-
-fn html_head(left: &str, right: &str) -> String {
-    format!(
-        concat!(
-            "<!doctype html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n",
-            "<title>fcmp 比较报告</title>\n<style>\n",
-            "body{{background:#14161a;color:#e6e8eb;font:13px/1.5 'Cascadia Mono',Consolas,monospace;margin:24px}}\n",
-            "h1{{font-size:16px;font-weight:600;margin:0 0 12px}}\n",
-            ".labels{{color:#8b93a1;margin:0 0 16px}}\n",
-            ".labels span+span:before{{content:'  ⇄  ';color:#3d7eff}}\n",
-            "table{{border-collapse:collapse;width:100%;table-layout:fixed}}\n",
-            "td{{padding:1px 8px;vertical-align:top;white-space:pre-wrap;word-break:break-all}}\n",
-            "td.no{{width:64px;text-align:right;color:#5d6674;user-select:none}}\n",
-            "tr.diff td.code{{background:#2a1f16}}\n",
-            "tr.minor td.code{{background:#1b2330;color:#8296b4}}\n",
-            "tr.same td.code{{color:#8b93a1}}\n",
-            "tr.hunk td{{background:#22262e;color:#3d7eff;padding:2px 8px;font-weight:600}}\n",
-            "tr.gap td{{color:#5d6674;background:#191c22;padding:2px 8px}}\n",
-            "tr.more td{{color:#5d6674;padding:2px 8px}}\n",
-            "a{{color:#7ea6ff;text-decoration:none}}\n",
-            "a:hover{{text-decoration:underline}}\n",
-            "h2{{font-size:13px;font-weight:600;margin:20px 0 6px;padding-top:8px;border-top:1px solid #2a2e36}}\n",
-            "h2:target{{color:#7ea6ff}}\n",
-            "</style>\n</head>\n<body>\n<h1>fcmp 比较报告</h1>\n",
-            "<p class=\"labels\"><span>{}</span><span>{}</span></p>\n<table>\n"
-        ),
-        html_escape(left),
-        html_escape(right),
-    )
-}
-
-fn csv_row(out: &mut String, side: &str, line: usize, kind: &str, text: &str) {
-    out.push_str(side);
-    out.push(',');
-    out.push_str(&line.to_string());
-    out.push(',');
-    out.push_str(kind);
-    out.push_str(",\"");
-    for ch in text.trim_end_matches(['\r', '\n']).chars() {
-        if ch == '"' {
-            out.push('"');
-        }
-        out.push(ch);
-    }
-    out.push_str("\"\n");
-}
-
-fn html_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 fn binary_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let summary = binary::compare(&cli.left, &cli.right)?;
 
@@ -1172,7 +954,8 @@ fn file_section(
     let mut left_lines = Mapped(&left);
     let mut right_lines = Mapped(&right);
     out.push_str("<table>\n");
-    if render_html_diff(out, &mut left_lines, &mut right_lines, &diff, 2).is_err() {
+    if fc_core::report::render_html_diff(out, &mut left_lines, &mut right_lines, &diff, 2).is_err()
+    {
         out.push_str("<tr><td colspan=\"4\">渲染这一节失败</td></tr>\n");
     }
     out.push_str("</table>\n");
@@ -1489,7 +1272,29 @@ fn table_options(cli: &Cli) -> fc_core::table::TableOptions {
             .map(fc_core::table::parse_column_map)
             .unwrap_or_default(),
         exact_text: false,
+        hidden: cli
+            .ignore_columns
+            .as_deref()
+            .map(parse_columns)
+            .unwrap_or_default(),
+        precision: cli.precision.filter(|places| (1..=9).contains(places)),
     }
+}
+
+/// `3,5`（网格列号，1 起）→ 0 起；认不出的片段跳过，重复的只留一次。
+fn parse_columns(text: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for part in text.split([',', '，', ' ', '\t']) {
+        let part = part.trim();
+        if let Ok(col) = part.parse::<usize>()
+            && col >= 1
+            && !out.contains(&(col - 1))
+        {
+            out.push(col - 1);
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 fn table_settings_line(opts: &fc_core::table::TableOptions) -> String {
@@ -1502,6 +1307,20 @@ fn table_settings_line(opts: &fc_core::table::TableOptions) -> String {
     } else {
         String::new()
     };
+    let hidden = if opts.hidden.is_empty() {
+        String::new()
+    } else {
+        let cols: Vec<String> = opts
+            .hidden
+            .iter()
+            .map(|col| (col + 1).to_string())
+            .collect();
+        format!("，忽略列 {}", cols.join(","))
+    };
+    let precision = opts
+        .precision
+        .map(|places| format!("，按 {places} 位小数判等"))
+        .unwrap_or_default();
     let header = if !opts.map.is_empty() {
         let pairs: Vec<String> = opts
             .map
@@ -1514,7 +1333,7 @@ fn table_settings_line(opts: &fc_core::table::TableOptions) -> String {
     } else {
         "，按列位置映射".to_string()
     };
-    format!("对齐：{key}{tolerance}{header}\n")
+    format!("对齐：{key}{tolerance}{hidden}{precision}{header}\n")
 }
 
 fn table_section_text(name: &str, diff: &fc_core::table::TableDiff) -> String {
@@ -1642,63 +1461,28 @@ fn dir_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cli.format() {
         ReportArg::Json => println!("{}", serde_json::to_string_pretty(&report)?),
         ReportArg::Csv => {
-            let mut out = String::from("rel,status,depth,is_dir\n");
-            for entry in &report.entries {
-                out.push_str(&csv_quote(&entry.rel));
-                out.push(',');
-                out.push_str(status_word(entry.status));
-                out.push(',');
-                out.push_str(&entry.depth.to_string());
-                out.push(',');
-                out.push_str(if entry.is_dir { "true" } else { "false" });
-                out.push('\n');
-            }
-            print!("{out}");
+            print!("{}", fc_core::report::dir_csv(&report));
         }
         ReportArg::Html => {
-            let mut out = html_head(&report.left_label, &report.right_label);
-            out.push_str("<a id=\"top\"></a>\n");
             // 目录行由引擎递归摊平（`compare_dirs` 自带子目录条目与 depth）；
             // 差异文件的目录行带锚点，表格后面跟这个文件的差异表（O11）。
             let mut sections = String::new();
-            let mut linked = 0usize;
-            out.push_str("<tr class=\"hunk\"><td colspan=\"4\">目录比较</td></tr>\n");
+            let mut anchors: std::collections::HashMap<&str, String> =
+                std::collections::HashMap::new();
             for (ix, entry) in report.entries.iter().enumerate() {
-                let class = if entry.status == DirStatus::Same {
-                    "same"
-                } else {
-                    "diff"
-                };
-                let name = if entry.is_dir {
-                    format!("{}/", entry.rel)
-                } else {
-                    entry.rel.clone()
-                };
-                let label = format!("{}{}", "  ".repeat(entry.depth), name);
-                let mut name_html = html_escape(&label);
-                if !entry.is_dir && entry.status == DirStatus::Different {
-                    if let Some(anchor) =
-                        file_section(&mut sections, &cli.left, &cli.right, &entry.rel, ix)
-                    {
-                        name_html = format!("<a href=\"#{anchor}\">{name_html}</a>");
-                        linked += 1;
-                    }
+                if entry.is_dir || entry.status != DirStatus::Different {
+                    continue;
                 }
-                out.push_str(&format!(
-                    "<tr class=\"{class}\"><td class=\"no\"></td><td class=\"code\">{}</td>\
-                     <td class=\"no\">{}</td><td class=\"code\">{name_html}</td></tr>\n",
-                    html_escape(status_word(entry.status)),
-                    entry.depth
-                ));
+                if let Some(anchor) =
+                    file_section(&mut sections, &cli.left, &cli.right, &entry.rel, ix)
+                {
+                    anchors.insert(entry.rel.as_str(), anchor);
+                }
             }
-            html_gap(
-                &mut out,
-                report.stats.same
-                    + report.stats.different
-                    + report.stats.left_only
-                    + report.stats.right_only,
-            );
-            out.push_str("</table>\n");
+            let linked = anchors.len();
+            let (mut out, _) = fc_core::report::dir_html_table(&report, |entry| {
+                anchors.get(entry.rel.as_str()).cloned()
+            });
             if linked > 0 {
                 out.push_str(&format!(
                     "<p class=\"labels\">已链接 {linked} 个差异文件的详细差异，点目录行里的名字跳过去。</p>\n"
@@ -1748,27 +1532,6 @@ fn dir_report(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     } else {
         ExitCode::SUCCESS
     })
-}
-
-fn csv_quote(text: &str) -> String {
-    let mut out = String::from("\"");
-    for ch in text.chars() {
-        if ch == '"' {
-            out.push('"');
-        }
-        out.push(ch);
-    }
-    out.push('"');
-    out
-}
-
-fn status_word(status: DirStatus) -> &'static str {
-    match status {
-        DirStatus::Same => "same",
-        DirStatus::LeftOnly => "left_only",
-        DirStatus::RightOnly => "right_only",
-        DirStatus::Different => "different",
-    }
 }
 
 /// `--struct`：JSON / HTML / DOCX 按路径配对比较（`FMT-08` 的 CLI 侧）。

@@ -34,6 +34,7 @@ mod settings;
 mod shellmenu;
 mod store;
 mod theme;
+mod transfer_journal;
 mod update;
 
 use std::cell::{Cell, RefCell};
@@ -1215,6 +1216,56 @@ struct SideSel {
     anchor: Option<String>,
 }
 
+/// 外部改动重比前记下的位置（R2）：重读同一对文件后按原文找回那一处，
+/// 光标与视口别再跳回第一处差异。
+#[derive(Clone, Debug, Default)]
+struct Restore {
+    left: String,
+    right: String,
+    /// 光标那一行两侧的原文（单侧的行另一侧是空串）。
+    key: (String, String),
+    /// 重比前光标所在的视觉行、视口首行（都按 `visible_rows` 的下标）。
+    focus: usize,
+    top: usize,
+}
+
+/// 视觉行 → 两侧原文：重比之后靠它认出「还是同一处」（R2）。
+fn row_key(diff: &model::FileDiff, row: model::SectionRow) -> Option<(String, String)> {
+    let text = |ix: usize| {
+        diff.lines
+            .get(ix)
+            .map(|line| (line.kind, line.text.as_str()))
+    };
+    Some(match row {
+        model::SectionRow::Line(ix) => {
+            let (kind, body) = text(ix)?;
+            match kind {
+                model::LineKind::Removed => (body.to_string(), String::new()),
+                model::LineKind::Added => (String::new(), body.to_string()),
+                _ => (body.to_string(), body.to_string()),
+            }
+        }
+        model::SectionRow::Pair(left, right) => (
+            text(left).map_or_else(String::new, |(_, body)| body.to_string()),
+            text(right).map_or_else(String::new, |(_, body)| body.to_string()),
+        ),
+        _ => return None,
+    })
+}
+
+/// 在新视图里找回 `anchor` 那一行：原文一模一样里挑离原下标最近的那条。
+fn restore_row(
+    diff: &model::FileDiff,
+    rows: &[model::SectionRow],
+    anchor: &Restore,
+) -> Option<usize> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| row_key(diff, **row).is_some_and(|key| key == anchor.key))
+        .min_by_key(|(ix, _)| ix.abs_diff(anchor.focus))
+        .map(|(ix, _)| ix)
+}
+
 /// 别的一行在「选中 / 多选 / 都不是」三态里的哪一种（画半栏底色用）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CellHot {
@@ -1474,6 +1525,8 @@ struct DiskPlan {
     cancel: Arc<AtomicBool>,
     /// 后台线程跑完了（做完 / 取消都算）。
     finished: Arc<AtomicBool>,
+    /// 整批搬运的账本（R4）：每做完一项落一次盘，中途断了下次还能接着传。
+    journal: Option<transfer_journal::Journal>,
 }
 
 impl DiskPlan {
@@ -1500,6 +1553,7 @@ impl DiskPlan {
             pause: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
             finished: Arc::new(AtomicBool::new(false)),
+            journal: None,
         }
     }
 
@@ -1540,6 +1594,7 @@ impl DiskPlan {
         let pause = self.pause.clone();
         let cancel = self.cancel.clone();
         let finished = self.finished.clone();
+        let mut journal = self.journal.take();
         std::thread::spawn(move || {
             for (ix, rel) in rels.iter().enumerate() {
                 // 暂停：原地等，取消优先。
@@ -1610,6 +1665,19 @@ impl DiskPlan {
                     }
                 }
                 tried.fetch_add(1, Ordering::Relaxed);
+                // 做成与失败都算「处理过」：账本里记上，接着传时不会重试同一项。
+                if let Some(journal) = journal.as_mut() {
+                    journal.done.push(rel.clone());
+                    transfer_journal::save(journal);
+                }
+            }
+            // 整批都处理过了就删账本；还有没做的（取消 / 关窗口）就留着。
+            if let Some(journal) = journal {
+                if journal.pending().is_empty() {
+                    transfer_journal::clear();
+                } else {
+                    transfer_journal::save(&journal);
+                }
             }
             finished.store(true, Ordering::SeqCst);
         });
@@ -1892,7 +1960,8 @@ struct Fcmp {
     table_key: usize,
     /// 表格数值容差：差在这个数以内算相同。
     table_tolerance: f64,
-    /// 表格设置弹层开着，以及正在改哪个字段（0 = 主键列，1 = 容差，2 = 列映射）。
+    /// 表格设置弹层开着，以及正在改哪个字段（0 = 主键列，1 = 容差，2 = 列映射，
+    /// 3 = 忽略列，4 = 显示精度）。
     table_open: bool,
     table_field: usize,
     table_key_text: String,
@@ -1900,6 +1969,10 @@ struct Fcmp {
     /// 用户手写的列映射原文（`1:3, 3:1`，1 起）：表头改过名、自动配不上时靠它指。
     /// 空 = 自动（有表头按表头名配，否则按位置）。
     table_map_text: String,
+    /// 不参与比较的列，原文 `3,5`（网格列号 1 起，M1）。
+    table_hidden_text: String,
+    /// 数值按显示精度判等的小数位原文，空 = 不看精度（M1）。
+    table_prec_text: String,
     /// xlsx 看第几张工作表（0 起），以及这份工作簿的工作表名（多张时工具栏才出切换）。
     /// `sheet_for` 记着这份名单是为哪一对文件取的——换文件才归零，切表不归零。
     sheet_index: usize,
@@ -1926,6 +1999,8 @@ struct Fcmp {
     /// 正在跑的那次比较的中止开关；「停止」按钮把它置位，扫描线程在每个目录、
     /// 每个待校验文件上检查它。
     cancel_scan: Option<Arc<AtomicBool>>,
+    /// 正在生成 / 写出的比较报告（M4）；置位就放弃这次导出。
+    exporting: Option<Arc<AtomicBool>>,
     /// 当前标签是「两个文件直接比」，没有目录会话，两侧就是路径框里的那两个文件。
     pair: bool,
     status: SharedString,
@@ -1958,6 +2033,8 @@ struct Fcmp {
     jump_after_load: Option<bool>,
     /// 写回后重读时，从「刚写过的这一行」往后找下一处（UX-01）。
     jump_after_load_line: Option<usize>,
+    /// 外部改动触发的重读要拉回原位（R2），见 [`Restore`]。
+    restore: Option<Restore>,
     /// 因为「写回 / 同步 / 复制」触发了重新加载时，加载完成要顶回状态行的那句提示。
     /// 否则 `view.summary()` 会把「写好了，可 Ctrl+Z」当场盖掉（BUG-09 / BUG-11）。
     pending_note: Option<SharedString>,
@@ -2201,6 +2278,8 @@ struct Fcmp {
     /// 目录侧搬运的队列（R2-4）：复制 / 移动 / 删除逐项做，项与项之间可暂停、可取消。
     /// 和归档队列共用 `archive_paused`、共用操作条上那组「暂停 / 继续 / 取消」。
     disk_plan: Option<DiskPlan>,
+    /// 上次没做完的整批搬运（R4）：启动时从账本读出来，用户点「接着传」才动手。
+    resume: Option<transfer_journal::Journal>,
     /// 搬运循环的代号：暂停再继续会起新循环，老循环看到代号变了就自己退出。
     disk_gen: u64,
     /// 「移动到归档」成功后要删掉的来源（目录侧，删了进撤销栈）。
@@ -2323,6 +2402,8 @@ impl Fcmp {
             table_key_text: String::new(),
             table_tol_text: String::new(),
             table_map_text: String::new(),
+            table_hidden_text: String::new(),
+            table_prec_text: String::new(),
             sheet_index: 0,
             sheet_names: Vec::new(),
             sheet_for: String::new(),
@@ -2336,6 +2417,7 @@ impl Fcmp {
             flat: false,
             scan_progress: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             cancel_scan: None,
+            exporting: None,
             status: tr("填写左右路径后按回车或点「比较」").into(),
             busy: false,
             picking: false,
@@ -2352,6 +2434,7 @@ impl Fcmp {
             theme_menu: None,
             jump_after_load: None,
             jump_after_load_line: None,
+            restore: None,
             pending_note: None,
             overrides: edit::Overrides::default(),
             undo_edits: [Vec::new(), Vec::new()],
@@ -2456,6 +2539,7 @@ impl Fcmp {
             archive_queue_label: String::new(),
             archive_paused: false,
             disk_plan: None,
+            resume: None,
             disk_gen: 0,
             archive_queue_preselect: None,
             archive_after_delete: Vec::new(),
@@ -2471,6 +2555,8 @@ impl Fcmp {
         };
         // 会话列表和上次的路径一起读进来。
         app.saved = store::load();
+        // 上次没做完的整批搬运（R4）：账本还在就摆到工具栏上等用户决定接着传还是丢掉。
+        app.resume = transfer_journal::load();
         // 更新源偏好只有一处用处（清单的尝试顺序），读盘时顺手装进 `update`
         update::set_source_pref(&app.saved.update_source);
         // 界面语言：上次的选择；`FCMP_LANG=zh|en` 可临时盖掉（验收 / 脚本用）。
@@ -3440,6 +3526,8 @@ impl Fcmp {
             self.home = true;
             self.active = 0;
             self.reset_compare();
+            // 会话结束，归档解包缓存也就没用了，顺手把临时目录放掉。
+            fc_core::archive::clear_extraction_cache();
             self.tab_name.clear();
             self.pending_expanded.clear();
             self.left_path.clear();
@@ -4792,6 +4880,22 @@ impl Fcmp {
                         2,
                         cx,
                     ))
+                    .child(field(
+                        trs("忽略列"),
+                        trs("不参与比较的列，逗号分隔，1 起；整列差异不算"),
+                        &self.table_hidden_text,
+                        self.table_field == 3,
+                        3,
+                        cx,
+                    ))
+                    .child(field(
+                        trs("显示精度"),
+                        trs("小数位数，按这么多位四舍五入后判等；留空 = 比到尾差"),
+                        &self.table_prec_text,
+                        self.table_field == 4,
+                        4,
+                        cx,
+                    ))
                     .children(self.sheet_picker(cx))
                     .child(
                         div()
@@ -5915,6 +6019,31 @@ impl Fcmp {
     // ==== 6 文件比较 · 编辑保存 · 归档任务 ====
     // ====================================================================
     fn open_files(&mut self, left: PathBuf, right: PathBuf, cx: &mut Context<Self>) {
+        // 同一对文件重读（外部改动触发的自动重比）时先记下眼睛在哪一行，
+        // 比完拉回原处；换了一对文件就不带过去（R2）。
+        self.restore = {
+            let pair = (
+                left.to_string_lossy().to_string(),
+                right.to_string_lossy().to_string(),
+            );
+            self.pair
+                .then(|| {
+                    let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+                        return None;
+                    };
+                    let rows = self.visible_rows();
+                    let focus = self.line_focus.min(rows.len().saturating_sub(1));
+                    let key = row_key(diff, *rows.get(focus)?)?;
+                    Some(Restore {
+                        left: pair.0,
+                        right: pair.1,
+                        key,
+                        focus,
+                        top: self.line_view.0.min(focus),
+                    })
+                })
+                .flatten()
+        };
         self.token += 1;
         let token = self.token;
         self.sync_pending = None;
@@ -5959,6 +6088,10 @@ impl Fcmp {
         // 「网格 / 文本」这个开关都不看 —— 人家点名要十六进制，就别再给行视图。
         let rule = self.pair_rule();
         let table_any = self.table_mode_any();
+        let pair_key = (
+            left.to_string_lossy().to_string(),
+            right.to_string_lossy().to_string(),
+        );
         let task = cx.background_executor().spawn(async move {
             if rule != fileview::Rule::Auto {
                 return fileview::forced(
@@ -6035,7 +6168,14 @@ impl Fcmp {
                 }
                 this.kick_sheet_counts(cx);
                 this.debug_after_load(cx);
-                this.x_shift = 0.0;
+                let restored = this.restore.take().is_some_and(|anchor| {
+                    anchor.left == pair_key.0
+                        && anchor.right == pair_key.1
+                        && this.apply_restore(&anchor, cx)
+                });
+                if !restored {
+                    this.x_shift = 0.0;
+                }
                 cx.notify();
             })
             .ok();
@@ -7037,6 +7177,29 @@ impl Fcmp {
     /// 改了比较规则（对齐算法 / 忽略空白 / 忽略大小写）之后，把当前文件重算一遍。
     /// 把建好的视图装上去：手动对齐的行对在这里重新应用一次（O10），
     /// 这样刷新、改选项、编辑后重建视图，钉过的行仍然钉在一起。
+    /// 外部改动重比完：把光标与视口拉回原来那一处（R2）。返回是否真的找回来了。
+    fn apply_restore(&mut self, anchor: &Restore, cx: &mut Context<Self>) -> bool {
+        let Some(FileView::Lines { diff, .. }) = self.file.as_ref() else {
+            return false;
+        };
+        let rows = self.visible_rows();
+        let Some(found) = restore_row(diff, &rows, anchor) else {
+            return false;
+        };
+        let top = (anchor.top + found)
+            .saturating_sub(anchor.focus)
+            .min(rows.len() - 1);
+        self.line_focus = found;
+        self.line_scroll
+            .scroll_to_item(self.item_ix(top), ScrollStrategy::Top);
+        debug_event(&format!(
+            "restore: 光标回到第 {found} 行（原 {}）",
+            anchor.focus
+        ));
+        cx.notify();
+        true
+    }
+
     fn install_view(&mut self, mut view: FileView) {
         if !self.pins.is_empty() {
             fileview::apply_pins(&mut view, &self.pins);
@@ -7299,6 +7462,8 @@ impl Fcmp {
             table_key: self.table_key + 1,
             table_tolerance: self.table_tolerance,
             table_map: self.table_map_text.clone(),
+            table_hidden: self.table_hidden_text.clone(),
+            table_precision: parse_table_precision(&self.table_prec_text).unwrap_or(0),
             flat: self.flat,
         }
     }
@@ -7322,6 +7487,12 @@ impl Fcmp {
         self.table_key = rules.table_key.max(1) - 1;
         self.table_tolerance = rules.table_tolerance.abs();
         self.table_map_text = rules.table_map.clone();
+        self.table_hidden_text = rules.table_hidden.clone();
+        self.table_prec_text = if rules.table_precision > 0 {
+            rules.table_precision.to_string()
+        } else {
+            String::new()
+        };
         self.flat = rules.flat;
     }
 
@@ -7378,6 +7549,8 @@ impl Fcmp {
             tolerance: self.table_tolerance,
             sheet: self.sheet_index,
             map: parse_table_map(&self.table_map_text),
+            hidden: parse_table_hidden(&self.table_hidden_text),
+            precision: parse_table_precision(&self.table_prec_text),
         })
     }
 
@@ -7598,8 +7771,13 @@ impl Fcmp {
             return;
         };
         let key = format!(
-            "{}\u{0}{}|{}|{}",
-            self.sheet_for, self.table_key, self.table_tolerance, self.ignore_case
+            "{}\u{0}{}|{}|{}|{}|{}",
+            self.sheet_for,
+            self.table_key,
+            self.table_tolerance,
+            self.ignore_case,
+            self.table_hidden_text.trim(),
+            self.table_prec_text.trim()
         );
         self.sheet_counts_key = key;
         self.sheet_counts.clear();
@@ -7608,6 +7786,8 @@ impl Fcmp {
             tolerance: self.table_tolerance,
             sheet: 0,
             map: parse_table_map(&self.table_map_text),
+            hidden: parse_table_hidden(&self.table_hidden_text),
+            precision: parse_table_precision(&self.table_prec_text),
         };
         let ignore_case = self.ignore_case;
         cx.spawn(async move |this, cx| {
@@ -9212,6 +9392,12 @@ impl Fcmp {
         } else {
             "0".to_string()
         };
+        self.table_hidden_text = parse_table_hidden(&self.table_hidden_text)
+            .iter()
+            .map(|col| (col + 1).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.table_prec_text = self.table_prec_text.trim().to_string();
         cx.notify();
     }
 
@@ -9226,9 +9412,17 @@ impl Fcmp {
             .abs();
         let map_text = self.table_map_text.trim().to_string();
         let map = parse_table_map(&map_text);
+        let hidden = parse_table_hidden(&self.table_hidden_text);
+        let precision = parse_table_precision(&self.table_prec_text);
         self.table_key = key - 1;
         self.table_tolerance = tolerance;
         self.table_map_text = map_text.clone();
+        self.table_hidden_text = hidden
+            .iter()
+            .map(|col| (col + 1).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.table_prec_text = self.table_prec_text.trim().to_string();
         self.table_open = false;
         self.table_mode = true;
         let map_note = if map_text.is_empty() {
@@ -9245,8 +9439,19 @@ impl Fcmp {
         } else {
             trf(format!("，列映射 {} 对", map.len()))
         };
+        let more = format!(
+            "{}{}",
+            if hidden.is_empty() {
+                String::new()
+            } else {
+                trf(format!("，忽略 {} 列", hidden.len()))
+            },
+            precision
+                .map(|places| trf(format!("，按 {} 位小数判等", places)))
+                .unwrap_or_default()
+        );
         self.status = trf(format!(
-            "表格对齐：按第 {key} 列主键配对{}{map_note}",
+            "表格对齐：按第 {key} 列主键配对{}{map_note}{more}",
             if tolerance > 0.0 {
                 trf(format!("，数值容差 {tolerance}"))
             } else {
@@ -9661,6 +9866,7 @@ impl Fcmp {
             // 重入竞态：轮询过程中 run 已被取走，直接返回，不再重复消费。
             return true;
         };
+        let target = run.target.clone();
         let outcome = run
             .outcome
             .lock()
@@ -9697,7 +9903,15 @@ impl Fcmp {
             let label = std::mem::take(&mut self.archive_queue_label);
             let keep = self.archive_queue_preselect.take();
             self.preselect = keep.or_else(|| self.selected.clone());
-            self.status = trf(format!("{label}：完成（Ctrl+Z 整份退回）")).into();
+            // RAR / 7z 是整份重建：写回保不住的元数据在这儿明说，不静默丢。
+            let loss = target
+                .as_deref()
+                .and_then(fc_core::archive::rebuild_loss)
+                .map(|loss| tr(loss).to_string());
+            self.status = match loss {
+                Some(loss) => trf(format!("{label}：完成（Ctrl+Z 整份退回；{loss}）")).into(),
+                None => trf(format!("{label}：完成（Ctrl+Z 整份退回）")).into(),
+            };
             self.start_scan(cx);
         } else {
             self.next_job(cx);
@@ -9788,6 +10002,19 @@ impl Fcmp {
             let rels = plan.rels.clone();
             plan.slots = rels.iter().map(|rel| self.ops.reserve_slot(rel)).collect();
         }
+        // 整批复制 / 移动先落一份账本（R4）：每做完一项写一次，中途取消、关窗口、
+        // 断电之后下次启动还能接着传。
+        let tracked = match plan.kind {
+            DiskKind::Copy => Some(transfer_journal::Kind::Copy),
+            DiskKind::Move => Some(transfer_journal::Kind::Move),
+            DiskKind::Delete => None,
+        };
+        if plan.journal.is_none()
+            && let (Some(kind), Some(to)) = (tracked, plan.to.as_ref())
+        {
+            plan.journal = Some(transfer_journal::begin(kind, &plan.from, to, &plan.rels));
+        }
+        self.resume = None;
         self.archive_paused = false;
         self.status = SharedString::from(trf(format!(
             "{}：0/{} 项开始（可暂停 / 取消）",
@@ -9811,12 +10038,58 @@ impl Fcmp {
             pause: plan.pause.clone(),
             cancel: plan.cancel.clone(),
             finished: plan.finished.clone(),
+            journal: plan.journal.clone(),
             ..runner
         };
         self.disk_plan = Some(plan);
         runner.run();
         cx.notify();
         self.pump_disk_plan(cx);
+    }
+
+    /// 接着上次没做完的整批搬运（R4）：只补没做的那些项，做过的照账本跳过。
+    fn resume_transfer(&mut self, cx: &mut Context<Self>) {
+        let Some(journal) = self.resume.take() else {
+            return;
+        };
+        let pending = journal.pending();
+        if pending.is_empty() || !journal.from.is_dir() || !journal.to.is_dir() {
+            transfer_journal::clear();
+            self.status = tr("上次的搬运没法接着传（目录不见了）").into();
+            return cx.notify();
+        }
+        let (kind, label) = match journal.kind {
+            transfer_journal::Kind::Copy => (DiskKind::Copy, tr("复制").to_string()),
+            transfer_journal::Kind::Move => (DiskKind::Move, tr("移动").to_string()),
+        };
+        let preselect = pending.first().cloned();
+        let plan = DiskPlan {
+            journal: Some(journal.clone()),
+            ..DiskPlan::new(
+                kind,
+                journal.from.clone(),
+                Some(journal.to.clone()),
+                pending,
+                &label,
+                preselect,
+                Vec::new(),
+            )
+        };
+        self.start_disk_plan(plan, cx);
+    }
+
+    /// 丢掉上次没做完的账本（R4）：已经搬过去的东西不动，只是不再提这件事。
+    fn discard_transfer(&mut self, cx: &mut Context<Self>) {
+        let verb = self.resume.take().map_or_else(
+            || tr("搬运").to_string(),
+            |journal| match journal.kind {
+                transfer_journal::Kind::Copy => tr("复制").to_string(),
+                transfer_journal::Kind::Move => tr("移动").to_string(),
+            },
+        );
+        transfer_journal::clear();
+        self.status = trf(format!("已清掉上次没做完的{verb}账本")).into();
+        cx.notify();
     }
 
     /// 每 100ms 看一眼后台线程做到哪儿了：没完就刷进度，完了就收尾。
@@ -9911,10 +10184,18 @@ impl Fcmp {
         self.archive_paused = false;
         self.preselect = plan.preselect.clone().or_else(|| self.selected.clone());
         let message = if canceled {
-            SharedString::from(trf(format!(
-                "已取消{}：做完 {done} 项，剩下的 {left} 项没动（做过的可 Ctrl+Z 撤销）",
-                plan.label
-            )))
+            // 账本里还有没做的项：工具栏上立刻摆出「接着传」，不用等重启。
+            self.resume = transfer_journal::load();
+            let tail = if self.resume.is_some() {
+                tr("（下次启动可接着传）")
+            } else {
+                String::new()
+            };
+            let text = trf(format!(
+                "已取消{}：做完 {} 项，剩下的 {} 项没动（做过的可 Ctrl+Z 撤销）",
+                plan.label, done, left
+            )) + &tail;
+            SharedString::from(text)
         } else if errors.is_empty() {
             SharedString::from(trf(format!(
                 "{}完成 {done} 项（Ctrl+Z 逐条撤销）",
@@ -15274,6 +15555,15 @@ impl Fcmp {
         }
 
         // ---- L0 模态层 ----
+        // 报告还在后台生成：Esc 让它到此为止（写盘前就会放弃）。
+        if self.exporting.is_some() && keystroke.key == "escape" {
+            if let Some(cancel) = &self.exporting {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            self.status = tr("导出报告已取消").into();
+            cx.notify();
+            return;
+        }
         // F1 速查本质是「看」的界面，开着就吞掉除 F1 / Esc 以外的所有键。
         if self.help_open {
             if matches!(keystroke.key.as_str(), "f1" | "escape") {
@@ -15384,22 +15674,25 @@ impl Fcmp {
                 }
                 "enter" => self.commit_table_settings(cx),
                 "tab" => {
-                    self.table_field = (self.table_field + 1) % 3;
+                    self.table_field = (self.table_field + 1) % 5;
                     cx.notify();
                 }
                 "backspace" => {
                     match self.table_field {
                         0 => self.table_key_text.pop(),
                         1 => self.table_tol_text.pop(),
-                        _ => self.table_map_text.pop(),
+                        2 => self.table_map_text.pop(),
+                        3 => self.table_hidden_text.pop(),
+                        _ => self.table_prec_text.pop(),
                     };
                     cx.notify();
                 }
                 _ => {
                     if let Some(text) = typed_text(keystroke) {
-                        // 主键列只收数字；容差再多一个小数点；列映射收数字和 : , 空格。
+                        // 主键列与显示精度只收数字；容差再多一个小数点；
+                        // 列映射与忽略列收数字和 : , 空格。
                         let filtered: String = match self.table_field {
-                            0 => text.chars().filter(|ch| ch.is_ascii_digit()).collect(),
+                            0 | 4 => text.chars().filter(|ch| ch.is_ascii_digit()).collect(),
                             1 => text
                                 .chars()
                                 .filter(|ch| ch.is_ascii_digit() || *ch == '.')
@@ -15413,7 +15706,9 @@ impl Fcmp {
                             match self.table_field {
                                 0 => self.table_key_text.push_str(&filtered),
                                 1 => self.table_tol_text.push_str(&filtered),
-                                _ => self.table_map_text.push_str(&filtered),
+                                2 => self.table_map_text.push_str(&filtered),
+                                3 => self.table_hidden_text.push_str(&filtered),
+                                _ => self.table_prec_text.push_str(&filtered),
                             }
                             cx.notify();
                         }
@@ -16632,6 +16927,143 @@ impl Fcmp {
         .detach();
     }
 
+    /// 导出比较报告（M4）：报告格式与命令行同一份，写进用户选的文件里。
+    fn export_report(&mut self, cx: &mut Context<Self>) {
+        let (left, right) = (
+            self.left_path.trim().to_string(),
+            self.right_path.trim().to_string(),
+        );
+        if left.is_empty() || right.is_empty() {
+            self.status = tr("两边还没选齐，没有可导出的比较结果").into();
+            return cx.notify();
+        }
+        let source = if self.pair {
+            ExportSource::Pair {
+                left: PathBuf::from(left),
+                right: PathBuf::from(right),
+            }
+        } else if self.session.is_some() {
+            ExportSource::Dir {
+                left: PathBuf::from(left),
+                right: PathBuf::from(right),
+            }
+        } else {
+            self.status = tr("先比较一对文件或两个目录，再来导出报告").into();
+            return cx.notify();
+        };
+        let opts = self.diff_opts();
+        let job = ExportJob {
+            source,
+            opts,
+            context: self.context,
+        };
+        let start = PathBuf::from(self.left_path.trim());
+        let name = tr("比较报告.html");
+        self.run_dialog(
+            cx,
+            "正在选择报告的保存位置…",
+            move || {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("导出比较报告")
+                    .set_file_name(name)
+                    .add_filter("HTML", &["html"])
+                    .add_filter("CSV", &["csv"])
+                    .add_filter("JSON", &["json"]);
+                let dir = if start.is_dir() {
+                    Some(start.clone())
+                } else {
+                    start.parent().map(|parent| parent.to_path_buf())
+                };
+                if let Some(dir) = dir.filter(|dir| dir.is_dir()) {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog.save_file()
+            },
+            move |this, path, cx| this.start_export(job, path, cx),
+        );
+    }
+
+    /// 报告在后台算、后台写：目录报告要整棵树扫一遍，不能占界面线程。
+    fn start_export(&mut self, job: ExportJob, path: PathBuf, cx: &mut Context<Self>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.exporting = Some(cancel.clone());
+        self.status = trf(format!("正在导出报告到 {}", path.display())).into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let cancel_for_job = cancel.clone();
+            let path_for_job = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { build_report(&job, &path_for_job, &cancel_for_job) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.exporting = None;
+                this.status = match result {
+                    Ok(text) => match std::fs::write(&path, text.as_bytes()) {
+                        Ok(()) => trf(format!("报告已导出到 {}", path.display())).into(),
+                        Err(err) => trf(format!("报告写不进去：{err}")).into(),
+                    },
+                    Err(ReportError::Canceled) => tr("已取消导出报告").into(),
+                    Err(ReportError::Failed(message)) => trf(format!("导出失败：{message}")).into(),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 在独立线程上开一个对话框，选完回前台交给 `done`（Esc / 取消只恢复状态行）。
+    ///
+    /// 和 [`Self::pick_offscreen`] 同一套原因：`rfd` 必须是 STA 线程、且不能在界面
+    /// 线程上跑自己的模态循环。
+    fn run_dialog<T: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        busy: &'static str,
+        open: impl FnOnce() -> Option<T> + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        if self.picking {
+            return;
+        }
+        self.picking = true;
+        let previous = self.status.clone();
+        self.status = tr(busy).into();
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel::<Option<T>>();
+        std::thread::spawn(move || {
+            tx.send(open()).ok();
+        });
+
+        cx.spawn(async move |this, cx| {
+            let picked = loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                match rx.try_recv() {
+                    Ok(picked) => break picked,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
+                }
+            };
+            this.update(cx, |this, cx| {
+                this.picking = false;
+                match picked {
+                    Some(value) => done(this, value, cx),
+                    _ => {
+                        this.status = previous.clone();
+                        this.chain_pick = false;
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 主页「比较文件夹 / 比较归档」的连选：一侧选完，另一侧还空着就接着开对话框。
     fn chain_next(&mut self, done: Side, archives: bool, cx: &mut Context<Self>) {
         if !self.chain_pick {
@@ -17037,6 +17469,45 @@ impl Fcmp {
             .gap_1()
             .flex_1()
             .min_w_0();
+        // 上次没做完的整批搬运（R4）：接着传 / 丢掉，两枚都摆出来。
+        if let Some(journal) = &self.resume {
+            let verb = match journal.kind {
+                transfer_journal::Kind::Copy => tr("复制"),
+                transfer_journal::Kind::Move => tr("移动"),
+            };
+            let resume = trf(format!("继续上次的{verb}（剩 {} 项）", journal.left()));
+            let pill = |id: &'static str, text: SharedString, accent: bool| {
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .px_2()
+                    .h(px(26.0))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if accent { ACCENT } else { BORDER }))
+                    .bg(rgb(FIELD))
+                    .text_xs()
+                    .text_color(rgb(if accent { ACCENT } else { FG }))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(FIELD_ACTIVE)))
+                    .child(text)
+            };
+            bar = bar
+                .child(
+                    pill("resume-transfer", resume.into(), true).on_click(
+                        cx.listener(|this, _event, _window, cx| this.resume_transfer(cx)),
+                    ),
+                )
+                .child(
+                    pill("discard-transfer", trs("丢掉").into(), false).on_click(cx.listener(
+                        |this, _event, _window, cx| {
+                            this.discard_transfer(cx);
+                        },
+                    )),
+                );
+        }
         // 显示范围（全部 / 仅差异 / 仅相同 …）：值型下拉，保留文字。
         bar = bar.child(
             div()
@@ -17147,6 +17618,16 @@ impl Fcmp {
                 false,
                 true,
                 |this, cx| this.swap_sides(cx),
+                cx,
+            ))
+            // 导出报告（M4）：整棵目录树出一份，格式看保存时的扩展名。
+            .child(glyph_button(
+                "icons/doc.svg",
+                "dir-export",
+                trs("导出比较报告"),
+                false,
+                self.session.is_some() && self.exporting.is_none(),
+                |this, cx| this.export_report(cx),
                 cx,
             ))
             .child(sep())
@@ -17426,6 +17907,16 @@ impl Fcmp {
                     |this, cx| this.jump_line(true, cx),
                     cx,
                 ))
+                // 导出报告（M4）：和命令行同一份 HTML / CSV，行级差异也能存档。
+                .child(glyph_button(
+                    "icons/doc.svg",
+                    "file-export",
+                    trs("导出比较报告"),
+                    false,
+                    self.exporting.is_none(),
+                    |this, cx| this.export_report(cx),
+                    cx,
+                ))
                 .child(sep());
             // 行比半栏宽时给一组横向移动：整段文字左右平移，行号列和中线都不动。
             if self.max_x_shift() > 0.0 || self.x_shift > 0.0 {
@@ -17699,7 +18190,7 @@ impl Fcmp {
                 // 所以「看第几张工作表」不在这儿加控件：切换在弹层里，
                 // 当前看的是哪张写在底部状态栏摘要里。
                 let summary = trf(format!(
-                    "主键 {} · 容差 {}{}",
+                    "主键 {} · 容差 {}{}{}{}",
                     self.table_key + 1,
                     if self.table_tolerance > 0.0 {
                         format!("{}", self.table_tolerance)
@@ -17709,6 +18200,14 @@ impl Fcmp {
                     match parse_table_map(&self.table_map_text).len() {
                         0 => String::new(),
                         n => trf(format!(" · 映射 {n} 对")),
+                    },
+                    match parse_table_hidden(&self.table_hidden_text).len() {
+                        0 => String::new(),
+                        n => trf(format!(" · 忽略 {} 列", n)),
+                    },
+                    match parse_table_precision(&self.table_prec_text) {
+                        None => String::new(),
+                        Some(places) => trf(format!(" · {} 位小数判等", places)),
                     }
                 ));
                 bar = bar.child(
@@ -21523,22 +22022,20 @@ fn set_image_mode(this: &mut Fcmp, mode: ImageMode, cx: &mut Context<Fcmp>) {
                 return;
             }
             match result {
-                Ok(fc_core::image_diff::HeatResult::Ok(map)) => {
-                    this.status = trf(format!("热力图已生成：{} 个像素不同", map.differing)).into();
+                Ok(map) => {
+                    let scaled = map.scaled.map(|(l, r)| {
+                        trf(format!("（右图 {}×{} 已缩放到 {}×{}）", r.0, r.1, l.0, l.1))
+                    });
+                    let tail = scaled.unwrap_or_default();
+                    this.status =
+                        trf(format!("热力图已生成：{} 个像素不同{tail}", map.differing)).into();
                     this.heat = Some(HeatState {
                         path: map.path.clone(),
                         summary: trf(format!(
-                            "{}×{} · {} 个像素不同（蓝少 → 红多）",
+                            "{}×{} · {} 个像素不同（蓝少 → 红多）{tail}",
                             map.width, map.height, map.differing
                         )),
                     });
-                }
-                Ok(fc_core::image_diff::HeatResult::SizeMismatch { left, right }) => {
-                    this.status = trf(format!(
-                        "两张图尺寸不同（{}×{} vs {}×{}），没法逐像素比",
-                        left.0, left.1, right.0, right.1
-                    ))
-                    .into();
                 }
                 Err(err) => this.status = trf(format!("热力图失败：{err}")).into(),
             }
@@ -23897,6 +24394,8 @@ impl Fcmp {
             tolerance: self.table_tolerance,
             sheet: self.sheet_index,
             map: parse_table_map(&self.table_map_text),
+            hidden: parse_table_hidden(&self.table_hidden_text),
+            precision: parse_table_precision(&self.table_prec_text),
         }
     }
 
@@ -23990,6 +24489,139 @@ fn grid_col_at(cols: &[f32], x: f32) -> Option<(usize, f32)> {
 /// 界面只管把原文传下去（`1:3, 3:1`，1 起，逗号 / 空格分隔）。
 fn parse_table_map(text: &str) -> Vec<(usize, usize)> {
     fc_core::table::parse_column_map(text)
+}
+
+/// 忽略列原文（`3,5`，网格列号 1 起）→ 网格列号（0 起）。认不出的数字直接跳过。
+fn parse_table_hidden(text: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for part in text.split([',', '，', ' ', '\t']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Ok(col) = part.parse::<usize>()
+            && col >= 1
+            && !out.contains(&(col - 1))
+        {
+            out.push(col - 1);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// 显示精度原文 → 小数位；空或 0 当作不看精度。
+fn parse_table_precision(text: &str) -> Option<u32> {
+    text.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|places| (1..=9).contains(places))
+}
+
+/// 导出报告的来源：两个目录（含归档）或一对文件。
+enum ExportSource {
+    Dir { left: PathBuf, right: PathBuf },
+    Pair { left: PathBuf, right: PathBuf },
+}
+
+/// 一次导出要带进后台线程的全部东西。
+struct ExportJob {
+    source: ExportSource,
+    opts: fc_core::DiffOptions,
+    context: usize,
+}
+
+enum ReportError {
+    Canceled,
+    Failed(String),
+}
+
+/// 报告格式按保存时的扩展名定，认不出就当 HTML。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportFormat {
+    Html,
+    Csv,
+    Json,
+}
+
+impl ReportFormat {
+    fn of_path(path: &Path) -> Self {
+        match path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("csv") => ReportFormat::Csv,
+            Some("json") => ReportFormat::Json,
+            _ => ReportFormat::Html,
+        }
+    }
+}
+
+fn build_report(
+    job: &ExportJob,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> std::result::Result<String, ReportError> {
+    let format = ReportFormat::of_path(path);
+    let canceled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+    match &job.source {
+        ExportSource::Dir { left, right } => {
+            let report = fc_core::compare_dirs(left, right, &fc_core::DirOptions::smart())
+                .map_err(|err| ReportError::Failed(err.to_string()))?;
+            if canceled() {
+                return Err(ReportError::Canceled);
+            }
+            match format {
+                ReportFormat::Csv => Ok(fc_core::report::dir_csv(&report)),
+                ReportFormat::Json => fc_core::report::dir_json(&report)
+                    .map_err(|err| ReportError::Failed(err.to_string())),
+                ReportFormat::Html => Ok(fc_core::report::dir_html(&report)),
+            }
+        }
+        ExportSource::Pair { left, right } => {
+            let (Ok(left_file), Ok(right_file)) = (
+                fc_core::TextFile::open(left),
+                fc_core::TextFile::open(right),
+            ) else {
+                return Err(ReportError::Failed(
+                    tr("这一对里有一边不是文本文件，报告只能导文本比较与目录比较").to_string(),
+                ));
+            };
+            let diff = fc_core::diff::diff_files(&left_file, &right_file, &job.opts);
+            if canceled() {
+                return Err(ReportError::Canceled);
+            }
+            let mut left_lines = left_file;
+            let mut right_lines = right_file;
+            let (left_label, right_label) =
+                (left.display().to_string(), right.display().to_string());
+            match format {
+                ReportFormat::Csv => {
+                    fc_core::report::diff_csv(&mut left_lines, &mut right_lines, &diff)
+                        .map_err(report_failed)
+                }
+                ReportFormat::Html => fc_core::report::diff_html(
+                    &left_label,
+                    &right_label,
+                    &mut left_lines,
+                    &mut right_lines,
+                    &diff,
+                    job.context.max(1),
+                )
+                .map_err(report_failed),
+                // 行级差异没有 JSON 口径：和命令行一样，JSON 只覆盖目录报告。
+                ReportFormat::Json => Err(ReportError::Failed(
+                    tr("文件比较的报告只有 HTML / CSV，JSON 用于目录报告").to_string(),
+                )),
+            }
+        }
+    }
+}
+
+fn report_failed(err: fc_core::Error) -> ReportError {
+    ReportError::Failed(err.to_string())
 }
 
 /// 网格列号 → Excel 式列字母（0 → A，26 → AA）。明细栏和改写弹窗都用它指认格子。
@@ -25182,6 +25814,70 @@ mod tests {
             text: text.to_string(),
             segments: None,
         }
+    }
+
+    /// R2：外部改动重比后按原文找回原来那一行，前面插了行也跟得上。
+    #[test]
+    fn restore_finds_the_same_line_after_the_file_changed() {
+        let before = diff_of(vec![
+            row(Some(1), Some(1), LineKind::Same, "a"),
+            row(Some(2), Some(2), LineKind::Removed, "marker"),
+            row(Some(3), Some(3), LineKind::Same, "c"),
+        ]);
+        let anchor = Restore {
+            key: row_key(&before, SectionRow::Line(1)).expect("有原文"),
+            focus: 1,
+            top: 0,
+            ..Default::default()
+        };
+        // 上面插了两行：同一处从第 1 行挪到第 2 行。
+        let after = diff_of(vec![
+            row(Some(1), Some(1), LineKind::Same, "new"),
+            row(Some(2), Some(2), LineKind::Same, "new2"),
+            row(Some(3), Some(3), LineKind::Removed, "marker"),
+            row(Some(4), Some(4), LineKind::Same, "c"),
+        ]);
+        let rows: Vec<SectionRow> = (0..4).map(SectionRow::Line).collect();
+        assert_eq!(restore_row(&after, &rows, &anchor), Some(2));
+
+        // 那一行被删掉了：不硬挪，交回调用方。
+        let gone = diff_of(vec![row(Some(1), Some(1), LineKind::Same, "a")]);
+        let rows: Vec<SectionRow> = (0..1).map(SectionRow::Line).collect();
+        assert_eq!(restore_row(&gone, &rows, &anchor), None);
+
+        // 同一段文字出现两次时取离原下标最近的。
+        let twice = diff_of(vec![
+            row(Some(1), Some(1), LineKind::Removed, "marker"),
+            row(Some(2), Some(2), LineKind::Same, "x"),
+            row(Some(3), Some(3), LineKind::Removed, "marker"),
+        ]);
+        let rows: Vec<SectionRow> = (0..3).map(SectionRow::Line).collect();
+        let near_end = Restore {
+            focus: 2,
+            ..anchor.clone()
+        };
+        assert_eq!(restore_row(&twice, &rows, &near_end), Some(2));
+        assert_eq!(restore_row(&twice, &rows, &anchor), Some(0));
+    }
+
+    /// 单侧的行只有一侧有原文，配对行要两边都对上才算同一处；折叠行没有原文。
+    #[test]
+    fn row_key_tells_one_sided_rows_from_paired_ones() {
+        let diff = diff_of(vec![
+            row(Some(1), None, LineKind::Removed, "old"),
+            row(None, Some(1), LineKind::Added, "new"),
+            row(Some(2), Some(2), LineKind::Same, "same"),
+        ]);
+        assert_eq!(
+            row_key(&diff, SectionRow::Line(0)),
+            Some(("old".to_string(), String::new()))
+        );
+        assert_eq!(
+            row_key(&diff, SectionRow::Pair(0, 1)),
+            Some(("old".to_string(), "new".to_string()))
+        );
+        assert_eq!(row_key(&diff, SectionRow::Gap { start: 0, len: 2 }), None);
+        assert_eq!(row_key(&diff, SectionRow::Line(3)), None, "越界不 panic");
     }
 
     fn sample_diff() -> model::FileDiff {

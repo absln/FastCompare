@@ -1,8 +1,8 @@
 //! 图片叠加与差异热力图。
 //!
-//! `image_info` 只读头部元数据，这里真的把像素解出来：两张图尺寸一致时逐像素
-//! 比，把差异按「蓝 → 黄 → 红」上色写成一张 PNG（非差异处压暗），交给界面显示。
-//! 尺寸不一致就没法叠，原样报回两边的尺寸，由界面提示。
+//! `image_info` 只读头部元数据，这里真的把像素解出来：逐像素比，把差异按
+//! 「蓝 → 黄 → 红」上色写成一张 PNG（非差异处压暗），交给界面显示。
+//! 尺寸不一致时把小的一侧缩放到大的那一侧再叠，缩放本身也报回界面。
 
 use std::path::{Path, PathBuf};
 
@@ -13,16 +13,8 @@ pub struct Heatmap {
     pub width: u32,
     pub height: u32,
     pub differing: u64,
-}
-
-#[derive(Debug, Clone)]
-pub enum HeatResult {
-    Ok(Heatmap),
-    /// 尺寸不一致：叠不起来，也没法逐像素比。
-    SizeMismatch {
-        left: (u32, u32),
-        right: (u32, u32),
-    },
+    /// 两边尺寸不同时把右图缩到左图尺寸后才叠：原始尺寸留在这里，界面好讲清楚。
+    pub scaled: Option<((u32, u32), (u32, u32))>,
 }
 
 fn lerp(from: (u8, u8, u8), to: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
@@ -34,18 +26,22 @@ fn lerp(from: (u8, u8, u8), to: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
 }
 
 /// 算两张图的差异并写成热力图 PNG，落在 `out_dir` 里。
-pub fn heatmap(left: &Path, right: &Path, out_dir: &Path) -> Result<HeatResult, String> {
+pub fn heatmap(left: &Path, right: &Path, out_dir: &Path) -> Result<Heatmap, String> {
     let a = image::open(left)
         .map_err(|err| format!("读不了左图 {}：{err}", left.display()))?
         .to_rgba8();
-    let b = image::open(right)
+    let mut b = image::open(right)
         .map_err(|err| format!("读不了右图 {}：{err}", right.display()))?
         .to_rgba8();
+    let (mut scaled, right_size) = (None, b.dimensions());
     if a.dimensions() != b.dimensions() {
-        return Ok(HeatResult::SizeMismatch {
-            left: a.dimensions(),
-            right: b.dimensions(),
-        });
+        b = image::imageops::resize(
+            &b,
+            a.width(),
+            a.height(),
+            image::imageops::FilterType::Lanczos3,
+        );
+        scaled = Some((a.dimensions(), right_size));
     }
 
     let (width, height) = a.dimensions();
@@ -80,12 +76,13 @@ pub fn heatmap(left: &Path, right: &Path, out_dir: &Path) -> Result<HeatResult, 
     let path = out_dir.join(format!("fcmp-heat-{stamp}.png"));
     out.save(&path)
         .map_err(|err| format!("写不了热力图：{err}"))?;
-    Ok(HeatResult::Ok(Heatmap {
+    Ok(Heatmap {
         path,
         width,
         height,
         differing,
-    }))
+        scaled,
+    })
 }
 
 #[cfg(test)]
@@ -120,14 +117,10 @@ mod tests {
             2,
         );
 
-        match heatmap(&left, &right, dir.path()).expect("heatmap") {
-            HeatResult::Ok(map) => {
-                assert_eq!((map.width, map.height), (2, 2));
-                assert_eq!(map.differing, 2);
-                assert!(map.path.exists());
-            }
-            other => panic!("unexpected {other:?}"),
-        }
+        let map = heatmap(&left, &right, dir.path()).expect("heatmap");
+        assert_eq!((map.width, map.height), (2, 2));
+        assert_eq!(map.differing, 2);
+        assert!(map.path.exists());
     }
 
     #[test]
@@ -137,25 +130,20 @@ mod tests {
         let right = dir.path().join("r.png");
         make(&left, &[(1, 2, 3), (4, 5, 6)], 2, 1);
         make(&right, &[(1, 2, 3), (4, 5, 6)], 2, 1);
-        match heatmap(&left, &right, dir.path()).expect("heatmap") {
-            HeatResult::Ok(map) => assert_eq!(map.differing, 0),
-            other => panic!("unexpected {other:?}"),
-        }
+        let map = heatmap(&left, &right, dir.path()).expect("heatmap");
+        assert_eq!(map.differing, 0);
     }
 
     #[test]
-    fn different_sizes_are_reported_not_panicked() {
+    fn different_sizes_are_scaled_and_still_compared() {
         let dir = tempfile::tempdir().expect("temp dir");
         let left = dir.path().join("l.png");
         let right = dir.path().join("r.png");
         make(&left, &[(0, 0, 0); 4], 2, 2);
         make(&right, &[(0, 0, 0); 6], 3, 2);
-        match heatmap(&left, &right, dir.path()).expect("heatmap") {
-            HeatResult::SizeMismatch { left, right } => {
-                assert_eq!(left, (2, 2));
-                assert_eq!(right, (3, 2));
-            }
-            other => panic!("unexpected {other:?}"),
-        }
+        let map = heatmap(&left, &right, dir.path()).expect("heatmap");
+        assert_eq!((map.width, map.height), (2, 2));
+        assert_eq!(map.scaled, Some(((2, 2), (3, 2))));
+        assert_eq!(map.differing, 0);
     }
 }

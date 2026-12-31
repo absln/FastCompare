@@ -163,6 +163,30 @@ fn sevenz_keeps_untouched_file_time() {
 }
 
 #[test]
+fn an_unreadable_archive_fails_and_leaves_the_file_alone() {
+    use fc_core::archive::{rebuild_loss, update_archive_entries_with_progress};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("locked.7z");
+    // 加密 / 分卷的 7z 用空口令读不开：写回必须直接报错，原文件一个字节都不动。
+    let original = b"7z\xbc\xaf\x27\x1cnot-really-a-header".to_vec();
+    std::fs::write(&path, &original).unwrap();
+
+    let err = update_archive_entries_with_progress(
+        &path,
+        &[("added.txt".to_string(), b"added".to_vec())],
+        &[],
+        &mut |_| true,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("原文件未改动"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    assert!(rebuild_loss(&path).is_some(), "7z 写回要提示丢哪些元数据");
+    assert!(rebuild_loss(&temp.path().join("plain.zip")).is_none());
+}
+
+#[test]
 fn rar_progress_can_be_cancelled_without_touching_the_original() {
     use fc_core::archive::update_archive_entries_with_progress;
     use rar_rs::{ArchiveWriter, EntryWriteOptions};

@@ -40,6 +40,12 @@ pub struct Rules {
     /// 列映射原文（`1:3, 3:1`，1 起）：表头改过名时靠它手工对列。空 = 自动。
     #[serde(default)]
     pub table_map: String,
+    /// 忽略列的原文（`3,5`，按网格列号 1 起）：这些列不参与比较（M1）。
+    #[serde(default)]
+    pub table_hidden: String,
+    /// 数值按显示精度判等的小数位，0 = 不看精度（M1）。
+    #[serde(default)]
+    pub table_precision: u32,
     /// 目录列表是不是扁平视图（所有文件按相对路径铺成一列）。
     #[serde(default)]
     pub flat: bool,
@@ -62,6 +68,8 @@ impl Default for Rules {
             table_key: default_table_key(),
             table_tolerance: 0.0,
             table_map: String::new(),
+            table_hidden: String::new(),
+            table_precision: 0,
             flat: false,
         }
     }

@@ -774,6 +774,44 @@ static EN: &[(&str, &str)] = &[
         "Column widths changed · drag a header edge to adjust; grid and text views share them",
     ),
     ("列映射", "Column mapping"),
+    ("忽略列", "Ignored columns"),
+    (
+        "RAR 重建只保留成员与时间：注释 / 分卷 / 加密 / Unix 权限不保留",
+        "A RAR rebuild keeps members and times only; comments, volumes, encryption and Unix permissions are not carried over",
+    ),
+    (
+        "7z 重建只保留成员与时间：注释 / 分卷 / 加密 / Unix 权限不保留",
+        "A 7z rebuild keeps members and times only; comments, volumes, encryption and Unix permissions are not carried over",
+    ),
+    ("导出比较报告", "Export comparison report"),
+    ("比较报告.html", "comparison-report.html"),
+    ("已取消导出报告", "Report export canceled"),
+    ("导出报告已取消", "Report export canceled"),
+    (
+        "两边还没选齐，没有可导出的比较结果",
+        "Pick both sides first; there is nothing to export yet",
+    ),
+    (
+        "先比较一对文件或两个目录，再来导出报告",
+        "Compare a file pair or two folders first, then export the report",
+    ),
+    (
+        "这一对里有一边不是文本文件，报告只能导文本比较与目录比较",
+        "One side of this pair is not a text file; reports cover text and folder comparisons only",
+    ),
+    (
+        "文件比较的报告只有 HTML / CSV，JSON 用于目录报告",
+        "File comparisons export HTML / CSV; JSON is for folder reports",
+    ),
+    (
+        "不参与比较的列，逗号分隔，1 起；整列差异不算",
+        "Columns to skip, comma separated, 1-based; differences there never count",
+    ),
+    ("显示精度", "Display precision"),
+    (
+        "小数位数，按这么多位四舍五入后判等；留空 = 比到尾差",
+        "Decimals: numbers that round to the same figure count as equal; empty = compare exactly",
+    ),
     (
         "留空 = 按两侧文件夹名自动取名",
         "Leave empty to name it after the two folders",
@@ -1403,6 +1441,22 @@ static EN: &[(&str, &str)] = &[
 /// 带变量的中文句子 → 英文句子骨架（整句里 `{}` 是变量位，英文里用 `{0}`、`{1}`…）。
 static EN_PATTERNS: &[(&str, &str)] = &[
     ("检查失败：{}", "Check failed: {}"),
+    (
+        "（右图 {}×{} 已缩放到 {}×{}）",
+        " (right image {}×{} scaled to {}×{})",
+    ),
+    (
+        "热力图已生成：{} 个像素不同{}",
+        "Heatmap ready: {} pixels differ{}",
+    ),
+    (
+        "{}×{} · {} 个像素不同（蓝少 → 红多）{}",
+        "{}×{} · {} pixels differ (blue = small, red = large){}",
+    ),
+    ("正在导出报告到 {}", "Writing the report to {}"),
+    ("报告已导出到 {}", "Report exported to {}"),
+    ("报告写不进去：{}", "Could not write the report: {}"),
+    ("导出失败：{}", "Export failed: {}"),
     ("设置窗打不开：{}", "Could not open the settings window: {}"),
     (
         "一次只比两个：用了前两个，另外 {} 个没放进来",
@@ -1587,6 +1641,10 @@ static EN_PATTERNS: &[(&str, &str)] = &[
         "{}: done (Ctrl+Z reverts the whole file)",
     ),
     (
+        "{}：完成（Ctrl+Z 整份退回；{}）",
+        "{}: done (Ctrl+Z reverts the whole archive; {})",
+    ),
+    (
         "{}：网格里只能改 CSV / TSV",
         "{}: only CSV / TSV can be edited in the grid",
     ),
@@ -1744,6 +1802,14 @@ static EN_PATTERNS: &[(&str, &str)] = &[
         "Table alignment: pairing rows by key column {}{}{}",
     ),
     (
+        "表格对齐：按第 {} 列主键配对{}{}{}",
+        "Table alignment: pairing rows by key column {}{}{}{}",
+    ),
+    ("，忽略 {} 列", ", {} columns ignored"),
+    (" · 忽略 {} 列", " · {} columns ignored"),
+    ("，按 {} 位小数判等", ", equal at {} decimals"),
+    (" · {} 位小数判等", " · equal at {} decimals"),
+    (
         "表格对齐：按第 {} 列主键配对{}",
         "Table alignment: pairing rows by key column {}{}",
     ),
@@ -1785,6 +1851,13 @@ static EN_PATTERNS: &[(&str, &str)] = &[
         "No rows under the current filter ({})",
     ),
     ("显示全部行", "Show all lines"),
+    ("丢掉", "Discard"),
+    ("（下次启动可接着传）", " (resume on next launch)"),
+    ("搬运", "Transfer"),
+    (
+        "上次的搬运没法接着传（目录不见了）",
+        "The last transfer cannot continue: its folders are gone",
+    ),
     ("第 {} 格", "Cell {}"),
     ("第 {}–{} 栏 / 共 {} 栏", "Columns {}–{} of {}"),
     ("第 {} 栏 / 共 {} 栏", "Column {} of {}"),
@@ -1806,6 +1879,11 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ("第 {} 行", "Row {}"),
     ("会话名改成「{}」", "Session name is now \"{}\""),
     ("已补上 {} 条忽略规则", "Added {} ignore rule(s)"),
+    (
+        "已清掉上次没做完的{}账本",
+        "Discarded the unfinished {} journal",
+    ),
+    ("继续上次的{}（剩 {} 项）", "Resume last {} ({} left)"),
     ("第 {} 张", "Sheet {}"),
     ("第 {}–{} 行", "Rows {}–{}"),
     (
@@ -2242,6 +2320,7 @@ static EN_PATTERNS: &[(&str, &str)] = &[
     ("重命名 {} → {} …", "Renaming {} → {} …"),
     ("重命名{}这份…", "Rename the {} copy…"),
     ("主键 {} · 容差 {}{}", "Key {} · tolerance {}{}"),
+    ("主键 {} · 容差 {}{}{}{}", "Key {} · tolerance {}{}{}{}"),
     ("自动（{}）", "Auto ({})"),
     ("左 {} / 右 {}", "Left {} / right {}"),
     (

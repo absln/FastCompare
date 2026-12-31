@@ -90,6 +90,21 @@ pub fn docx_lines(path: &Path) -> std::io::Result<Vec<String>> {
         out.extend(document_lines(&part));
     }
     out.extend(comment_lines(&mut archive));
+    // 脚注 / 尾注也是正文的一部分：一个都没有就当空，有就排在批注前面。
+    for (index, part) in part_entries(&mut archive, "word/footnotes")
+        .into_iter()
+        .enumerate()
+    {
+        out.push(format!("[脚注 {}]", index + 1));
+        out.extend(document_lines(&part));
+    }
+    for (index, part) in part_entries(&mut archive, "word/endnotes")
+        .into_iter()
+        .enumerate()
+    {
+        out.push(format!("[尾注 {}]", index + 1));
+        out.extend(document_lines(&part));
+    }
     Ok(out)
 }
 
@@ -311,6 +326,27 @@ pub fn docx_blocks(path: &Path) -> std::io::Result<Vec<crate::structview::Block>
     }
     if let Some(xml) = read_entry_opt(&mut archive, "word/comments.xml") {
         out.extend(comment_blocks(&xml));
+    }
+    // 脚注 / 尾注：路径前缀 `fn[...]` / `en[...]`，结构视图里跟页眉页脚一样分组。
+    for (index, part) in part_entries(&mut archive, "word/footnotes")
+        .into_iter()
+        .enumerate()
+    {
+        out.extend(part_blocks(
+            &part,
+            &format!("fn[{}].", index + 1),
+            &format!("脚注 {} ", index + 1),
+        ));
+    }
+    for (index, part) in part_entries(&mut archive, "word/endnotes")
+        .into_iter()
+        .enumerate()
+    {
+        out.extend(part_blocks(
+            &part,
+            &format!("en[{}].", index + 1),
+            &format!("尾注 {} ", index + 1),
+        ));
     }
     Ok(out)
 }
@@ -759,6 +795,8 @@ pub struct Sheet {
     /// Raw number behind each numeric cell, for the float-noise case
     /// (`0.30000000000000004` vs `0.3`): display may differ, the number is equal.
     pub numbers: BTreeMap<String, f64>,
+    /// 单元格批注 `(地址, 文字)`，地址升序：批注是截图里能看见的东西，也算内容。
+    pub comments: Vec<(String, String)>,
 }
 
 fn sheets(path: &Path) -> std::io::Result<Vec<Sheet>> {
@@ -806,11 +844,13 @@ fn sheets_of<R: Read + Seek>(
         };
         let (cells, numbers) = sheet_cells(&xml, &shared, &styles);
         let merges = sheet_merges(&xml);
+        let comments = sheet_comments(&mut archive, &target);
         out.push(Sheet {
             name,
             cells,
             merges,
             numbers,
+            comments,
         });
     }
     Ok(out)
@@ -838,13 +878,129 @@ pub fn sheet_tables_bytes(bytes: &[u8]) -> std::io::Result<Vec<(String, crate::t
 }
 
 fn tables_of(sheets: Vec<Sheet>) -> Vec<(String, crate::table::Table)> {
-    sheets
-        .into_iter()
-        .map(|sheet| {
-            let table = crate::table::from_cells(&sheet.cells, true);
-            (sheet.name, table)
-        })
-        .collect()
+    let mut out = Vec::new();
+    for sheet in sheets {
+        out.push((
+            sheet.name.clone(),
+            crate::table::from_cells(&sheet.cells, true),
+        ));
+        // 批注单独成一张表：网格里按「单元格 / 批注」两列看，差异和单元格一样报。
+        if !sheet.comments.is_empty() {
+            let mut rows = vec![vec!["单元格".to_string(), "批注".to_string()]];
+            rows.extend(
+                sheet
+                    .comments
+                    .iter()
+                    .map(|(address, text)| vec![address.clone(), text.clone()]),
+            );
+            out.push((
+                format!("{} 批注", sheet.name),
+                crate::table::Table {
+                    rows,
+                    has_header: true,
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// 某张表的单元格批注：走 `worksheets/_rels/sheetN.xml.rels` 找 comments 部件，
+/// 找不到（多数工作簿没有批注）就是空。
+fn sheet_comments<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    sheet_target: &str,
+) -> Vec<(String, String)> {
+    let (dir, file) = match sheet_target.rsplit_once('/') {
+        Some(pair) => pair,
+        None => return Vec::new(),
+    };
+    let rels_name = format!("{dir}/_rels/{file}.rels");
+    let Some(rels) = read_entry_opt(archive, &rels_name) else {
+        return Vec::new();
+    };
+    let mut comments_part = None;
+    let mut cursor = 0usize;
+    while let Some(offset) = rels[cursor..].find("<Relationship") {
+        let at = cursor + offset;
+        let Some(tag_end) = rels[at..].find('>').map(|offset| at + offset) else {
+            break;
+        };
+        let tag = &rels[at..tag_end];
+        if attr(tag, "Type").is_some_and(|kind| kind.ends_with("/comments")) {
+            if let Some(target) = attr(tag, "Target") {
+                comments_part = Some(join_part(dir, &target));
+            }
+        }
+        cursor = tag_end + 1;
+    }
+    let Some(part) = comments_part else {
+        return Vec::new();
+    };
+    let Some(xml) = read_entry_opt(archive, &part) else {
+        return Vec::new();
+    };
+    let authors: Vec<String> = {
+        let mut names = Vec::new();
+        let mut from = 0usize;
+        while let Some(offset) = xml[from..].find("<author>") {
+            let start = from + offset + 8;
+            let Some(end) = xml[start..].find("</author>").map(|offset| start + offset) else {
+                break;
+            };
+            names.push(unescape(&xml[start..end]));
+            from = end + 9;
+        }
+        names
+    };
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(offset) = xml[cursor..].find("<comment ") {
+        let at = cursor + offset;
+        let Some(tag_end) = xml[at..].find('>').map(|offset| at + offset) else {
+            break;
+        };
+        let tag = &xml[at..tag_end];
+        let body_start = tag_end + 1;
+        let body_end = xml[body_start..]
+            .find("</comment>")
+            .map(|offset| body_start + offset)
+            .unwrap_or(xml.len());
+        let text = plain_texts(&xml[body_start..body_end]).concat();
+        let author = attr(tag, "authorId")
+            .and_then(|id| id.parse::<usize>().ok())
+            .and_then(|id| authors.get(id).cloned())
+            .unwrap_or_default();
+        if let Some(address) = attr(tag, "ref") {
+            out.push((
+                address.trim().to_string(),
+                if author.is_empty() || text.is_empty() {
+                    text
+                } else {
+                    format!("{author}：{text}")
+                },
+            ));
+        }
+        cursor = (body_end + 10).min(xml.len());
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// 关系目标里的相对路径（`../comments1.xml`）按部件所在目录解析。
+fn join_part(dir: &str, target: &str) -> String {
+    let target = target.trim_start_matches('/');
+    if !target.starts_with("..") {
+        return format!("{dir}/{target}");
+    }
+    let mut parts: Vec<&str> = dir.split('/').collect();
+    let mut rest = target;
+    while let Some(tail) = rest.strip_prefix("../") {
+        parts.pop();
+        rest = tail;
+    }
+    parts.push(rest);
+    parts.join("/")
 }
 
 fn shared_strings<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Vec<String> {

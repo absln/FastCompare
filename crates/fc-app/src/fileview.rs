@@ -232,6 +232,10 @@ pub struct TableMode {
     pub tolerance: f64,
     pub sheet: usize,
     pub map: Vec<(usize, usize)>,
+    /// 不参与比较的列（网格列号 0 起，M1）。
+    pub hidden: Vec<usize>,
+    /// 数值按显示精度判等的小数位（M1）。
+    pub precision: Option<u32>,
 }
 
 /// 读一张表：xlsx / xlsm 走 office 解出的网格，其余按分隔符文本解析。
@@ -389,6 +393,8 @@ pub fn table_view(
         ignore_case: opts.ignore_case,
         map: mode.map.clone(),
         exact_text: false,
+        hidden: mode.hidden.clone(),
+        precision: mode.precision,
     };
     let table_diff = fc_core::table::compare(&left_table, &right_table, &table_opts);
     let (left_aligned, right_aligned) =
@@ -471,6 +477,8 @@ pub fn table_grid_sides(
         ignore_case: opts.ignore_case,
         map: mode.map.clone(),
         exact_text: false,
+        hidden: mode.hidden.clone(),
+        precision: mode.precision,
     };
     let table_diff = fc_core::table::compare(&left_table, &right_table, &table_opts);
     let summary = table_summary(&left_sheet, &right_sheet, right_matched, mode, &table_diff);
@@ -635,6 +643,8 @@ pub fn sheet_counts(
         ignore_case,
         map: mode.map.clone(),
         exact_text: false,
+        hidden: mode.hidden.clone(),
+        precision: mode.precision,
     };
     let mut out = Vec::new();
     for (ix, (name, mut left_table)) in left_sheets.into_iter().enumerate() {
@@ -1129,6 +1139,8 @@ mod tests {
             tolerance: 0.0,
             sheet: 0,
             map: Vec::new(),
+            hidden: Vec::new(),
+            precision: None,
         };
         let filter = fc_core::structview::Filter::default();
         let view = |rule| {
@@ -1231,6 +1243,8 @@ mod tests {
                 tolerance: 0.01,
                 sheet: 0,
                 map: Vec::new(),
+                hidden: Vec::new(),
+                precision: None,
             },
             Align::Standard,
             &fc_core::DiffOptions::default(),
@@ -1276,6 +1290,8 @@ mod tests {
                 tolerance: 0.0,
                 sheet: 0,
                 map: Vec::new(),
+                hidden: Vec::new(),
+                precision: None,
             },
             Align::Standard,
             &fc_core::DiffOptions::default(),
@@ -1336,6 +1352,8 @@ mod tests {
             tolerance: 0.0,
             sheet,
             map: Vec::new(),
+            hidden: Vec::new(),
+            precision: None,
         };
         let first = table_view(
             &left,
@@ -1431,6 +1449,8 @@ mod tests {
             tolerance: 0.0,
             sheet: 0,
             map: Vec::new(),
+            hidden: Vec::new(),
+            precision: None,
         };
         let opts = fc_core::DiffOptions::default();
         let FileView::Lines { diff, .. } = table_view(&left, &right, &mode, Align::Standard, &opts)
@@ -1488,6 +1508,8 @@ mod tests {
                 tolerance: 0.0,
                 sheet: 0,
                 map: Vec::new(),
+                hidden: Vec::new(),
+                precision: None,
             },
             &fc_core::DiffOptions::default(),
         ) {
@@ -1517,6 +1539,8 @@ mod tests {
             tolerance: 0.0,
             sheet: 0,
             map: Vec::new(),
+            hidden: Vec::new(),
+            precision: None,
         };
         let right_now = b"id,name\n1,A\n";
         match table_grid_sides(

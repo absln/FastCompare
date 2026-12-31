@@ -293,6 +293,14 @@ pub struct TableOptions {
     /// 表格 / CSV 里首尾空格多半是排版噪音，去掉再比（默认）；但结构化视图的一格就是
     /// 一个 JSON / HTML 属性值，`"x "` 和 `"x"` 本来就是两个值，不能糊在一起。
     pub exact_text: bool,
+    /// 不参与比较的列，按**网格列号**（`diff.columns` 的下标，0 起）算。
+    ///
+    /// 网格列号左右共用一套，界面里的「第几列」和这里一致；被忽略的列整个从结果里
+    /// 消失，网格、对齐文本、报告都不会再出现它（M1）。
+    pub hidden: Vec<usize>,
+    /// 数值按**显示精度**判等：都按这么多位小数四舍五入后相等就算相等（M1）。
+    /// `None` = 不看精度，尾差照报。
+    pub precision: Option<u32>,
 }
 
 impl Default for TableOptions {
@@ -304,6 +312,8 @@ impl Default for TableOptions {
             ignore_case: false,
             map: Vec::new(),
             exact_text: false,
+            hidden: Vec::new(),
+            precision: None,
         }
     }
 }
@@ -487,7 +497,13 @@ fn split_address(address: &str) -> (u32, u32) {
 /// 一格的判等：先看数值，数值都在容差内算相同；否则按文本比。
 ///
 /// `exact_text` 为真时连首尾空白一起比（结构化视图的值就是原样文本）。
-fn cell_kind(left: &str, right: &str, tolerance: f64, exact_text: bool) -> (CellKind, Option<f64>) {
+fn cell_kind(
+    left: &str,
+    right: &str,
+    tolerance: f64,
+    precision: Option<u32>,
+    exact_text: bool,
+) -> (CellKind, Option<f64>) {
     let (l, r) = if exact_text {
         (left, right)
     } else {
@@ -501,6 +517,9 @@ fn cell_kind(left: &str, right: &str, tolerance: f64, exact_text: bool) -> (Cell
         if tolerance > 0.0 && delta <= tolerance {
             return (CellKind::WithinTolerance, Some(delta));
         }
+        if precision.is_some_and(|places| rounded_equal(a, b, places)) {
+            return (CellKind::WithinTolerance, Some(delta));
+        }
         return (CellKind::Different, None);
     }
     if l == r {
@@ -508,6 +527,12 @@ fn cell_kind(left: &str, right: &str, tolerance: f64, exact_text: bool) -> (Cell
     } else {
         (CellKind::Different, None)
     }
+}
+
+/// 按显示精度判等：四舍五入到 `places` 位后相等就算相等（`10.001` 与 `10.00` 在两位下相同）。
+fn rounded_equal(a: f64, b: f64, places: u32) -> bool {
+    let scale = 10f64.powi(places.min(9) as i32);
+    (a * scale).round() == (b * scale).round()
 }
 
 /// 数值识别：允许正负号、小数点、指数、千分位逗号、结尾的 `%`。
@@ -671,7 +696,13 @@ fn key_value(row: &[String], key: Option<usize>, ignore_case: bool) -> String {
 
 /// 按主键（或行位置）把两侧的行配对，再逐格比。
 pub fn compare(left: &Table, right: &Table, opts: &TableOptions) -> TableDiff {
-    let columns = map_columns(left, right, &opts.map);
+    // 忽略列：先把映射定下来，再按网格列号剔掉——这样网格、对齐文本、报告都只剩剩下的列。
+    let columns: Vec<(Option<usize>, Option<usize>)> = map_columns(left, right, &opts.map)
+        .into_iter()
+        .enumerate()
+        .filter(|(ix, _)| !opts.hidden.contains(ix))
+        .map(|(_, pair)| pair)
+        .collect();
     let mut diff = TableDiff {
         left_header: left.header(),
         right_header: right.header(),
@@ -707,7 +738,8 @@ pub fn compare(left: &Table, right: &Table, opts: &TableOptions) -> TableDiff {
             );
             let kind = match (left_col, right_col) {
                 (Some(_), Some(_)) => {
-                    let (kind, _) = cell_kind(&l, &r, opts.tolerance, opts.exact_text);
+                    let (kind, _) =
+                        cell_kind(&l, &r, opts.tolerance, opts.precision, opts.exact_text);
                     if kind == CellKind::WithinTolerance {
                         diff.within_tolerance += 1;
                     }
@@ -1337,5 +1369,67 @@ mod tests {
         assert_eq!(grid.header[extra], "extra");
         assert_eq!(grid.rows[0].left[extra], "", "左表没有这一列");
         assert_eq!(grid.rows[0].right[extra], "x");
+    }
+
+    #[test]
+    fn hidden_columns_drop_out_of_the_grid_and_the_verdict() {
+        // 多一列整列都不一样，但用户不看它：忽略之后这行要算相同，网格里也没这列。
+        let left = table("id,name,tag\n1,A,x\n");
+        let right = table("id,name,tag\n1,A,y\n");
+        let loud = compare(
+            &left,
+            &right,
+            &TableOptions {
+                key: Some(0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(loud.different, 1);
+
+        let quiet = compare(
+            &left,
+            &right,
+            &TableOptions {
+                key: Some(0),
+                hidden: vec![2],
+                ..Default::default()
+            },
+        );
+        assert_eq!(quiet.same, 1, "忽略第三列后这一行没有差异");
+        assert_eq!(quiet.different, 0);
+        assert_eq!(quiet.columns.len(), 2);
+        let grid = grid(&left, &right, &quiet);
+        assert_eq!(grid.header, vec!["id", "name"]);
+    }
+
+    #[test]
+    fn display_precision_swallows_trailing_decimals() {
+        let left = table("id,amount\n1,10.004\n2,9.5\n");
+        let right = table("id,amount\n1,10.001\n2,9.6\n");
+        let exact = compare(
+            &left,
+            &right,
+            &TableOptions {
+                key: Some(0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(exact.different, 2);
+
+        let loose = compare(
+            &left,
+            &right,
+            &TableOptions {
+                key: Some(0),
+                precision: Some(2),
+                ..Default::default()
+            },
+        );
+        assert_eq!(loose.same, 1, "10.004 与 10.001 在两位小数下相同");
+        assert_eq!(loose.different, 1, "9.5 与 9.6 在两位小数下仍然不同");
+        assert_eq!(
+            loose.within_tolerance, 1,
+            "按精度算相等也算「容差内」那一档"
+        );
     }
 }

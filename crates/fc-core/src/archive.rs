@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use tempfile::{NamedTempFile, TempDir};
 use zip::{ZipArchive, ZipWriter};
@@ -26,8 +27,7 @@ pub enum ArchiveFormat {
     Tar,
 }
 
-/// One step of a long archive rewrite. `done` counts finished members and
-/// `total` counts every member the rewrite will touch, so frontends can show a
+/// One step of a long archive rewrite. `done` counts finished members and/// `total` counts every member the rewrite will touch, so frontends can show a
 /// real progress bar instead of an indeterminate spinner.
 #[derive(Debug, Clone)]
 pub struct ArchiveProgress {
@@ -83,19 +83,108 @@ pub fn archive_format(path: &Path) -> Option<ArchiveFormat> {
     }
 }
 
+/// 重建容器时一定保不住的元数据（纯 Rust 写回没有这些字段）。
+/// 写回成功后由界面明说，免得用户以为注释 / 分卷 / 权限也一起带过去了。
+pub fn rebuild_loss(path: &Path) -> Option<&'static str> {
+    match archive_format(path)? {
+        ArchiveFormat::Rar => {
+            Some("RAR 重建只保留成员与时间：注释 / 分卷 / 加密 / Unix 权限不保留")
+        }
+        ArchiveFormat::SevenZ => {
+            Some("7z 重建只保留成员与时间：注释 / 分卷 / 加密 / Unix 权限不保留")
+        }
+        ArchiveFormat::Zip | ArchiveFormat::Tar => None,
+    }
+}
+
+/// 缓存里最多留几个解包结果；再多就按最近最少用淘汰（R5）。
+const CACHE_LIMIT: usize = 3;
+
+/// 一次解包的结果：归档的身份（路径 + 大小 + 修改时间）与解包目录。
+struct Cached {
+    path: PathBuf,
+    stamp: (u64, i64),
+    temp: Arc<TempDir>,
+    used: u64,
+}
+
+static CACHE: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
+static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn stamp_of(path: &Path) -> (u64, i64) {
+    std::fs::metadata(path)
+        .ok()
+        .map(|meta| {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|dur| dur.as_millis() as i64)
+                .unwrap_or(0);
+            (meta.len(), mtime)
+        })
+        .unwrap_or((0, 0))
+}
+
+/// 同一个归档在本次会话里只解包一次（R5）：归档变了（大小 / 修改时间）就重新解，
+/// 解包目录按最近最少用淘汰，最多留 [`CACHE_LIMIT`] 份。
+fn cached_extract(
+    path: &Path,
+    prefix: &str,
+    unpack: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<Arc<TempDir>> {
+    let stamp = stamp_of(path);
+    let used = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut cache = CACHE.lock().unwrap_or_else(|err| err.into_inner());
+        // 归档被改过：旧的那份不能再拿来预览，直接淘汰掉。
+        cache.retain(|entry| entry.path != path || entry.stamp == stamp);
+        if let Some(hit) = cache
+            .iter_mut()
+            .find(|entry| entry.path == path && entry.stamp == stamp)
+        {
+            hit.used = used;
+            return Ok(hit.temp.clone());
+        }
+    }
+    let temp = tempfile::Builder::new().prefix(prefix).tempdir()?;
+    unpack(temp.path())?;
+    let temp = Arc::new(temp);
+    let mut cache = CACHE.lock().unwrap_or_else(|err| err.into_inner());
+    cache.push(Cached {
+        path: path.to_path_buf(),
+        stamp,
+        temp: temp.clone(),
+        used,
+    });
+    if cache.len() > CACHE_LIMIT {
+        cache.sort_by_key(|entry| entry.used);
+        let extra = cache.len() - CACHE_LIMIT;
+        cache.drain(..extra);
+    }
+    Ok(temp)
+}
+
+/// 会话结束 / 退出时把解包缓存整个放掉（R5）。
+pub fn clear_extraction_cache() {
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.clear();
+    }
+}
+
 /// A tree that had to be unpacked before it could be compared.
 ///
-/// The temp directory is owned here, so dropping the source removes the
-/// extraction.
+/// The temp directory is shared with the extraction cache, so dropping this
+/// source keeps the unpacked tree around for the next preview.
 pub struct ExtractedSource {
     label: String,
     /// Held only for its `Drop`; never read.
-    _temp: TempDir,
+    _temp: Arc<TempDir>,
     local: LocalSource,
 }
 
 impl ExtractedSource {
-    fn new(path: &Path, temp: TempDir) -> Self {
+    fn new(path: &Path, temp: Arc<TempDir>) -> Self {
         let local = LocalSource::new(temp.path());
         Self {
             label: path.display().to_string(),
@@ -128,16 +217,21 @@ impl Source for ExtractedSource {
 
 /// Unpack a `.7z` into a temp directory.
 pub fn open_sevenz(path: &Path) -> std::io::Result<Box<dyn Source>> {
-    let temp = tempfile::Builder::new().prefix("fcmp-7z-").tempdir()?;
-    sevenz_rust::decompress_file(path, temp.path()).map_err(|err| {
-        archive_error(path, format!("7z 解包失败（可能已加密或文件损坏）：{err}"))
+    let temp = cached_extract(path, "fcmp-7z-", |dir| {
+        sevenz_rust::decompress_file(path, dir).map_err(|err| {
+            archive_error(path, format!("7z 解包失败（可能已加密或文件损坏）：{err}"))
+        })
     })?;
     Ok(Box::new(ExtractedSource::new(path, temp)))
 }
 
 /// Unpack a `.rar` into a temp directory, entry by entry.
 pub fn open_rar(path: &Path) -> std::io::Result<Box<dyn Source>> {
-    let temp = tempfile::Builder::new().prefix("fcmp-rar-").tempdir()?;
+    let temp = cached_extract(path, "fcmp-rar-", |dir| unpack_rar(path, dir))?;
+    Ok(Box::new(ExtractedSource::new(path, temp)))
+}
+
+fn unpack_rar(path: &Path, dir: &Path) -> std::io::Result<()> {
     let mut archive = rar_reader::Archive::open_path(path, rar_reader::Limits::default())
         .map_err(|err| archive_error(path, format!("RAR 解析失败：{err}")))?;
 
@@ -162,12 +256,12 @@ pub fn open_rar(path: &Path) -> std::io::Result<Box<dyn Source>> {
 
     for rel in dirs {
         if !rel.is_empty() {
-            fs::create_dir_all(temp.path().join(&rel))?;
+            fs::create_dir_all(dir.join(&rel))?;
         }
     }
 
     for (index, rel) in files {
-        let dest = temp.path().join(&rel);
+        let dest = dir.join(&rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -177,7 +271,7 @@ pub fn open_rar(path: &Path) -> std::io::Result<Box<dyn Source>> {
             .map_err(|err| archive_error(path, format!("RAR 解压失败（可能已加密）：{err}")))?;
     }
 
-    Ok(Box::new(ExtractedSource::new(path, temp)))
+    Ok(())
 }
 
 fn archive_error(path: &Path, message: String) -> std::io::Error {
@@ -622,8 +716,12 @@ fn update_rar_entries(
         ArchiveReader, ArchiveVersion, ArchiveWriter, CompressionLevel, EntryWriteOptions,
     };
 
-    let mut reader = ArchiveReader::open(path)
-        .map_err(|err| archive_error(path, format!("RAR 解析失败（可能已加密）：{err}")))?;
+    let mut reader = ArchiveReader::open(path).map_err(|err| {
+        archive_error(
+            path,
+            format!("RAR 打不开（加密或分卷时不能写回，原文件未改动）：{err}"),
+        )
+    })?;
     let legacy_time = matches!(
         reader.container_version(),
         ArchiveVersion::V14
@@ -747,8 +845,12 @@ fn update_sevenz_entries(
     let temp = sibling_temp(path)?;
     let mut writer = SevenZWriter::create(&temp)
         .map_err(|err| archive_error(path, format!("7z 写入失败：{err}")))?;
-    let mut reader = SevenZReader::open(path, Password::empty())
-        .map_err(|err| archive_error(path, format!("7z 解析失败（可能已加密）：{err}")))?;
+    let mut reader = SevenZReader::open(path, Password::empty()).map_err(|err| {
+        archive_error(
+            path,
+            format!("7z 打不开（整包加密或分卷时不能写回，原文件未改动）：{err}"),
+        )
+    })?;
     let replacing = |name: &str| {
         writes
             .iter()
@@ -901,5 +1003,60 @@ fn persist_over(temp: NamedTempFile, path: &Path) -> std::io::Result<()> {
             let _ = fs::remove_file(source);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn fake_unpack<'a>(
+        archive: &'a Path,
+        runs: &'a AtomicUsize,
+    ) -> impl FnOnce(&Path) -> std::io::Result<()> + 'a {
+        move |dir| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            fs::write(dir.join("inner.txt"), fs::read(archive)?)
+        }
+    }
+
+    #[test]
+    fn extraction_is_reused_until_the_archive_changes() {
+        clear_extraction_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("packed.7z");
+        fs::write(&archive, b"one").unwrap();
+        let runs = AtomicUsize::new(0);
+
+        let first = cached_extract(&archive, "fcmp-test-", fake_unpack(&archive, &runs)).unwrap();
+        let again = cached_extract(&archive, "fcmp-test-", fake_unpack(&archive, &runs)).unwrap();
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert!(Arc::ptr_eq(&first, &again));
+
+        fs::write(&archive, b"two-is-longer").unwrap();
+        let after = cached_extract(&archive, "fcmp-test-", fake_unpack(&archive, &runs)).unwrap();
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        assert!(!Arc::ptr_eq(&first, &after));
+        assert_eq!(
+            fs::read(after.path().join("inner.txt")).unwrap(),
+            b"two-is-longer"
+        );
+        clear_extraction_cache();
+    }
+
+    #[test]
+    fn cache_keeps_only_the_last_few_archives() {
+        clear_extraction_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let runs = AtomicUsize::new(0);
+        for index in 0..CACHE_LIMIT + 2 {
+            let archive = dir.path().join(format!("p{index}.7z"));
+            fs::write(&archive, b"x").unwrap();
+            cached_extract(&archive, "fcmp-test-", fake_unpack(&archive, &runs)).unwrap();
+        }
+        let kept = CACHE.lock().unwrap().len();
+        assert_eq!(kept, CACHE_LIMIT);
+        clear_extraction_cache();
     }
 }

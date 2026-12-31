@@ -29,6 +29,7 @@ pub mod office;
 pub mod ops;
 pub mod pattern;
 pub mod preview;
+pub mod report;
 pub mod streamdiff;
 pub mod structview;
 pub mod table;

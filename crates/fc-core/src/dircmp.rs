@@ -34,6 +34,8 @@ const CRC_FINISH_MAX: u64 = 8 * 1024 * 1024;
 const MINOR_TOLERANCE_MS: i64 = 2_000;
 /// Progress is reported at most every this many entries.
 const PROGRESS_STEP: usize = 1_024;
+/// 并发确认时一批交给线程池的对数：一批读完才回收结论、报一次进度。
+const SCAN_CHUNK: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1032,79 +1034,37 @@ impl DirSession {
         }
         todo.sort();
 
+        // 读盘并发（R3）：一批对分给几条线程各读各的，主线程只负责收结论。
+        // 结论与单线程逐条比完全一致 —— 换的只是谁去读盘（每对文件互不相干）。
+        let jobs = scan_jobs();
+        let (left_root, right_root) = (self.left_root.clone(), self.right_root.clone());
         let mut done = 0usize;
         let mut from_cache = 0usize;
-        for (rel, size) in todo {
+        for chunk in todo.chunks(SCAN_CHUNK) {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let left_path = self.left_root.join(&rel);
-            let right_path = self.right_root.join(&rel);
-            // 漏斗顺序（便宜的在前，贵的在后）：
-            //   ① 名称配对 —— 外层已经做完；
-            //   ② 「大小 + 修改时间」只算**快速档**的结论，智能档不吃这条捷径：界面上选
-            //      「快速」才一个字节都不读。智能档（默认）宁可慢一点 —— 只差几个字节的
-            //      同一份文本、或者改过时间又改回来的文件，只有真读一遍才敢下结论；
-            //   ③ 大小不同 → 按文本判等（跳 BOM、折 CRLF/LF）。同一份文本、一侧带 BOM
-            //      或换行符不同，字节数就差几个，这种对不能算差异，否则它的父目录会跟着
-            //      出现在「仅差异」里，跟用户的用法相反；
-            //   ④ 剩下的才读内容（逐块 / CRC / SHA）。CRC 缓存命中就零读盘，所以同一个
-            //      目录第二次重扫本来就不读文件。
-            // 目录结论永远由子项汇总，文件夹自身的时间戳不参与（见 `index_directories`）。
-            let (left_stat, right_stat) = (stat_sig(&left_path), stat_sig(&right_path));
-            let text_verdict = match mode {
-                ContentMode::Quick | ContentMode::Smart => None,
-                _ => match (left_stat, right_stat) {
-                    (Ok((left_size, _)), Ok((right_size, _))) if left_size != right_size => {
-                        text_same(&left_path, &right_path, cancel)
-                    }
-                    _ => None,
-                },
-            };
-            let verdict =
-                if text_verdict.is_some() {
-                    text_verdict
-                } else {
-                    match mode {
-                        ContentMode::Quick => None,
-                        ContentMode::Binary => same_and_crc(&left_path, &right_path, cancel, cache)
-                            .map(|(same, crcs)| {
-                                if let Some((left_crc, right_crc)) = crcs {
-                                    self.crcs.insert(rel.clone(), (left_crc, right_crc));
-                                }
-                                same
-                            }),
-                        ContentMode::Crc => crc_same(&left_path, &right_path, size, cancel, cache)
-                            .map(|(same, cached, left_crc, right_crc)| {
-                                if cached {
-                                    from_cache += 1;
-                                }
-                                self.crcs.insert(rel.clone(), (left_crc, right_crc));
-                                same
-                            }),
-                        ContentMode::Sha => sha_same(&left_path, &right_path, size, cancel, cache)
-                            .map(|(same, cached, left_hex, right_hex)| {
-                                if cached {
-                                    from_cache += 1;
-                                }
-                                self.hashes.insert(rel.clone(), (left_hex, right_hex));
-                                same
-                            }),
-                        // 智能档：Word 比正文、Excel 比单元格、文本折换行符，其余逐字节。
-                        // 它比二进制档慢（docx/xlsx 要解包），但「内容一样」才是结论。
-                        ContentMode::Smart => smart_same(&left_path, &right_path, cancel),
-                    }
-                };
-            if let Some(same) = verdict {
-                self.content.insert(rel, same);
+            for (rel, verdict) in
+                judge_chunk(&left_root, &right_root, chunk, mode, cancel, cache, jobs)
+            {
+                if let Some(pair) = verdict.crcs {
+                    self.crcs.insert(rel.clone(), pair);
+                }
+                if let Some(pair) = verdict.hashes {
+                    self.hashes.insert(rel.clone(), pair);
+                }
+                if verdict.cached {
+                    from_cache += 1;
+                }
+                if let Some(same) = verdict.same {
+                    self.content.insert(rel, same);
+                }
             }
-            done += 1;
-            if done.is_multiple_of(PROGRESS_STEP / 4) {
-                progress(DirProgress {
-                    side: Side::Left,
-                    scanned: done,
-                });
-            }
+            done += chunk.len();
+            progress(DirProgress {
+                side: Side::Left,
+                scanned: done,
+            });
         }
         progress(DirProgress {
             side: Side::Left,
@@ -1701,6 +1661,140 @@ fn union<'a>(
         }
     }
     out
+}
+
+/// 一对文件的结论：并行读盘时算在栈上，回到主线程再落进会话（R3）。
+#[derive(Default)]
+struct PairVerdict {
+    same: Option<bool>,
+    crcs: Option<(u32, u32)>,
+    hashes: Option<(String, String)>,
+    cached: bool,
+}
+
+/// 读盘并发度：按核数，`FCMP_JOBS` 可覆盖。上限压住，别让几十条线程抢同一个盘。
+fn scan_jobs() -> usize {
+    if let Some(jobs) = std::env::var("FCMP_JOBS")
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+    {
+        return jobs.clamp(1, 32);
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+}
+
+/// 一批对分给几条线程各读各的，回来按原顺序排好（R3）。
+fn judge_chunk(
+    left_root: &Path,
+    right_root: &Path,
+    chunk: &[(String, u64)],
+    mode: ContentMode,
+    cancel: &Arc<AtomicBool>,
+    cache: Option<&Arc<std::sync::Mutex<CrcCache>>>,
+    jobs: usize,
+) -> Vec<(String, PairVerdict)> {
+    let judge =
+        |rel: &str, size: u64| judge_pair(left_root, right_root, rel, size, mode, cancel, cache);
+    let workers = jobs.min(chunk.len()).max(1);
+    if workers == 1 {
+        return chunk
+            .iter()
+            .map(|(rel, size)| (rel.clone(), judge(rel, *size)))
+            .collect();
+    }
+    let mut out: Vec<(usize, String, PairVerdict)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for stripe in 0..workers {
+            let part: Vec<(usize, &(String, u64))> = chunk
+                .iter()
+                .enumerate()
+                .skip(stripe)
+                .step_by(workers)
+                .collect();
+            handles.push(scope.spawn(move || {
+                part.into_iter()
+                    .map(|(ix, (rel, size))| (ix, rel.clone(), judge(rel, *size)))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    });
+    out.sort_by_key(|(ix, ..)| *ix);
+    out.into_iter()
+        .map(|(_, rel, verdict)| (rel, verdict))
+        .collect()
+}
+
+/// 按当前档位比一对同名文件，结论与统计都留在返回值里。
+fn judge_pair(
+    left_root: &Path,
+    right_root: &Path,
+    rel: &str,
+    size: u64,
+    mode: ContentMode,
+    cancel: &Arc<AtomicBool>,
+    cache: Option<&Arc<std::sync::Mutex<CrcCache>>>,
+) -> PairVerdict {
+    let left_path = left_root.join(rel);
+    let right_path = right_root.join(rel);
+    // 漏斗顺序（便宜的在前，贵的在后）：
+    //   ① 名称配对 —— 外层已经做完；
+    //   ② 大小不同 → 按文本判等（跳 BOM、折 CRLF/LF）。同一份文本、一侧带 BOM
+    //      或换行符不同，字节数就差几个，这种对不能算差异，否则它的父目录会跟着
+    //      出现在「仅差异」里，跟用户的用法相反；
+    //   ③ 剩下的才读内容（逐块 / CRC / SHA）。CRC 缓存命中就零读盘，所以同一个
+    //      目录第二次重扫本来就不读文件。
+    // 目录结论永远由子项汇总，文件夹自身的时间戳不参与（见 `index_directories`）。
+    let mut verdict = PairVerdict {
+        same: match (mode, stat_sig(&left_path), stat_sig(&right_path)) {
+            (ContentMode::Quick | ContentMode::Smart, ..) => None,
+            (_, Ok((left_size, _)), Ok((right_size, _))) if left_size != right_size => {
+                text_same(&left_path, &right_path, cancel)
+            }
+            _ => None,
+        },
+        ..Default::default()
+    };
+    if verdict.same.is_some() {
+        return verdict;
+    }
+    match mode {
+        ContentMode::Quick => {}
+        ContentMode::Binary => {
+            if let Some((same, crcs)) = same_and_crc(&left_path, &right_path, cancel, cache) {
+                verdict.same = Some(same);
+                verdict.crcs = crcs;
+            }
+        }
+        ContentMode::Crc => {
+            if let Some((same, cached, left_crc, right_crc)) =
+                crc_same(&left_path, &right_path, size, cancel, cache)
+            {
+                verdict.same = Some(same);
+                verdict.cached = cached;
+                verdict.crcs = Some((left_crc, right_crc));
+            }
+        }
+        ContentMode::Sha => {
+            if let Some((same, cached, left_hex, right_hex)) =
+                sha_same(&left_path, &right_path, size, cancel, cache)
+            {
+                verdict.same = Some(same);
+                verdict.cached = cached;
+                verdict.hashes = Some((left_hex, right_hex));
+            }
+        }
+        // 智能档：Word 比正文、Excel 比单元格、文本折换行符，其余逐字节。
+        // 它比二进制档慢（docx/xlsx 要解包），但「内容一样」才是结论。
+        ContentMode::Smart => verdict.same = smart_same(&left_path, &right_path, cancel),
+    }
+    verdict
 }
 
 #[allow(dead_code)]
@@ -2659,5 +2753,62 @@ mod tests {
 
         session.relist_side(true, "pkg");
         assert!(names(&mut session).contains(&"pkg".to_string()));
+    }
+
+    /// R3：几条线程各读各的，结论与单线程逐条比一模一样，顺序也照原清单。
+    #[test]
+    fn concurrent_judging_agrees_with_one_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let (left, right) = (dir.path().join("l"), dir.path().join("r"));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        let mut pairs = Vec::new();
+        for ix in 0..24 {
+            let body = format!("file {ix}\n");
+            let other = if ix % 3 == 0 {
+                format!("file {ix} changed\n")
+            } else {
+                body.clone()
+            };
+            std::fs::write(left.join(format!("{ix}.txt")), &body).unwrap();
+            std::fs::write(right.join(format!("{ix}.txt")), &other).unwrap();
+            pairs.push((format!("{ix}.txt"), body.len() as u64));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let verdicts = |jobs: usize| {
+            judge_chunk(
+                &left,
+                &right,
+                &pairs,
+                ContentMode::Binary,
+                &cancel,
+                None,
+                jobs,
+            )
+            .into_iter()
+            .map(|(rel, verdict)| (rel, verdict.same))
+            .collect::<Vec<_>>()
+        };
+        let serial = verdicts(1);
+        let parallel = verdicts(4);
+        assert_eq!(serial, parallel);
+        assert_eq!(
+            parallel
+                .iter()
+                .map(|(rel, _)| rel.as_str())
+                .collect::<Vec<_>>(),
+            pairs
+                .iter()
+                .map(|(rel, _)| rel.as_str())
+                .collect::<Vec<_>>(),
+            "回来的顺序照原清单，不按线程先后"
+        );
+        assert_eq!(
+            parallel
+                .iter()
+                .filter(|(_, same)| *same == Some(false))
+                .count(),
+            8
+        );
     }
 }

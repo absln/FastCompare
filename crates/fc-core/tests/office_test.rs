@@ -269,6 +269,8 @@ fn xlsx_rows_pair_by_key_with_tolerance() {
             ignore_case: false,
             map: Vec::new(),
             exact_text: false,
+            hidden: Vec::new(),
+            precision: None,
         },
     );
     assert_eq!(exact.same, 1, "键 2 那一行完全一样");
@@ -285,6 +287,8 @@ fn xlsx_rows_pair_by_key_with_tolerance() {
             ignore_case: false,
             map: Vec::new(),
             exact_text: false,
+            hidden: Vec::new(),
+            precision: None,
         },
     );
     assert_eq!(loose.same, 2, "容差 0.01 下两行都算相同");
@@ -506,6 +510,118 @@ fn docx_headers_footers_comments_and_tracked_changes_are_compared() {
     assert_eq!(path("p[2]").unwrap().text, "⟦+15%⟧⟦-12%⟧");
     assert_eq!(path("ftr[1].p[1]").unwrap().text, "第 1 页");
     assert_eq!(path("cmt[2]").unwrap().text, "王五：已改");
+}
+
+#[test]
+fn docx_footnotes_and_endnotes_count_as_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("left.docx");
+    let right = temp.path().join("right.docx");
+    let book = |path: &Path, note: &str| {
+        docx(path, &["正文"]);
+        // docx() 会整包重写，这里再补上脚注 / 尾注部件。
+        let file = std::fs::File::open(path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let mut text = String::new();
+            entry.read_to_string(&mut text).unwrap();
+            entries.push((entry.name().to_string(), text));
+        }
+        drop(archive);
+        entries.push((
+            "word/footnotes.xml".to_string(),
+            format!(
+                r#"<w:footnotes><w:footnote w:id="1"><w:p><w:r><w:t>{note}</w:t></w:r></w:p></w:footnote></w:footnotes>"#
+            ),
+        ));
+        entries.push((
+            "word/endnotes.xml".to_string(),
+            r#"<w:endnotes><w:endnote w:id="1"><w:p><w:r><w:t>资料来源</w:t></w:r></w:p></w:endnote></w:endnotes>"#
+                .to_string(),
+        ));
+        let borrowed: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str()))
+            .collect();
+        write_zip(path, &borrowed);
+    };
+    book(&left, "注：口径含税");
+    book(&right, "注：口径不含税");
+
+    let lines = docx_lines(&left).unwrap();
+    assert!(lines.contains(&"[脚注 1]".to_string()));
+    assert!(lines.contains(&"注：口径含税".to_string()));
+    assert!(lines.contains(&"[尾注 1]".to_string()));
+    assert!(lines.contains(&"资料来源".to_string()));
+    assert_ne!(docx_lines(&left).unwrap(), docx_lines(&right).unwrap());
+
+    let blocks = fc_core::office::docx_blocks(&left).unwrap();
+    let path = |want: &str| blocks.iter().find(|block| block.path == want).cloned();
+    assert_eq!(path("fn[1].p[1]").unwrap().text, "注：口径含税");
+    assert_eq!(path("en[1].p[1]").unwrap().text, "资料来源");
+}
+
+#[test]
+fn xlsx_cell_comments_are_compared_as_their_own_table() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("left.xlsx");
+    let right = temp.path().join("right.xlsx");
+    let book = |path: &Path, note: &str| {
+        xlsx(path, &["合计"], &[("A1", 0)]);
+        let file = std::fs::File::open(path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let mut text = String::new();
+            entry.read_to_string(&mut text).unwrap();
+            entries.push((entry.name().to_string(), text));
+        }
+        drop(archive);
+        entries.push((
+            "xl/worksheets/_rels/sheet1.xml.rels".to_string(),
+            r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments1.xml"/></Relationships>"#
+                .to_string(),
+        ));
+        entries.push((
+            "xl/comments1.xml".to_string(),
+            format!(
+                r#"<comments><authors><author>李四</author></authors><commentList><comment ref="A2" authorId="0"><text><r><t>{note}</t></r></text></comment></commentList></comments>"#
+            ),
+        ));
+        let borrowed: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str()))
+            .collect();
+        write_zip(path, &borrowed);
+    };
+    book(&left, "核对过");
+    book(&right, "待核对");
+
+    let tables = fc_core::office::sheet_tables(&left).unwrap();
+    let note_table = tables
+        .iter()
+        .find(|(name, _)| name == "Sheet1 批注")
+        .map(|(_, table)| table)
+        .expect("批注表");
+    assert_eq!(note_table.rows[0], vec!["单元格", "批注"]);
+    assert_eq!(note_table.rows[1], vec!["A2", "李四：核对过"]);
+
+    let right_tables = fc_core::office::sheet_tables(&right).unwrap();
+    let right_notes = right_tables
+        .iter()
+        .find(|(name, _)| name == "Sheet1 批注")
+        .map(|(_, table)| table)
+        .expect("右侧批注表");
+    assert_eq!(right_notes.rows[1], vec!["A2", "李四：待核对"]);
+    let diff = fc_core::table::compare(
+        note_table,
+        right_notes,
+        &fc_core::table::TableOptions::default(),
+    );
+    assert!(diff.different > 0, "批注改字要算差异");
 }
 
 /// 读 zip 里某个条目的原文（断言「搬过来的是一整段 `<c>`」用）。

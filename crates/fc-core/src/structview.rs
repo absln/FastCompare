@@ -101,6 +101,8 @@ pub fn options() -> TableOptions {
         ignore_case: false,
         map: Vec::new(),
         exact_text: true,
+        hidden: Vec::new(),
+        precision: None,
     }
 }
 
